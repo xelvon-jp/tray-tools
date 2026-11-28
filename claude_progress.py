@@ -159,6 +159,7 @@ def save_state(update: dict, path=None) -> None:
 BRIDGE_SIZES = ("large", "medium", "small")
 BRIDGE_SIZE_LABELS = {"large": "大", "medium": "中", "small": "小"}
 STEALTH_SHOW_SEC = 10       # 状態変化で帯から広げたとき、広げておく秒数
+STEALTH_EXPAND_TONES = ("approval", "alert")   # これらになったときだけ自動で広げる
 STEALTH_HIDE_DELAY_SEC = 3  # マウスが離れてから帯に戻るまでの秒数
 
 
@@ -400,8 +401,11 @@ class ClaudeProgressPanel(QWidget):
                 if tone_now is not None:
                     if (self._bridge_stealth
                             and self._stealth_tone is not None
-                            and tone_now != self._stealth_tone):
-                        # 状態が変わった。しばらく広げて知らせる。
+                            and tone_now != self._stealth_tone
+                            and tone_now in STEALTH_EXPAND_TONES):
+                        # 陽太さんの対応が要る状態(承認待ち・異常)になった。しばらく
+                        # 広げて知らせる。作業の開始・終了などでは広げない(帯の色・
+                        # アイコン・ランプで足りるので、煩わしくしない)。
                         self._stealth_until = max(self._stealth_until,
                                                   now + STEALTH_SHOW_SEC)
                     self._stealth_tone = tone_now

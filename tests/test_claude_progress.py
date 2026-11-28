@@ -533,6 +533,35 @@ def test_coop_view_lamps_and_wait_frac():
     assert view["lamps"][2] == "warn"                   # 休止中
 
 
+def test_stealth_expands_only_for_approval_and_alert():
+    """ステルスは、承認待ち・異常になったときだけ自動で広がる。作業の開始などでは広がらない。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    path = _state_path()
+    cp.save_bridge_settings(size="small", stealth=True, state_path=path)
+    panel = _new_panel(path)
+    now = time.time()
+    inputs = _tone_inputs(now)
+    muse, entries = inputs["sleep"]
+    panel.set_entries(entries, None, muse)
+    app.processEvents()
+    assert panel._stealth_mode
+    muse, entries = inputs["work"]               # 作業の開始: 広げない
+    panel.set_entries(entries, None, muse)
+    app.processEvents()
+    assert panel._stealth_mode
+    muse, entries = inputs["claude"]             # Claude の作業: 広げない
+    panel.set_entries(entries, None, muse)
+    app.processEvents()
+    assert panel._stealth_mode
+    muse, entries = inputs["approval"]           # 承認待ち: 広げる
+    panel.set_entries(entries, None, muse)
+    app.processEvents()
+    assert not panel._stealth_mode
+    panel.hide()
+
+
 def test_stealth_strip_follows_normal_position():
     """帯は通常のブリッジ行と同じ縦位置・高さで、幅だけ細い。覚えた縦位置に追従し、
     Ctrl+ドラッグ(を模した保存)で動かした縦位置は通常の姿にも引き継がれる。"""
@@ -583,6 +612,7 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_coop_height_sizes, test_panel_stealth_and_sizes,
              test_stealth_layout_rule, test_stealth_health,
              test_coop_view_lamps_and_wait_frac,
+             test_stealth_expands_only_for_approval_and_alert,
              test_stealth_strip_follows_normal_position]
 
 

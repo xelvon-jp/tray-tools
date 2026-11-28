@@ -487,20 +487,29 @@ def test_panel_stealth_and_sizes():
 
 
 def test_stealth_layout_rule():
-    """帯の高さに応じて載せるものが変わる(大・中=2体、小=1体、たたんだ行=点だけ)。"""
+    """帯の高さに応じて載せるものが変わる。ゲージは待っているときだけ。"""
     stage = cp.coop_stage
-    large = stage.stealth_layout(stage.coop_height("large"))
-    assert large["claw"] and large["muse"] and large["meter"] > 0
-    medium = stage.stealth_layout(stage.coop_height("medium"))
-    assert medium["claw"] and medium["muse"] and medium["meter"] > 0
-    small = stage.stealth_layout(stage.coop_height("small"))
-    assert small["claw"] and not small["muse"] and small["meter"] > 0
-    folded = stage.stealth_layout(stage.COOP_COLLAPSED_HEIGHT)
-    assert not folded["claw"] and not folded["muse"] and folded["lamps"]
-    # 注意の三角ぶんの高さを確保する(メーターが縮む)
-    assert (stage.stealth_layout(stage.coop_height("large"), True)["meter"]
-            <= large["meter"])
-    assert stage.STEALTH_W <= 16   # 幅は詰めた(場所を食わない)
+    for size in ("large", "medium", "small"):
+        lay = stage.stealth_layout(stage.coop_height(size), waiting=True)
+        assert lay["claw"] and lay["muse"] and lay["lamp"] and lay["meter"] > 0, size
+        assert stage.stealth_layout(stage.coop_height(size))["meter"] == 0   # 待っていない
+    folded = stage.stealth_layout(stage.COOP_COLLAPSED_HEIGHT, waiting=True)
+    assert folded["claw"] and folded["muse"] and folded["lamp"]
+    tiny = stage.stealth_layout(12)
+    assert tiny["claw"] and not tiny["muse"] and not tiny["lamp"] and tiny["meter"] == 0
+    assert stage.STEALTH_W <= 13   # 幅は詰めた(場所を食わない)
+
+
+def test_stealth_health():
+    """健康ランプは、郵便受け・見張り・窓口と注意のうち最悪のもの(承認・Claude は含めない)。"""
+    stage = cp.coop_stage
+    ok = ["warn", "ok", "ok", "idle", "work"]   # 承認待ち・Claude 作業中でも健康は ok
+    assert stage.stealth_health({"lamps": ok}) == "ok"
+    assert stage.stealth_health({"lamps": ["idle", "warn", "ok", "idle", "idle"]}) == "warn"
+    assert stage.stealth_health({"lamps": ["ok", "ok", "bad", "idle", "idle"]}) == "bad"
+    assert stage.stealth_health({"lamps": ok, "caution": "食い違い"}) == "warn"
+    assert stage.stealth_health({"lamps": ok, "paused": True}) == "warn"
+    assert stage.stealth_health(None) == "ok"
 
 
 def test_coop_view_lamps_and_wait_frac():
@@ -572,7 +581,8 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_show_bridge_expands, test_bridge_size_state,
              test_bridge_stealth_legacy_migration,
              test_coop_height_sizes, test_panel_stealth_and_sizes,
-             test_stealth_layout_rule, test_coop_view_lamps_and_wait_frac,
+             test_stealth_layout_rule, test_stealth_health,
+             test_coop_view_lamps_and_wait_frac,
              test_stealth_strip_follows_normal_position]
 
 

@@ -35,8 +35,7 @@ SIZES = {
     "small": {"stage_h": 50, "muse_cell": 1, "cell": 1.25, "item_cell": 1, "cards": False},
 }
 DEFAULT_SIZE = "large"
-STEALTH_W = 20      # ステルス時の帯の幅(px)
-STEALTH_H = 96      # ステルス時の帯の高さ(px)
+STEALTH_W = 14      # ステルス時の帯の幅(px。縦線+右に細い列。幅は小さいほど場所を食わない)
 
 
 def size_spec(size) -> dict:
@@ -745,15 +744,56 @@ def _paint_scene(p, dpr, view, st, accent, t, spec):
         p.setRenderHint(QPainter.Antialiasing, False)
 
 
-def paint_stealth(p, rect, view, now):
-    """ステルス時の帯(幅 STEALTH_W)を描く。
+LAMP_COLORS = {   # 5つの点(承認・郵便受け・見張り・窓口・Claude)の色
+    "ok": QColor("#37e0b0"), "warn": QColor("#f0b04a"), "bad": QColor("#ff5a5f"),
+    "work": QColor("#6ea8ff"), "idle": QColor("#3a4f5a"),
+}
+STEALTH_LAMP_STEP = 7        # 点の縦の間隔(px)
+STEALTH_LAMP_BLOCK = 4 * STEALTH_LAMP_STEP + 5   # 点5つの縦幅
+STEALTH_CHIP_W = 6           # キャラ(ミニ)の幅
+STEALTH_CLAW_H = 5           # Claw'd(ミニ)の高さ(橙の体3 + 足1 + 目の段は体の中)
+STEALTH_MUSE_H = 7           # Muse(ミニ)の高さ
+STEALTH_METER_MIN = 16       # この高さが余らなければメーターは出さない
+STEALTH_METER_MAX = 140
+STEALTH_MUSE_ROOM = 48        # Muse を足したあとにこれだけ余らなければ Claw'd だけにする(大きさ小)
+STEALTH_CAUTION_H = 12
+STEALTH_CLAW_COLOR = QColor("#D37746")   # Claw'd の色(reference_clawd_sprite と同じ)
+STEALTH_MUSE_COLOR = QColor("#E9D9B8")   # Muse の体の色(chara_sprites.MUSE_PALETTE の B)
+STEALTH_EYE = QColor("#222222")
 
-    残すのはバナーの左端にある太線だけ。色は「いま誰待ちか」(tone)で、
-    全員待機中は枠と同じ呼吸で明滅し、異常のときは点滅して知らせる。
-    休止中は帯の真ん中に小さな休止印(橙の縦棒2本)を足す。view が無ければ
-    待機色の帯だけにする。"""
+
+def stealth_layout(h, has_caution=False) -> dict:
+    """帯の高さ h から、何を載せるかを決める(純関数)。
+    大きさ大・中は Claw'd と Muse の2体、小は Claw'd だけ、たたんだ行
+    (高さ56)は点だけ。余った高さがメーターの長さ。"""
+    avail = h - 12 - (STEALTH_CAUTION_H if has_caution else 0)
+    lamps = STEALTH_LAMP_BLOCK + 3
+    claw = muse = False
+    used = lamps
+    if avail >= lamps + STEALTH_CLAW_H + 3 + 6:   # たたんだ行(高さ56)は点だけ
+        claw, used = True, used + STEALTH_CLAW_H + 3
+        if avail - used - (STEALTH_MUSE_H + 3) >= STEALTH_MUSE_ROOM:
+            muse, used = True, used + STEALTH_MUSE_H + 3
+    meter = avail - used - 3
+    return {"claw": claw, "muse": muse, "lamps": True,
+            "meter": min(meter, STEALTH_METER_MAX) if meter >= STEALTH_METER_MIN else 0,
+            "caution": bool(has_caution)}
+
+
+def paint_stealth(p, rect, view, now, dpr=1.0):
+    """ステルス時の帯(幅 STEALTH_W)を描く。通常のブリッジ行と同じ縦位置・高さの
+    細い帯で、左端に情報を縦に集める。幅を詰めるため、縦線の右に細い列を作る。
+    上から順に:
+      縦線 = いま誰待ちか(tone の色。全員待機中は明滅、異常は点滅)
+      ミニのキャラ = Claw'd(橙)と Muse(クリーム)。小・たたんだ行では省く
+      5つの点 = 承認・郵便受け・見張り・窓口・Claude(緑=正常 橙=注意 赤=異常
+                青=作業中 暗=待機)
+      縦ゲージ = 待ち時間(承認待ちなど。上端の赤い線が上限で、満ちると赤)
+      黄の三角 = 注意(自己申告の食い違い・鏡写し・窓口の応答なし)
+    view が無ければ待機色の縦線だけにする。"""
     accent = TONES.get(view["tone"], TONES["sleep"]) if view else TONES["sleep"]
     t = now * 1000.0
+    x0, y0, h = rect.left(), rect.top(), rect.height()
     box = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
     p.setRenderHint(QPainter.Antialiasing, True)
     p.setPen(QPen(EDGE, 1))
@@ -768,10 +808,58 @@ def paint_stealth(p, rect, view, now):
     bar.setAlpha(alpha)
     p.setPen(Qt.NoPen)
     p.setBrush(bar)
-    p.drawRoundedRect(QRectF(rect.left() + 6, rect.top() + 8, 3,
-                             rect.height() - 16), 1.5, 1.5)
-    if view and view.get("paused"):
-        p.setBrush(QColor("#f0b04a"))
-        cy = rect.center().y()
-        for dx in (-3.0, 1.0):
-            p.drawRect(QRectF(rect.center().x() + dx, cy - 5, 2.2, 10))
+    p.drawRoundedRect(QRectF(x0 + 2, y0 + 5, 3, h - 10), 1.5, 1.5)
+    if not view:
+        return
+    caution = bool(view.get("caution") or view.get("mirror_bad") or view.get("desk_stale"))
+    lay = stealth_layout(h, caution)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    left = x0 + 7                     # 右の列(縦線の右)。幅 STEALTH_CHIP_W
+    cx = left + STEALTH_CHIP_W / 2.0  # 列の中心
+    y = y0 + 6
+    if lay["claw"]:
+        p.fillRect(QRect(left, y, STEALTH_CHIP_W, 3), STEALTH_CLAW_COLOR)
+        p.fillRect(QRect(left + 1, y + 1, 1, 1), STEALTH_EYE)
+        p.fillRect(QRect(left + 4, y + 1, 1, 1), STEALTH_EYE)
+        p.fillRect(QRect(left + 1, y + 3, 1, 2), STEALTH_CLAW_COLOR)
+        p.fillRect(QRect(left + 4, y + 3, 1, 2), STEALTH_CLAW_COLOR)
+        y += STEALTH_CLAW_H + 3
+    if lay["muse"]:
+        p.fillRect(QRect(left, y, STEALTH_CHIP_W, 5), STEALTH_MUSE_COLOR)
+        p.fillRect(QRect(left + 1, y + 2, 1, 1), STEALTH_EYE)
+        p.fillRect(QRect(left + 4, y + 2, 1, 1), STEALTH_EYE)
+        p.fillRect(QRect(left + 1, y + 5, 1, 2), STEALTH_MUSE_COLOR)
+        p.fillRect(QRect(left + 4, y + 5, 1, 2), STEALTH_MUSE_COLOR)
+        y += STEALTH_MUSE_H + 3
+    # 5つの点
+    p.setRenderHint(QPainter.Antialiasing, True)
+    y += 2
+    blink_off = t % 1000 >= 550
+    for i, state in enumerate(view.get("lamps") or ["idle"] * 5):
+        color = QColor(LAMP_COLORS.get(state, LAMP_COLORS["idle"]))
+        if state == "bad" and blink_off:
+            color.setAlpha(110)
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawEllipse(QPointF(cx, y + i * STEALTH_LAMP_STEP), 2.2, 2.2)
+    y += STEALTH_LAMP_BLOCK + 1
+    p.setRenderHint(QPainter.Antialiasing, False)
+    # 待ち時間ゲージ
+    mh = lay["meter"]
+    if mh:
+        track = QRect(left + 1, y, 4, mh)
+        p.fillRect(track, STAGE_EDGE)
+        frac = view.get("wait_frac")
+        if frac:
+            fh = max(1, round(mh * frac))
+            p.fillRect(QRect(track.left(), track.bottom() + 1 - fh, 4, fh), accent)
+        p.fillRect(QRect(left, track.top(), STEALTH_CHIP_W, 2), TONES["alert"])
+    if caution:
+        cy = y0 + h - 9
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(CAUTION)
+        p.drawPolygon(QPolygonF([QPointF(cx, cy - 6), QPointF(cx + 3.5, cy + 1),
+                                 QPointF(cx - 3.5, cy + 1)]))
+        p.setBrush(BG)
+        p.drawRect(QRectF(cx - 0.5, cy - 3, 1, 2.5))

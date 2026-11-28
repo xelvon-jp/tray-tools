@@ -486,6 +486,82 @@ def test_panel_stealth_and_sizes():
     panel.hide()
 
 
+def test_stealth_layout_rule():
+    """帯の高さに応じて載せるものが変わる(大・中=2体、小=1体、たたんだ行=点だけ)。"""
+    stage = cp.coop_stage
+    large = stage.stealth_layout(stage.coop_height("large"))
+    assert large["claw"] and large["muse"] and large["meter"] > 0
+    medium = stage.stealth_layout(stage.coop_height("medium"))
+    assert medium["claw"] and medium["muse"] and medium["meter"] > 0
+    small = stage.stealth_layout(stage.coop_height("small"))
+    assert small["claw"] and not small["muse"] and small["meter"] > 0
+    folded = stage.stealth_layout(stage.COOP_COLLAPSED_HEIGHT)
+    assert not folded["claw"] and not folded["muse"] and folded["lamps"]
+    # 注意の三角ぶんの高さを確保する(メーターが縮む)
+    assert (stage.stealth_layout(stage.coop_height("large"), True)["meter"]
+            <= large["meter"])
+    assert stage.STEALTH_W <= 16   # 幅は詰めた(場所を食わない)
+
+
+def test_coop_view_lamps_and_wait_frac():
+    """帯の5つの点とメーターの元データ(coop_view)。"""
+    now = time.time()
+    inputs = _tone_inputs(now)
+    muse, entries = inputs["approval"]
+    view = cp.cv.coop_view(muse, entries, now)
+    assert len(view["lamps"]) == 5
+    assert view["lamps"][0] == "warn"                   # 承認待ち
+    assert view["lamps"][2] == "ok"                     # 見張りは正常
+    assert 0.0 < view["wait_frac"] < 0.3                # 8秒 / 180秒
+    muse, entries = inputs["alert"]
+    view = cp.cv.coop_view(muse, entries, now, paused=False)
+    assert view is not None and view["wait_frac"] == 1.0
+    muse, entries = inputs["claude"]
+    view = cp.cv.coop_view(muse, entries, now)
+    assert view["lamps"][4] == "work" and view["wait_frac"] is None
+    muse, entries = inputs["sleep"]
+    view = cp.cv.coop_view(muse, entries, now, paused=True)
+    assert view["lamps"][2] == "warn"                   # 休止中
+
+
+def test_stealth_strip_follows_normal_position():
+    """帯は通常のブリッジ行と同じ縦位置・高さで、幅だけ細い。覚えた縦位置に追従し、
+    Ctrl+ドラッグ(を模した保存)で動かした縦位置は通常の姿にも引き継がれる。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    path = _state_path()
+    cp.save_bridge_settings(size="medium", stealth=True, state_path=path)
+    cp.save_state({"pos": [200, 150]}, path)
+    panel = _new_panel(path)
+    now = time.time()
+    muse, entries = _tone_inputs(now)["approval"]
+    panel.set_entries(entries, None, muse)
+    app.processEvents()
+    assert panel._stealth_mode
+    rows = panel._rows
+    coop = next(r for r in rows if r.get("_coop"))
+    top = cp.PAD_Y + sum(cp.row_height(r) for r in rows[:rows.index(coop)])
+    geom = panel.geometry()
+    assert geom.width() == cp.coop_stage.STEALTH_W
+    assert geom.height() == cp.row_height(coop)
+    assert geom.top() == 150 + top            # 通常の姿の縦位置のまま
+    # 縦に動かして離す: 覚える場所(左上)は、動かした分だけ縦にずれる
+    panel.move(panel.x(), geom.top() + 40)
+    panel._drag_origin = QPoint(0, 0)
+    panel.mouseReleaseEvent(None)
+    assert panel._manual_pos.y() == 150 + 40
+    assert cp.load_state(path)["pos"][1] == 150 + 40
+    assert panel.geometry().top() == 150 + 40 + top
+    # 画面に出して見られるよう、画像に書き出す(目視確認用。失敗しても検証には影響しない)
+    try:
+        panel.grab().save(str(__import__("pathlib").Path(path).with_name("stealth_strip.png")))
+    except Exception:  # noqa: BLE001
+        pass
+    panel.hide()
+
+
 ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_muse_kind_row_and_dismiss_key, test_coop_row,
              test_panel_coop_all_tones_paint, test_panel_coop_cannot_be_dismissed,
@@ -495,7 +571,9 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_pause_rect_left_of_toggle, test_panel_watch_pause_toggle,
              test_show_bridge_expands, test_bridge_size_state,
              test_bridge_stealth_legacy_migration,
-             test_coop_height_sizes, test_panel_stealth_and_sizes]
+             test_coop_height_sizes, test_panel_stealth_and_sizes,
+             test_stealth_layout_rule, test_coop_view_lamps_and_wait_frac,
+             test_stealth_strip_follows_normal_position]
 
 
 if __name__ == "__main__":

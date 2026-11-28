@@ -424,11 +424,10 @@ class ClaudeProgressPanel(QWidget):
                 # 帯だけの姿。他の行も含めて全部隠し、帯だけを右端に出す。
                 # 帯の明滅と tone 変化の検出のためにタイマーは回し続ける。
                 self._rows = rows
-                if (self.width(), self.height()) != (coop_stage.STEALTH_W,
-                                                     coop_stage.STEALTH_H) \
-                        or not self.isVisible():
-                    self.resize(coop_stage.STEALTH_W, coop_stage.STEALTH_H)
-                    self._place()
+                geom = self._stealth_geometry(rows)
+                if (geom is not None and self._drag_origin is None
+                        and (self.geometry() != geom or not self.isVisible())):
+                    self.setGeometry(geom)
                 if not self.isVisible():
                     self.show()
                 if not self._timer.isActive():
@@ -466,33 +465,58 @@ class ClaudeProgressPanel(QWidget):
             import traceback
             traceback.print_exc()
 
-    def _place(self):
-        """覚えた場所(左上。画面内に収める)か、既定はプライマリ画面の右下(下端を基準に
-        上へ伸びる。行が増えても画面の外へはみ出さない)。"""
-        if self._stealth_mode:
-            # 帯は画面の右端に密着させる(隠れるのが役目)。縦は通常の居場所の
-            # 下端にそろえる。覚えた場所があっても帯だけは右端を優先する。
-            screen = QGuiApplication.primaryScreen()
-            if screen is None:
-                return
-            area = screen.availableGeometry()
-            self.move(area.right() - self.width() + 1,
-                      area.bottom() - self.height() - SCREEN_MARGIN)
-            return
+    def _normal_topleft(self, width, height):
+        """通常の姿(幅 width・高さ height)の左上と、その画面の領域。覚えた場所(画面内に
+        収める)か、既定はプライマリ画面の右下(下端を基準に上へ伸びる)。取れなければ None。"""
         if self._manual_pos is not None:
             screen = QGuiApplication.screenAt(self._manual_pos + QPoint(10, 10))
             if screen is not None:
                 area = screen.availableGeometry()
-                x = min(max(self._manual_pos.x(), area.left()), area.right() - self.width())
-                y = min(max(self._manual_pos.y(), area.top()), area.bottom() - self.height())
-                self.move(x, y)
-                return
+                x = min(max(self._manual_pos.x(), area.left()), area.right() - width)
+                y = min(max(self._manual_pos.y(), area.top()), area.bottom() - height)
+                return QPoint(x, y), area
         screen = QGuiApplication.primaryScreen()
         if screen is None:
-            return
+            return None
         area = screen.availableGeometry()
-        self.move(area.right() - self.width() - SCREEN_MARGIN,
-                  area.bottom() - self.height() - SCREEN_MARGIN)
+        return (QPoint(area.right() - width - SCREEN_MARGIN,
+                       area.bottom() - height - SCREEN_MARGIN), area)
+
+    def _coop_row_top(self, rows):
+        """通常の姿でのブリッジ行の上端(パネルの上から)。ブリッジ行が無ければ None。"""
+        top = PAD_Y
+        for row in rows:
+            if row.get("_coop"):
+                return top
+            top += row_height(row)
+        return None
+
+    def _stealth_geometry(self, rows):
+        """ステルスの帯の窓の位置と大きさ。通常のブリッジ行を右へスライドさせた形で、
+        縦位置と高さは通常の姿のまま、幅だけ STEALTH_W。右端は、通常の姿の置き場所の
+        画面の右端に密着させる。ブリッジ行が無い・画面が取れないときは None。"""
+        row_top = self._coop_row_top(rows)
+        if row_top is None:
+            return None
+        found = self._normal_topleft(PANEL_WIDTH, panel_height(rows))
+        if found is None:
+            return None
+        top_left, area = found
+        coop = next(r for r in rows if r.get("_coop"))
+        return QRect(area.right() - coop_stage.STEALTH_W + 1, top_left.y() + row_top,
+                     coop_stage.STEALTH_W, row_height(coop))
+
+    def _place(self):
+        """通常は覚えた場所か既定の右下へ。ステルスの帯は、通常の縦位置・高さのまま
+        画面の右端へ。"""
+        if self._stealth_mode:
+            geom = self._stealth_geometry(self._rows)
+            if geom is not None:
+                self.setGeometry(geom)
+            return
+        found = self._normal_topleft(self.width(), self.height())
+        if found is not None:
+            self.move(found[0])
 
     # -- 描画 ------------------------------------------------------------
     def _row_rect(self, index) -> QRect:
@@ -509,7 +533,7 @@ class ClaudeProgressPanel(QWidget):
             # 帯だけの姿。行は描かず、帯(色で状態を知らせる)だけにする。
             try:
                 coop_stage.paint_stealth(p, self.rect(), self._stealth_view,
-                                         time.time())
+                                         time.time(), self.devicePixelRatioF())
             except Exception:  # noqa: BLE001  paintEvent で投げ切ると常駐ごと落ちる
                 import traceback
                 traceback.print_exc()
@@ -911,7 +935,17 @@ class ClaudeProgressPanel(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag_origin is not None:
-            self.move(event.globalPosition().toPoint() - self._drag_origin)
+            target = event.globalPosition().toPoint() - self._drag_origin
+            if self._stealth_mode:
+                # 帯は右端に密着したまま、縦にだけ動かす(画面の中に収める)
+                screen = QGuiApplication.screenAt(self.geometry().center())
+                y = target.y()
+                if screen is not None:
+                    area = screen.availableGeometry()
+                    y = min(max(y, area.top()), area.bottom() - self.height())
+                self.move(self.x(), y)
+                return
+            self.move(target)
             return
         pos = event.position().toPoint()
         hover = self._row_at(pos)
@@ -1010,6 +1044,13 @@ class ClaudeProgressPanel(QWidget):
 
     def mousePressEvent(self, event):
         if self._stealth_mode:
+            if (event.button() == Qt.LeftButton
+                    and event.modifiers() & Qt.ControlModifier):
+                # 帯でも Ctrl+ドラッグで縦位置を動かせる(通常の姿の縦位置と共通)
+                self._drag_origin = (event.globalPosition().toPoint()
+                                     - self.frameGeometry().topLeft())
+                self.setCursor(Qt.SizeVerCursor)
+                return
             # 帯のクリックでも広げる(ホバーが効かない環境向けの保険)。
             self._stealth_until = max(self._stealth_until,
                                       time.time() + STEALTH_SHOW_SEC)
@@ -1135,11 +1176,23 @@ class ClaudeProgressPanel(QWidget):
             return
         self._drag_origin = None
         self.setCursor(Qt.ArrowCursor)
-        self._manual_pos = self.pos()
+        row_top = self._coop_row_top(self._rows)
+        if self._stealth_mode and row_top is not None:
+            # 帯を動かした縦位置を、通常の姿の縦位置(覚える場所)に戻して保存する。
+            # x は、いまの通常の姿の置き場所のまま。
+            found = self._normal_topleft(PANEL_WIDTH, panel_height(self._rows))
+            x = found[0].x() if found is not None else self.x()
+            self._manual_pos = QPoint(x, self.y() - row_top)
+        else:
+            self._manual_pos = self.pos()
         save_state({"pos": [self._manual_pos.x(), self._manual_pos.y()]}, self._state_path)
+        if self._stealth_mode:
+            self._tick()
 
     def reset_position(self):
         self._manual_pos = None
         save_state({"pos": None}, self._state_path)
         if self.isVisible():
             self._place()
+            if self._stealth_mode:
+                self._tick()

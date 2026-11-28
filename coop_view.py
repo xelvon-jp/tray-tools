@@ -252,6 +252,9 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         "props": set(PROPS.get(tone, ())),
         "cards": _cards(muse, kind, ke, stopped, fail, now, paused,
                         desk=desk, entries=entries),
+        "lamps": _lamps(muse, kind, ke, stopped, fail, now, paused,
+                        desk=desk, entries=entries),
+        "wait_frac": _wait_frac(tone, kind, elapsed),
         "flag_up": kind == "approval",
         "route": muse.get("route") if isinstance(muse.get("route"), str) else None,
         "pb_active": bool(pb and desk.get("state") == "running"),
@@ -342,6 +345,67 @@ def _claude_card(muse, entries):
     if any(e.get("state") == "running" for e in entries):
         return "作業中"
     return "待機" if entries else "—"
+
+
+LAMP_OK, LAMP_WARN, LAMP_BAD, LAMP_WORK, LAMP_IDLE = "ok", "warn", "bad", "work", "idle"
+
+
+def _wait_frac(tone, kind, elapsed):
+    """待ち時間メーター(ステルスの帯)の満ち具合 0〜1。陽太さん待ち(承認など)と
+    異常のときだけ出し、それ以外は None(空のメーター)。承認待ちは
+    APPROVAL_ALERT_SEC、Muse の未返答は NO_REPLY_ALERT_SEC を満杯(赤)とする。"""
+    if tone == "alert":
+        return 1.0
+    if tone != "approval" or elapsed is None:
+        return None
+    limit = NO_REPLY_ALERT_SEC if kind == "no_reply" else APPROVAL_ALERT_SEC
+    return max(0.0, min(1.0, elapsed / limit))
+
+
+def _lamps(muse, kind, kind_elapsed, stopped, fail, now, paused=False,
+           desk=None, entries=()) -> list:
+    """ステルスの帯の5つの点の状態(カードと同じ並び: 承認・郵便受け・見張り・窓口・
+    Claude)。値は LAMP_OK / WARN / BAD / WORK / IDLE。カードの文字を読み直さず、
+    元のデータから出す(文言が変わっても点は変わらない)。"""
+    if kind == "approval":
+        approval = LAMP_BAD if kind_elapsed >= APPROVAL_ALERT_SEC else LAMP_WARN
+    else:
+        auto_at = _num(muse, "last_approval_at")
+        approval = (LAMP_OK if auto_at is not None and 0 <= now - auto_at <= AUTO_CARD_SEC
+                    else LAMP_IDLE)
+    mail_at = _num(muse, "last_mail_at")
+    if fail >= MAILBOX_FAIL_LIMIT:
+        mailbox = LAMP_BAD
+    elif fail > 0:
+        mailbox = LAMP_WARN
+    elif mail_at is not None and 0 <= now - mail_at <= MAIL_RECENT_SEC:
+        mailbox = LAMP_OK
+    else:
+        mailbox = LAMP_IDLE
+    watch = LAMP_WARN if paused else (LAMP_BAD if stopped else LAMP_OK)
+    if not isinstance(desk, dict):
+        desk_lamp = LAMP_IDLE
+    elif _desk_stale(desk, now):
+        desk_lamp = LAMP_BAD
+    elif desk.get("state") == "running":
+        started = _num(desk, "started_at")
+        desk_lamp = (LAMP_WORK if started is not None and now - started <= PB_RUN_STALE_SEC
+                     else LAMP_IDLE)
+    elif desk.get("state") == "done":
+        finished = _num(desk, "finished_at")
+        recent = finished is not None and 0 <= now - finished <= PB_CARD_SEC
+        desk_lamp = (LAMP_OK if desk.get("ok") else LAMP_BAD) if recent else LAMP_IDLE
+    else:
+        desk_lamp = LAMP_IDLE
+    if muse.get("state") == "claude":
+        claude = LAMP_WORK
+    elif any(e.get("state") == "ask" for e in entries):
+        claude = LAMP_WARN
+    elif any(e.get("state") == "running" for e in entries):
+        claude = LAMP_WORK
+    else:
+        claude = LAMP_IDLE
+    return [approval, mailbox, watch, desk_lamp, claude]
 
 
 def _cards(muse, kind, kind_elapsed, stopped, fail, now, paused=False,

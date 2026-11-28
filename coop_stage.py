@@ -749,10 +749,12 @@ LAMP_COLORS = {   # 健康ランプ(ステルスの帯)の色
 }
 STEALTH_CLAW_H = 13          # Claude のアイコンの高さ(正方形。幅 STEALTH_W)
 STEALTH_MUSE_H = 13          # Muse のアイコンの高さ
-APP_ICON_CLAUDE_BG = QColor("#D97757")   # Claude アプリのアイコンの地の色
-APP_ICON_MUSE_BG = QColor("#EEF3F8")     # Muse アプリのアイコンの地の色
-APP_ICON_MUSE_INK = QColor("#1F4FE0")    # Muse アプリのアイコンの青い筆跡
-APP_ICON_DIM_ALPHA = 105                 # 眠っている(sleep)ときの薄さ
+APP_ICON_CLAUDE_BG = QColor("#D9704D")   # Claude アイコンの地の色(アクティブ時)
+APP_ICON_MUSE_BG = QColor("#EEF3F8")     # Muse アイコンの地の色(アクティブ時)
+APP_ICON_MUSE_INK = QColor("#1F4FE0")    # Muse アイコンの青い筆跡(アクティブ時)
+APP_ICON_IDLE_BG = QColor("#7C838A")     # 非アクティブ時の地の色(Claude・Muse 共通のグレー)
+APP_ICON_IDLE_INK = QColor("#D5D9DD")    # 非アクティブ時の模様(スパーク・M)
+STEALTH_TINT_TONES = ("approval", "alert")   # 背景に色を付けるのはこの2つだけ。他は透過
 STEALTH_GAP = 2              # 絵と絵の間(px)
 STEALTH_LAMP_D = 6           # 健康ランプの直径
 STEALTH_METER_W = 5          # 待ち時間ゲージの幅
@@ -764,24 +766,23 @@ STEALTH_TINT_ALPHA = 100     # 帯全体にかける状態色の濃さ(0〜255)�
 def _paint_app_icon(p, which, x0, y, w, state, t):
     """ステルスの帯の Claude / Muse のアイコン(アプリのアイコンを寄せて描いた
     ベクタ。幅 w の正方形)。state は view["actors"] の値で、3通りに描き分ける:
-      work(作業中)  = 緑の枠を付けて、1px 上下に弾ませる
-      wait(入力待ち) = 橙の枠をゆっくり点滅させる(陽太さんの許可待ち)
-      idle(暇)      = 枠なしで薄くする(作業を終えて指示待ち)
+      work(作業中)  = アプリ本来の色で、1px 上下に弾ませる
+      wait(入力待ち) = アプリ本来の色に、橙の枠をゆっくり点滅させる(陽太さんの許可待ち)
+      idle(暇)      = グレー(作業を終えて指示待ち)
     画像ファイルは持たず、描き直すのでどの倍率でもにじまない。"""
     bob = 1 if (state == "work" and t % 600 < 300) else 0
     p.save()
     try:
         p.setRenderHint(QPainter.Antialiasing, True)
-        if state == "idle":
-            p.setOpacity(APP_ICON_DIM_ALPHA / 255.0)
+        idle = state == "idle"
         p.translate(x0, y - bob)
         box = QRectF(0.5, 0.5, w - 1, w - 1)
         p.setPen(Qt.NoPen)
         if which == "claude":
-            p.setBrush(APP_ICON_CLAUDE_BG)
+            p.setBrush(APP_ICON_IDLE_BG if idle else APP_ICON_CLAUDE_BG)
             p.drawRoundedRect(box, 3, 3)
             # 白い放射(Claude のスパーク)。12本の細い線
-            pen = QPen(QColor("#ffffff"), 1.1)
+            pen = QPen(APP_ICON_IDLE_INK if idle else QColor("#ffffff"), 1.1)
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
             c = w / 2.0
@@ -791,10 +792,10 @@ def _paint_app_icon(p, which, x0, y, w, state, t):
                 p.drawLine(QPointF(c + r0 * math.sin(a), c - r0 * math.cos(a)),
                            QPointF(c + r1 * math.sin(a), c - r1 * math.cos(a)))
         else:
-            p.setBrush(APP_ICON_MUSE_BG)
+            p.setBrush(APP_ICON_IDLE_BG if idle else APP_ICON_MUSE_BG)
             p.drawRoundedRect(box, 3, 3)
             # 青い筆跡の M
-            pen = QPen(APP_ICON_MUSE_INK, 1.7)
+            pen = QPen(APP_ICON_IDLE_INK if idle else APP_ICON_MUSE_INK, 1.7)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(pen)
@@ -807,9 +808,9 @@ def _paint_app_icon(p, which, x0, y, w, state, t):
             path.cubicTo(10.4 * s, 4.6 * s, 10.4 * s, 8.0 * s, 10.2 * s, 10.2 * s)
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
-        if state in ("work", "wait"):
-            frame = QColor(LAMP_COLORS["ok"] if state == "work" else LAMP_COLORS["warn"])
-            if state == "wait" and t % 1200 >= 600:
+        if state == "wait":
+            frame = QColor(LAMP_COLORS["warn"])
+            if t % 1200 >= 600:
                 frame.setAlpha(70)
             pen = QPen(frame, 1.6)
             p.setPen(pen)
@@ -855,26 +856,28 @@ def stealth_layout(h, waiting=False) -> dict:
 def paint_stealth(p, rect, view, now, dpr=1.0):
     """ステルス時の帯(幅 STEALTH_W)を描く。通常のブリッジ行と同じ縦位置・高さの
     細い1列で、枠線も余白も持たない。上から順に:
-      帯全体の背景色 = いま誰待ちか(tone の色。全員待機中は明滅、異常は点滅)
-      Claw'd と Muse = 通常のドット絵(いまの動きのコマ)
+      背景 = 普段は透過。承認待ち(橙)と異常(赤。点滅)のときだけ色を付ける
+      Claude と Muse = アプリのアイコン。アクティブは本来の色、非アクティブはグレー
+                       (入力待ちは橙の枠が点滅、作業中は弾む)
       健康ランプ = 1つ。緑=正常 橙=注意(休止中を含む) 赤=異常
                    (郵便受け・見張り・窓口と、自己申告の食い違いなどの注意)
       縦ゲージ = 待ち時間(承認待ちなど。待っているときだけ。上端の赤い線が
                  上限で、満ちると赤)
-    view が無ければ待機色の背景だけにする。"""
+    view が無ければ透過の背景だけにする。"""
     accent = TONES.get(view["tone"], TONES["sleep"]) if view else TONES["sleep"]
     t = now * 1000.0
     x0, y0, w, h = rect.left(), rect.top(), rect.width(), rect.height()
     alpha = 255
-    if view and view.get("all_idle"):
-        alpha = min(255, pulse_alpha(t) + 70)   # 帯は細いので下限を持ち上げる
-    elif view and view["tone"] == "alert":
+    if view and view["tone"] == "alert":
         alpha = 255 if t % 1000 < 550 else 110
     p.setRenderHint(QPainter.Antialiasing, False)
-    p.fillRect(rect, BG)
-    tint = QColor(accent)
-    tint.setAlpha(STEALTH_TINT_ALPHA * alpha // 255)
-    p.fillRect(rect, tint)
+    # 透過の背景。完全に透明だと Windows ではマウスが素通りして、帯の上にマウスを
+    # 乗せても反応しないので、ほぼ見えない薄さ(アルファ4)で塗っておく。
+    p.fillRect(rect, QColor(0, 0, 0, 4))
+    if view and view["tone"] in STEALTH_TINT_TONES:
+        tint = QColor(accent)
+        tint.setAlpha(STEALTH_TINT_ALPHA * alpha // 255)
+        p.fillRect(rect, tint)
     if not view:
         return
     lay = stealth_layout(h, view.get("wait_frac") is not None)

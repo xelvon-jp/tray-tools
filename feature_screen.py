@@ -3272,7 +3272,17 @@ class ScreenFeature:
             if self._claude_progress is not None:
                 self._claude_progress.set_bridge_size(size)
             else:
-                claude_progress.save_state({"bridge_size": size})
+                claude_progress.save_bridge_settings(size=size)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+    def _set_bridge_stealth(self, on):
+        """ブリッジのステルス ON/OFF(💬メニューから)。大きさとは別。"""
+        try:
+            if self._claude_progress is not None:
+                self._claude_progress.set_bridge_stealth(on)
+            else:
+                claude_progress.save_bridge_settings(stealth=bool(on))
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
@@ -3314,6 +3324,15 @@ class ScreenFeature:
                 action.setChecked(key == current_size)
                 action.triggered.connect(
                     lambda _checked=False, k=key: self._set_bridge_size(k))
+            size_menu.addSeparator()
+            current_stealth = (self._claude_progress.bridge_stealth()
+                               if self._claude_progress is not None
+                               else claude_progress.load_bridge_stealth())
+            stealth_action = size_menu.addAction("ステルス(普段は細い帯だけ)")
+            stealth_action.setCheckable(True)
+            stealth_action.setChecked(current_stealth)
+            stealth_action.triggered.connect(
+                lambda checked=False: self._set_bridge_stealth(bool(checked)))
             menu.addAction("↘ パネルの位置を右下に戻す", self._reset_claude_progress_position)
             self._refresh_state()
         except Exception:  # noqa: BLE001

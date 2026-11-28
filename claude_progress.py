@@ -153,19 +153,39 @@ def save_state(update: dict, path=None) -> None:
 
 
 # ブリッジの大きさ。large=現状(最大) / medium・small=絵を 1/2・1/4 にして
-# カードを落とした背の低い形 / stealth=幅20pxの帯だけを画面の右端に出す形。
-# 描画パラメータは coop_stage.SIZES、保存キーは bridge_size(状態ファイル)。
-BRIDGE_SIZES = ("large", "medium", "small", "stealth")
-BRIDGE_SIZE_LABELS = {"large": "大", "medium": "中", "small": "小",
-                      "stealth": "ステルス"}
+# カードを落とした背の低い形。ステルス(幅20pxの帯だけを画面の右端に出す形)は
+# 大きさとは別の ON/OFF で、広げたときの姿は選んだ大きさになる。
+# 描画パラメータは coop_stage.SIZES、保存キーは bridge_size と bridge_stealth(状態ファイル)。
+BRIDGE_SIZES = ("large", "medium", "small")
+BRIDGE_SIZE_LABELS = {"large": "大", "medium": "中", "small": "小"}
 STEALTH_SHOW_SEC = 10       # 状態変化で帯から広げたとき、広げておく秒数
 STEALTH_HIDE_DELAY_SEC = 3  # マウスが離れてから帯に戻るまでの秒数
 
 
 def load_bridge_size(state_path=None) -> str:
-    """保存済みのブリッジの大きさ。無い・知らない値なら large。"""
+    """保存済みのブリッジの大きさ(large/medium/small)。無い・知らない値なら large。
+    旧形式の "stealth"(大きさの4つ目だった時代)は large として読む。"""
     size = load_state(state_path).get("bridge_size")
     return size if size in BRIDGE_SIZES else "large"
+
+
+def load_bridge_stealth(state_path=None) -> bool:
+    """ステルスが ON か。bridge_stealth があればそれ、無ければ旧形式
+    (bridge_size == "stealth")から引き継ぐ。"""
+    state = load_state(state_path)
+    if "bridge_stealth" in state:
+        return bool(state["bridge_stealth"])
+    return state.get("bridge_size") == "stealth"
+
+
+def save_bridge_settings(size=None, stealth=None, state_path=None) -> None:
+    """大きさ・ステルスの保存(片方だけ渡してもよい)。旧形式の "stealth" を
+    大きさだけの保存で失わないよう、必ず両方のキーを書く。"""
+    if size is None:
+        size = load_bridge_size(state_path)
+    if stealth is None:
+        stealth = load_bridge_stealth(state_path)
+    save_state({"bridge_size": size, "bridge_stealth": bool(stealth)}, state_path)
 
 
 def rows_to_show(entries, now, first_seen_done: dict) -> list:
@@ -317,9 +337,10 @@ class ClaudeProgressPanel(QWidget):
         self._req_dismissed = set()
         # 連携ステージ行をたたんでいるか(再起動しても保つ。既定は広げた状態)
         self._coop_collapsed = bool(load_state(state_path).get("coop_collapsed"))
-        # ブリッジの大きさ(再起動しても保つ)。stealth のときは帯だけの姿が
-        # 既定で、マウスオーバーか状態変化(tone の変化)で large に広がる。
+        # ブリッジの大きさとステルス(再起動しても保つ)。ステルス ON のときは帯だけの
+        # 姿が既定で、マウスオーバーか状態変化(tone の変化)で選んだ大きさに広がる。
         self._bridge_size = load_bridge_size(state_path)
+        self._bridge_stealth = load_bridge_stealth(state_path)
         self._stealth_mode = False    # いま帯だけの姿か
         self._stealth_hover = False   # 帯・パネルにマウスが乗っているか
         self._stealth_until = 0.0     # この時刻までは広げておく(epoch 秒)
@@ -368,9 +389,8 @@ class ClaudeProgressPanel(QWidget):
             self._stealth_mode = False
             if muse is not None:
                 muse["_collapsed"] = self._coop_collapsed
-                # stealth で広げたときの姿は large(元の大きさ)。それ以外は選んだ大きさ。
-                muse["_size"] = ("large" if self._bridge_size == "stealth"
-                                 else self._bridge_size)
+                # ステルスで広げたときの姿も、選んだ大きさ。
+                muse["_size"] = self._bridge_size
                 view_now = cv.coop_view(self._muse, self._entries, now,
                                         paused=bool(muse.get("paused")),
                                         events=self._events,
@@ -378,7 +398,7 @@ class ClaudeProgressPanel(QWidget):
                 self._stealth_view = view_now
                 tone_now = view_now["tone"] if view_now else None
                 if tone_now is not None:
-                    if (self._bridge_size == "stealth"
+                    if (self._bridge_stealth
                             and self._stealth_tone is not None
                             and tone_now != self._stealth_tone):
                         # 状態が変わった。しばらく広げて知らせる。
@@ -386,7 +406,7 @@ class ClaudeProgressPanel(QWidget):
                                                   now + STEALTH_SHOW_SEC)
                     self._stealth_tone = tone_now
                 self._stealth_mode = (
-                    self._bridge_size == "stealth"
+                    self._bridge_stealth
                     and not self._stealth_hover
                     and now >= self._stealth_until)
             # 取り次ぎ依頼の行はブリッジ行の下。✕で閉じたものは、そのキーの間は出さない
@@ -921,7 +941,7 @@ class ClaudeProgressPanel(QWidget):
     def enterEvent(self, _event):
         # 帯にマウスが乗ったら広げる(ステルス時)。広がったあとは通常の行の
         # ホバー処理(mouseMoveEvent)に任せる。
-        if self._bridge_size == "stealth" and not self._stealth_hover:
+        if self._bridge_stealth and not self._stealth_hover:
             self._stealth_hover = True
             self._tick()
 
@@ -951,18 +971,38 @@ class ClaudeProgressPanel(QWidget):
             action.setChecked(key == self._bridge_size)
             action.triggered.connect(
                 lambda _checked=False, k=key: self.set_bridge_size(k))
+        menu.addSeparator()
+        stealth = menu.addAction("ステルス(普段は細い帯だけ)")
+        stealth.setCheckable(True)
+        stealth.setChecked(self._bridge_stealth)
+        stealth.triggered.connect(
+            lambda checked=False: self.set_bridge_stealth(bool(checked)))
         menu.exec(event.globalPos())
 
     def bridge_size(self) -> str:
         return self._bridge_size
+
+    def bridge_stealth(self) -> bool:
+        return self._bridge_stealth
 
     def set_bridge_size(self, size) -> None:
         """大きさを切り替えて保存する(トレイメニューと右クリックの共通入口)。"""
         if size not in BRIDGE_SIZES or size == self._bridge_size:
             return
         self._bridge_size = size
-        save_state({"bridge_size": size}, self._state_path)
-        if size == "stealth":
+        save_bridge_settings(size=size, stealth=self._bridge_stealth,
+                             state_path=self._state_path)
+        self._tick()
+
+    def set_bridge_stealth(self, on) -> None:
+        """ステルスの ON/OFF を切り替えて保存する(大きさとは別)。"""
+        on = bool(on)
+        if on == self._bridge_stealth:
+            return
+        self._bridge_stealth = on
+        save_bridge_settings(size=self._bridge_size, stealth=on,
+                             state_path=self._state_path)
+        if on:
             # 切り替えた直後は一度広げて見せる(帯だけだと「消えた」ように見える)。
             self._stealth_until = max(self._stealth_until,
                                       time.time() + STEALTH_SHOW_SEC)
@@ -1080,7 +1120,7 @@ class ClaudeProgressPanel(QWidget):
 
         行が無い(見張りが動いていない等)ときは _tick が畳むので何も出ない
         (出すものが無いうちは窓を出さない、という既存の作法どおり)。"""
-        if self._bridge_size == "stealth":
+        if self._bridge_stealth:
             self._stealth_until = max(self._stealth_until,
                                       time.time() + STEALTH_SHOW_SEC)
         if self._coop_collapsed:

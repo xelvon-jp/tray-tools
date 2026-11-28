@@ -395,10 +395,33 @@ def test_bridge_size_state():
     """大きさの保存と読み戻し。知らない値は large に倒す。"""
     path = _state_path()
     assert cp.load_bridge_size(path) == "large"
-    cp.save_state({"bridge_size": "stealth"}, path)
-    assert cp.load_bridge_size(path) == "stealth"
+    assert not cp.load_bridge_stealth(path)
+    cp.save_state({"bridge_size": "small"}, path)
+    assert cp.load_bridge_size(path) == "small"
     cp.save_state({"bridge_size": "huge"}, path)
     assert cp.load_bridge_size(path) == "large"
+    # ステルスは大きさとは別に保存される
+    cp.save_bridge_settings(size="medium", stealth=True, state_path=path)
+    assert cp.load_bridge_size(path) == "medium"
+    assert cp.load_bridge_stealth(path)
+    cp.save_bridge_settings(size="small", state_path=path)   # ステルスは据え置き
+    assert cp.load_bridge_size(path) == "small"
+    assert cp.load_bridge_stealth(path)
+    cp.save_bridge_settings(stealth=False, state_path=path)  # 大きさは据え置き
+    assert cp.load_bridge_size(path) == "small"
+    assert not cp.load_bridge_stealth(path)
+
+
+def test_bridge_stealth_legacy_migration():
+    """旧形式(bridge_size="stealth")は、大きさ=large・ステルス ON として読み、
+    大きさだけを保存し直してもステルスは失われない。"""
+    path = _state_path()
+    cp.save_state({"bridge_size": "stealth"}, path)
+    assert cp.load_bridge_size(path) == "large"
+    assert cp.load_bridge_stealth(path)
+    cp.save_bridge_settings(size="medium", state_path=path)
+    assert cp.load_bridge_size(path) == "medium"
+    assert cp.load_bridge_stealth(path)
 
 
 def test_coop_height_sizes():
@@ -415,13 +438,13 @@ def test_coop_height_sizes():
 
 
 def test_panel_stealth_and_sizes():
-    """stealth では帯だけ(幅 STEALTH_W)になり、広げる条件で large の姿に戻る。
-    medium では行の高さが medium のものになる。"""
+    """ステルス ON では帯だけ(幅 STEALTH_W)になり、広げる条件で選んだ大きさの姿に戻る。
+    大きさとステルスは別々に切り替えられる。"""
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
     path = _state_path()
-    cp.save_state({"bridge_size": "stealth"}, path)
+    cp.save_bridge_settings(size="large", stealth=True, state_path=path)
     panel = _new_panel(path)
     now = time.time()
     muse, entries = _tone_inputs(now)["approval"]
@@ -443,6 +466,23 @@ def test_panel_stealth_and_sizes():
     assert cp.load_bridge_size(path) == "medium"
     assert panel._rows[0]["_size"] == "medium"
     assert panel.height() == cp.panel_height(panel._rows)
+    assert cp.load_bridge_stealth(path)          # 大きさを変えてもステルスは ON のまま
+    # ステルスだけ OFF にすると、帯ではなく選んだ大きさ(medium)の通常の姿になる
+    panel._stealth_until = 0.0
+    panel.set_bridge_stealth(False)
+    app.processEvents()
+    assert not cp.load_bridge_stealth(path)
+    assert cp.load_bridge_size(path) == "medium"
+    assert not panel._stealth_mode
+    assert panel.width() == cp.PANEL_WIDTH
+    assert panel._rows[0]["_size"] == "medium"
+    # ステルスを ON に戻す(切り替え直後は一度広げて見せる)。広げ終えると帯に戻る
+    panel.set_bridge_stealth(True)
+    assert cp.load_bridge_stealth(path)
+    assert not panel._stealth_mode
+    panel._stealth_until = 0.0
+    panel._tick()
+    assert panel._stealth_mode
     panel.hide()
 
 
@@ -454,6 +494,7 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_paint_survives_row_exception, test_pulse_alpha,
              test_pause_rect_left_of_toggle, test_panel_watch_pause_toggle,
              test_show_bridge_expands, test_bridge_size_state,
+             test_bridge_stealth_legacy_migration,
              test_coop_height_sizes, test_panel_stealth_and_sizes]
 
 

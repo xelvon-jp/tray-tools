@@ -758,8 +758,7 @@ STEALTH_LAMP_D = 6           # 健康ランプの直径
 STEALTH_METER_W = 5          # 待ち時間ゲージの幅
 STEALTH_METER_MIN = 14       # この高さが余らなければゲージは出さない
 STEALTH_METER_MAX = 150
-STEALTH_EDGE_W = 2           # 左端の状態色の縦線の太さ
-STEALTH_TINT_ALPHA = 46      # 帯全体にかける状態色の薄い色(0〜255)
+STEALTH_TINT_ALPHA = 100     # 帯全体にかける状態色の濃さ(0〜255)。縦線をやめた分、少し濃い
 
 
 def _paint_app_icon(p, which, x0, y, w, state, t):
@@ -856,13 +855,13 @@ def stealth_layout(h, waiting=False) -> dict:
 def paint_stealth(p, rect, view, now, dpr=1.0):
     """ステルス時の帯(幅 STEALTH_W)を描く。通常のブリッジ行と同じ縦位置・高さの
     細い1列で、枠線も余白も持たない。上から順に:
-      背景と左端の縦線 = いま誰待ちか(tone の色。全員待機中は明滅、異常は点滅)
+      帯全体の背景色 = いま誰待ちか(tone の色。全員待機中は明滅、異常は点滅)
       Claw'd と Muse = 通常のドット絵(いまの動きのコマ)
       健康ランプ = 1つ。緑=正常 橙=注意(休止中を含む) 赤=異常
                    (郵便受け・見張り・窓口と、自己申告の食い違いなどの注意)
       縦ゲージ = 待ち時間(承認待ちなど。待っているときだけ。上端の赤い線が
                  上限で、満ちると赤)
-    view が無ければ待機色の背景と縦線だけにする。"""
+    view が無ければ待機色の背景だけにする。"""
     accent = TONES.get(view["tone"], TONES["sleep"]) if view else TONES["sleep"]
     t = now * 1000.0
     x0, y0, w, h = rect.left(), rect.top(), rect.width(), rect.height()
@@ -876,9 +875,6 @@ def paint_stealth(p, rect, view, now, dpr=1.0):
     tint = QColor(accent)
     tint.setAlpha(STEALTH_TINT_ALPHA * alpha // 255)
     p.fillRect(rect, tint)
-    edge = QColor(accent)
-    edge.setAlpha(alpha)
-    p.fillRect(QRect(x0, y0, STEALTH_EDGE_W, h), edge)
     if not view:
         return
     lay = stealth_layout(h, view.get("wait_frac") is not None)

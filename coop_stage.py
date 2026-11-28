@@ -7,7 +7,7 @@
 import math
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt
-from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen,
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF)
 
 import bridge_events_view as bev
@@ -747,8 +747,12 @@ def _paint_scene(p, dpr, view, st, accent, t, spec):
 LAMP_COLORS = {   # 健康ランプ(ステルスの帯)の色
     "ok": QColor("#37e0b0"), "warn": QColor("#f0b04a"), "bad": QColor("#ff5a5f"),
 }
-STEALTH_CLAW_H = 8           # Claw'd の絵の高さ(chara_sprites の 12x8)
-STEALTH_MUSE_H = 15          # Muse の絵の高さ(13x15)
+STEALTH_CLAW_H = 13          # Claude のアイコンの高さ(正方形。幅 STEALTH_W)
+STEALTH_MUSE_H = 13          # Muse のアイコンの高さ
+APP_ICON_CLAUDE_BG = QColor("#D97757")   # Claude アプリのアイコンの地の色
+APP_ICON_MUSE_BG = QColor("#EEF3F8")     # Muse アプリのアイコンの地の色
+APP_ICON_MUSE_INK = QColor("#1F4FE0")    # Muse アプリのアイコンの青い筆跡
+APP_ICON_DIM_ALPHA = 105                 # 眠っている(sleep)ときの薄さ
 STEALTH_GAP = 2              # 絵と絵の間(px)
 STEALTH_LAMP_D = 6           # 健康ランプの直径
 STEALTH_METER_W = 5          # 待ち時間ゲージの幅
@@ -756,6 +760,54 @@ STEALTH_METER_MIN = 14       # この高さが余らなければゲージは出�
 STEALTH_METER_MAX = 150
 STEALTH_EDGE_W = 2           # 左端の状態色の縦線の太さ
 STEALTH_TINT_ALPHA = 46      # 帯全体にかける状態色の薄い色(0〜255)
+
+
+def _paint_app_icon(p, which, x0, y, w, anim, t):
+    """ステルスの帯の Claude / Muse のアイコン(アプリのアイコンを寄せて描いた
+    ベクタ。幅 w の正方形)。anim は view の clawd_anim / muse_anim で、
+    "sleep" なら薄く(眠っている)、"work" なら 1px 上下に弾ませる(作業中)。
+    画像ファイルは持たず、描き直すのでどの倍率でもにじまない。"""
+    bob = 1 if (anim == "work" and t % 600 < 300) else 0
+    p.save()
+    try:
+        p.setRenderHint(QPainter.Antialiasing, True)
+        if anim == "sleep":
+            p.setOpacity(APP_ICON_DIM_ALPHA / 255.0)
+        p.translate(x0, y - bob)
+        box = QRectF(0.5, 0.5, w - 1, w - 1)
+        p.setPen(Qt.NoPen)
+        if which == "claude":
+            p.setBrush(APP_ICON_CLAUDE_BG)
+            p.drawRoundedRect(box, 3, 3)
+            # 白い放射(Claude のスパーク)。12本の細い線
+            pen = QPen(QColor("#ffffff"), 1.1)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            c = w / 2.0
+            for k in range(12):
+                a = math.radians(k * 30)
+                r0, r1 = 1.0, (w / 2.0 - 1.8)
+                p.drawLine(QPointF(c + r0 * math.sin(a), c - r0 * math.cos(a)),
+                           QPointF(c + r1 * math.sin(a), c - r1 * math.cos(a)))
+        else:
+            p.setBrush(APP_ICON_MUSE_BG)
+            p.drawRoundedRect(box, 3, 3)
+            # 青い筆跡の M
+            pen = QPen(APP_ICON_MUSE_INK, 1.7)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            path = QPainterPath()
+            s = w / 13.0
+            path.moveTo(2.8 * s, 10.2 * s)
+            path.cubicTo(2.6 * s, 6.0 * s, 3.4 * s, 3.4 * s, 5.2 * s, 5.0 * s)
+            path.cubicTo(6.0 * s, 5.9 * s, 6.6 * s, 7.4 * s, 6.5 * s, 8.4 * s)
+            path.cubicTo(6.8 * s, 6.2 * s, 7.6 * s, 3.8 * s, 9.0 * s, 4.2 * s)
+            path.cubicTo(10.4 * s, 4.6 * s, 10.4 * s, 8.0 * s, 10.2 * s, 10.2 * s)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+    finally:
+        p.restore()
 
 
 def stealth_health(view) -> str:
@@ -822,13 +874,10 @@ def paint_stealth(p, rect, view, now, dpr=1.0):
     lay = stealth_layout(h, view.get("wait_frac") is not None)
     y = y0
     if lay["claw"]:
-        cname = sp.clawd_frame(view["clawd_anim"], t)
-        _sprite(p, dpr, ("clawd", cname), sp.CLAWD_FRAMES[cname], sp.CLAWD_PALETTE,
-                x0, y, 1)
+        _paint_app_icon(p, "claude", x0, y, w, view.get("clawd_anim"), t)
         y += STEALTH_CLAW_H + STEALTH_GAP
     if lay["muse"]:
-        mname = sp.muse_frame(view["muse_anim"], t)
-        _sprite(p, dpr, ("muse", mname), sp.muse_rows(mname), sp.MUSE_PALETTE, x0, y, 1)
+        _paint_app_icon(p, "muse", x0, y, w, view.get("muse_anim"), t)
         y += STEALTH_MUSE_H + STEALTH_GAP
     if lay["lamp"]:
         state = stealth_health(view)

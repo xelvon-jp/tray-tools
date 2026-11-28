@@ -495,7 +495,7 @@ def test_stealth_layout_rule():
         assert stage.stealth_layout(stage.coop_height(size))["meter"] == 0   # 待っていない
     folded = stage.stealth_layout(stage.COOP_COLLAPSED_HEIGHT, waiting=True)
     assert folded["claw"] and folded["muse"] and folded["lamp"]
-    tiny = stage.stealth_layout(12)
+    tiny = stage.stealth_layout(14)
     assert tiny["claw"] and not tiny["muse"] and not tiny["lamp"] and tiny["meter"] == 0
     assert stage.STEALTH_W <= 13   # 幅は詰めた(場所を食わない)
 

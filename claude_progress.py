@@ -497,18 +497,28 @@ class ClaudeProgressPanel(QWidget):
 
     def _stealth_geometry(self, rows):
         """ステルスの帯の窓の位置と大きさ。通常のブリッジ行を右へスライドさせた形で、
-        縦位置と高さは通常の姿のまま、幅だけ STEALTH_W。右端は、通常の姿の置き場所の
-        画面の右端に密着させる。ブリッジ行が無い・画面が取れないときは None。"""
-        row_top = self._coop_row_top(rows)
-        if row_top is None:
+        高さは通常のブリッジ行のまま、幅だけ STEALTH_W。右端は、通常の姿の置き場所の
+        画面の右端に密着させる。ブリッジ行が無い・画面が取れないときは None。
+
+        縦位置は、覚えた位置(無ければ既定の右下)にブリッジ行が単独で載ったときの位置で、
+        ほかの行(ブリッジの上下に出入りする Copilot・Claude・依頼の行)の増減では
+        動かさない。ステルスではほかの行が見えないので、それで動くと帯が勝手に
+        ズレたように見えるため。広げたときのパネルは従来どおり、行に合わせて画面内に収まる。"""
+        if self._coop_row_top(rows) is None:
             return None
         found = self._normal_topleft(PANEL_WIDTH, panel_height(rows))
         if found is None:
             return None
-        top_left, area = found
+        _top_left, area = found
         coop = next(r for r in rows if r.get("_coop"))
-        return QRect(area.right() - coop_stage.STEALTH_W + 1, top_left.y() + row_top,
-                     coop_stage.STEALTH_W, row_height(coop))
+        coop_h = row_height(coop)
+        if self._manual_pos is not None:
+            y = self._manual_pos.y() + PAD_Y
+        else:
+            y = area.bottom() - SCREEN_MARGIN - PAD_Y - coop_h
+        y = min(max(y, area.top()), area.bottom() - coop_h)
+        return QRect(area.right() - coop_stage.STEALTH_W + 1, y,
+                     coop_stage.STEALTH_W, coop_h)
 
     def _place(self):
         """通常は覚えた場所か既定の右下へ。ステルスの帯は、通常の縦位置・高さのまま
@@ -1182,11 +1192,12 @@ class ClaudeProgressPanel(QWidget):
         self.setCursor(Qt.ArrowCursor)
         row_top = self._coop_row_top(self._rows)
         if self._stealth_mode and row_top is not None:
-            # 帯を動かした縦位置を、通常の姿の縦位置(覚える場所)に戻して保存する。
-            # x は、いまの通常の姿の置き場所のまま。
+            # 帯を動かした縦位置を、覚える場所(パネルの左上)に戻して保存する。
+            # 帯の縦位置はブリッジ行が単独で載ったときの位置(_stealth_geometry)なので、
+            # 上の余白 PAD_Y だけ引く。x は、いまの通常の姿の置き場所のまま。
             found = self._normal_topleft(PANEL_WIDTH, panel_height(self._rows))
             x = found[0].x() if found is not None else self.x()
-            self._manual_pos = QPoint(x, self.y() - row_top)
+            self._manual_pos = QPoint(x, self.y() - PAD_Y)
         else:
             self._manual_pos = self.pos()
         save_state({"pos": [self._manual_pos.x(), self._manual_pos.y()]}, self._state_path)

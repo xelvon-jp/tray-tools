@@ -602,6 +602,30 @@ def test_stealth_returns_one_second_after_mouse_leaves():
     panel.hide()
 
 
+def test_stealth_strip_does_not_move_with_other_rows():
+    """ブリッジの上下に別の行(Copilot・Claude・依頼)が出入りしても、帯の縦位置は動かない。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    path = _state_path()
+    cp.save_bridge_settings(size="large", stealth=True, state_path=path)
+    cp.save_state({"pos": [200, 1000]}, path)       # 画面の下寄り(はみ出し補正が効く位置)
+    panel = _new_panel(path)
+    coop = {"_coop": True, "_muse": True, "_size": "large"}
+    base = panel._stealth_geometry([coop])
+    assert base is not None
+    below = [{"_compact": True}] * 3
+    above = [{"_copilot": True, "_muse": False}]
+    for rows in ([coop] + below, above + [coop], above + [coop] + below):
+        geom = panel._stealth_geometry(rows)
+        assert geom.top() == base.top() and geom.height() == base.height(), rows
+    # 既定位置(覚えた場所なし)でも同じ
+    panel._manual_pos = None
+    base = panel._stealth_geometry([coop])
+    assert panel._stealth_geometry([coop] + below).top() == base.top()
+    assert panel._stealth_geometry(above + [coop] + below).top() == base.top()
+
+
 def test_stealth_strip_follows_normal_position():
     """帯は通常のブリッジ行と同じ縦位置・高さで、幅だけ細い。覚えた縦位置に追従し、
     Ctrl+ドラッグ(を模した保存)で動かした縦位置は通常の姿にも引き継がれる。"""
@@ -620,7 +644,7 @@ def test_stealth_strip_follows_normal_position():
     assert panel._stealth_mode
     rows = panel._rows
     coop = next(r for r in rows if r.get("_coop"))
-    top = cp.PAD_Y + sum(cp.row_height(r) for r in rows[:rows.index(coop)])
+    top = cp.PAD_Y     # 帯の縦位置は、ブリッジ行が単独で載ったときの位置(他の行で動かない)
     geom = panel.geometry()
     assert geom.width() == cp.coop_stage.STEALTH_W
     assert geom.height() == cp.row_height(coop)
@@ -655,6 +679,7 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_coop_view_actors,
              test_stealth_returns_one_second_after_mouse_leaves,
              test_stealth_expands_only_for_approval_and_alert,
+             test_stealth_strip_does_not_move_with_other_rows,
              test_stealth_strip_follows_normal_position]
 
 

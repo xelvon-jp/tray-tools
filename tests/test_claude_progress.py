@@ -562,6 +562,46 @@ def test_stealth_expands_only_for_approval_and_alert():
     panel.hide()
 
 
+def test_coop_view_actors():
+    """Muse と Claude の様子(作業中 / 入力待ち / 暇)は、tone とは別に個別に決まる。"""
+    now = time.time()
+    inputs = _tone_inputs(now)
+    a = lambda key: cp.cv.coop_view(*inputs[key][:1], inputs[key][1], now)["actors"]
+    assert a("work") == {"muse": "work", "claude": "idle"}
+    assert a("claude") == {"muse": "idle", "claude": "work"}
+    assert a("approval") == {"muse": "wait", "claude": "idle"}
+    assert a("sleep") == {"muse": "idle", "claude": "idle"}
+    # 二人が同時に別の状態: Muse は処理中、Claude は承認待ち
+    muse = dict(inputs["work"][0])
+    entries = [{"state": "ask", "asked": now - 30, "session_id": "a"}]
+    view = cp.cv.coop_view(muse, entries, now)
+    assert view["actors"] == {"muse": "work", "claude": "wait"}
+
+
+def test_stealth_returns_one_second_after_mouse_leaves():
+    """マウスを離したら、自動展開の残りに関わらず約1秒で帯に戻る。"""
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    path = _state_path()
+    cp.save_bridge_settings(size="small", stealth=True, state_path=path)
+    panel = _new_panel(path)
+    now = time.time()
+    muse, entries = _tone_inputs(now)["sleep"]
+    panel.set_entries(entries, None, muse)
+    panel._stealth_until = time.time() + 30      # 長く広げる指定が残っていても
+    panel.enterEvent(None)
+    assert panel._stealth_hover and not panel._stealth_mode
+    panel.leaveEvent(None)
+    assert not panel._stealth_hover
+    assert panel._stealth_until - time.time() <= cp.STEALTH_HIDE_DELAY_SEC + 0.1
+    assert cp.STEALTH_HIDE_DELAY_SEC == 1
+    panel._stealth_until = time.time() - 0.1     # 1秒たったことにする
+    panel._tick()
+    assert panel._stealth_mode
+    panel.hide()
+
+
 def test_stealth_strip_follows_normal_position():
     """帯は通常のブリッジ行と同じ縦位置・高さで、幅だけ細い。覚えた縦位置に追従し、
     Ctrl+ドラッグ(を模した保存)で動かした縦位置は通常の姿にも引き継がれる。"""
@@ -612,6 +652,8 @@ ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
              test_coop_height_sizes, test_panel_stealth_and_sizes,
              test_stealth_layout_rule, test_stealth_health,
              test_coop_view_lamps_and_wait_frac,
+             test_coop_view_actors,
+             test_stealth_returns_one_second_after_mouse_leaves,
              test_stealth_expands_only_for_approval_and_alert,
              test_stealth_strip_follows_normal_position]
 

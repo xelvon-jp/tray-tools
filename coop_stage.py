@@ -762,16 +762,18 @@ STEALTH_EDGE_W = 2           # 左端の状態色の縦線の太さ
 STEALTH_TINT_ALPHA = 46      # 帯全体にかける状態色の薄い色(0〜255)
 
 
-def _paint_app_icon(p, which, x0, y, w, anim, t):
+def _paint_app_icon(p, which, x0, y, w, state, t):
     """ステルスの帯の Claude / Muse のアイコン(アプリのアイコンを寄せて描いた
-    ベクタ。幅 w の正方形)。anim は view の clawd_anim / muse_anim で、
-    "sleep" なら薄く(眠っている)、"work" なら 1px 上下に弾ませる(作業中)。
+    ベクタ。幅 w の正方形)。state は view["actors"] の値で、3通りに描き分ける:
+      work(作業中)  = 緑の枠を付けて、1px 上下に弾ませる
+      wait(入力待ち) = 橙の枠をゆっくり点滅させる(陽太さんの許可待ち)
+      idle(暇)      = 枠なしで薄くする(作業を終えて指示待ち)
     画像ファイルは持たず、描き直すのでどの倍率でもにじまない。"""
-    bob = 1 if (anim == "work" and t % 600 < 300) else 0
+    bob = 1 if (state == "work" and t % 600 < 300) else 0
     p.save()
     try:
         p.setRenderHint(QPainter.Antialiasing, True)
-        if anim == "sleep":
+        if state == "idle":
             p.setOpacity(APP_ICON_DIM_ALPHA / 255.0)
         p.translate(x0, y - bob)
         box = QRectF(0.5, 0.5, w - 1, w - 1)
@@ -806,6 +808,14 @@ def _paint_app_icon(p, which, x0, y, w, anim, t):
             path.cubicTo(10.4 * s, 4.6 * s, 10.4 * s, 8.0 * s, 10.2 * s, 10.2 * s)
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
+        if state in ("work", "wait"):
+            frame = QColor(LAMP_COLORS["ok"] if state == "work" else LAMP_COLORS["warn"])
+            if state == "wait" and t % 1200 >= 600:
+                frame.setAlpha(70)
+            pen = QPen(frame, 1.6)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(0.8, 0.8, w - 1.6, w - 1.6), 3, 3)
     finally:
         p.restore()
 
@@ -874,10 +884,12 @@ def paint_stealth(p, rect, view, now, dpr=1.0):
     lay = stealth_layout(h, view.get("wait_frac") is not None)
     y = y0
     if lay["claw"]:
-        _paint_app_icon(p, "claude", x0, y, w, view.get("clawd_anim"), t)
+        _paint_app_icon(p, "claude", x0, y, w,
+                        (view.get("actors") or {}).get("claude"), t)
         y += STEALTH_CLAW_H + STEALTH_GAP
     if lay["muse"]:
-        _paint_app_icon(p, "muse", x0, y, w, view.get("muse_anim"), t)
+        _paint_app_icon(p, "muse", x0, y, w,
+                        (view.get("actors") or {}).get("muse"), t)
         y += STEALTH_MUSE_H + STEALTH_GAP
     if lay["lamp"]:
         state = stealth_health(view)

@@ -252,6 +252,7 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         "props": set(PROPS.get(tone, ())),
         "cards": _cards(muse, kind, ke, stopped, fail, now, paused,
                         desk=desk, entries=entries),
+        "actors": _actors(muse, kind, asking, running),
         "lamps": _lamps(muse, kind, ke, stopped, fail, now, paused,
                         desk=desk, entries=entries),
         "wait_frac": _wait_frac(tone, kind, elapsed),
@@ -348,6 +349,29 @@ def _claude_card(muse, entries):
 
 
 LAMP_OK, LAMP_WARN, LAMP_BAD, LAMP_WORK, LAMP_IDLE = "ok", "warn", "bad", "work", "idle"
+ACTOR_WORK, ACTOR_WAIT, ACTOR_IDLE = "work", "wait", "idle"
+
+
+def _actors(muse, kind, asking, running) -> dict:
+    """Muse と Claude それぞれの様子(ステルスの帯のアイコン用)。tone は全体で1つだが、
+    二人は別々に動くので、ここで個別に決める。
+      work = 作業中 / wait = 入力待ち(陽太さんの承認・許可を待っている) /
+      idle = 作業を終えて暇(指示待ち)
+    Muse は処理中・応答中が work、承認待ちが wait。Claude はセッションが
+    実行中、または見張りに起こされて確認中が work、承認待ち(ask)が wait。"""
+    if kind in ("processing", "responding"):
+        muse_state = ACTOR_WORK
+    elif kind == "approval":
+        muse_state = ACTOR_WAIT
+    else:
+        muse_state = ACTOR_IDLE
+    if asking:
+        claude_state = ACTOR_WAIT
+    elif running or muse.get("state") == "claude":
+        claude_state = ACTOR_WORK
+    else:
+        claude_state = ACTOR_IDLE
+    return {"muse": muse_state, "claude": claude_state}
 
 
 def _wait_frac(tone, kind, elapsed):

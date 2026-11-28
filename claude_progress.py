@@ -160,7 +160,7 @@ BRIDGE_SIZES = ("large", "medium", "small")
 BRIDGE_SIZE_LABELS = {"large": "大", "medium": "中", "small": "小"}
 STEALTH_SHOW_SEC = 10       # 状態変化で帯から広げたとき、広げておく秒数
 STEALTH_EXPAND_TONES = ("approval", "alert")   # これらになったときだけ自動で広げる
-STEALTH_HIDE_DELAY_SEC = 3  # マウスが離れてから帯に戻るまでの秒数
+STEALTH_HIDE_DELAY_SEC = 1  # マウスが離れてから帯に戻るまでの秒数
 
 
 def load_bridge_size(state_path=None) -> str:
@@ -985,11 +985,11 @@ class ClaudeProgressPanel(QWidget):
 
     def leaveEvent(self, _event):
         if self._stealth_hover:
-            # 離れたら少し置いて帯に戻る。その間に状態変化があれば _tick 側が
-            # 広げ直す(こちらは「いつまで広げるか」の下限を置くだけ)。
+            # 離れたら STEALTH_HIDE_DELAY_SEC 秒で帯に戻る(それまでの自動展開の残りより
+            # 優先する。マウスで見終わったのだから、長居はさせない)。その間に承認待ち・
+            # 異常になれば _tick 側が広げ直す。
             self._stealth_hover = False
-            self._stealth_until = max(self._stealth_until,
-                                      time.time() + STEALTH_HIDE_DELAY_SEC)
+            self._stealth_until = time.time() + STEALTH_HIDE_DELAY_SEC
             self._tick()
         if self._hover != -1 or self._hover_close != -1 or self._hover_pause != -1:
             self._hover = self._hover_close = self._hover_pause = -1

@@ -5174,6 +5174,14 @@ class ScriptRunnerWindow(QWidget):
             self._loop_marks["run_start"] = self._run_started_at
             self._loop_marks["name"] = item.name
         self._diag(f"実行開始: {item.name}", ai=item.ai or None)
+        # 作成AI (# PHAL-AI:) と実行先の食い違いは警告だけ。止めない (2.92)。
+        try:
+            warning = core.ai_mismatch_warning(
+                core.read_declared_ai(item.path), item.ai)
+            if warning:
+                self._diag(warning, ai=item.ai or None)
+        except Exception:  # noqa: BLE001  警告は実行を止めない
+            pass
         # 実行手数を数えて、モニタ表示用の状態を出す。
         self._phal_step += 1
         self._display_item = item

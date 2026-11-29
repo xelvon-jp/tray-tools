@@ -3540,6 +3540,34 @@ def test_command_history_record_and_cap():
             Path(td) / "none.json") == []
 
 
+# ---------------------------------------------------------------
+# 作成AI (# PHAL-AI:) の読み取りと食い違い警告 (2.92)
+# ---------------------------------------------------------------
+def test_phal_ai_declared_and_mismatch():
+    head = "#!phal python\n# 1-383 PHAL 2.90 パッチ (概要)\n"
+    ex = core.extract_declared_ai
+    assert ex(head + "print(1)\n") == ""                      # 無し
+    assert ex(head + "# PHAL-AI: Claude\nprint(1)\n") == "Claude"
+    assert ex(head + "# phal-ai:   copilot  \nx=1\n") == "Copilot"
+    assert ex("﻿" + head + "# PHAL-AI: MUSE\n") == "Muse"
+    assert ex(head + "# メモ\n# PHAL-AI: Muse\nx=1\n") == "Muse"  # ブロック内
+    assert ex(head + "\n# PHAL-AI: Muse\n") == ""             # 空行で終わり
+    assert ex(head + "x=1\n# PHAL-AI: Muse\n") == ""          # コードの後
+    assert ex("# PHAL-AI: Muse\n# a\n") == ""                 # 1行目は対象外
+    assert ex(head + "# PHAL-AI: アカリ\n") == ""             # 不正な名前
+    assert ex(head + "# PHAL-AI:\n") == ""
+    w = core.ai_mismatch_warning
+    assert w("Claude", "Copilot") == (
+        "[警告] パッチの作成AI=Claude と実行先=Copilot が違います")
+    assert w("Claude", "claude") == "" and w(" Muse ", "Muse") == ""
+    assert w("", "Copilot") == "" and w("Claude", "") == ""
+    assert w(None, None) == ""
+    with tempfile.TemporaryDirectory() as d:
+        p = write(Path(d), "1-1_x.phal", head + "# PHAL-AI: Claude\n")
+        assert core.read_declared_ai(p) == "Claude"
+        assert core.read_declared_ai(Path(d) / "none.phal") == ""
+
+
 def test_send_mismatch_qr_text():
     # 送信診断QR の中身 (2.60): 版数・対象・項目・診断の文面が
     # 入り、QR 1枚 (960バイト) に収まる。
@@ -3896,6 +3924,7 @@ if __name__ == "__main__":
         test_file_range_slicing,
         test_status_qr_text,
         test_send_mismatch_qr_text,
+        test_phal_ai_declared_and_mismatch,
     ]
     # 1件の失敗で止めず、最後まで回して集計を出す
     # (test_copilot_loop.py の実行器と同じ作法、2.91)。

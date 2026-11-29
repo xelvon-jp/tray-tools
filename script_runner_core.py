@@ -5298,6 +5298,63 @@ def extract_summary(path) -> str:
 
 
 # ---------------------------------------------------------------
+# パッチの作成AI (# PHAL-AI:) と実行先の食い違い警告 (2.92)
+# ---------------------------------------------------------------
+PHAL_AI_NAMES = ("Muse", "Copilot", "Claude")
+_PHAL_AI_LINE_RE = re.compile(r"^#\s*PHAL-AI\s*:\s*(.*?)\s*$", re.IGNORECASE)
+_PHAL_AI_SCAN_LINES = 10
+
+
+def extract_declared_ai(text) -> str:
+    """.phal の先頭コメントブロックから「# PHAL-AI: 名前」の名前を返す。
+
+    規則: 1行目 (shebang、#!phal ...) は飛ばし、2行目以降で「#」で
+    始まる行が続く間 (最初のコメントブロック、先頭10行まで) を読む。
+    空行・コードが来たらそこで打ち切る。最初に見つかった行を採用する
+    (通常は3行目)。名前は PHAL_AI_NAMES (Muse / Copilot / Claude) の
+    どれかに限り、大文字小文字・前後の空白は無視して正規の綴りで
+    返す。行が無い・名前が不正 (呼び名のアカリ等を含む) なら ""。"""
+    lines = (text or "").lstrip("\ufeff").splitlines()
+    for line in lines[1:_PHAL_AI_SCAN_LINES]:
+        stripped = line.strip()
+        if not stripped.startswith("#"):
+            break
+        match = _PHAL_AI_LINE_RE.match(stripped)
+        if match:
+            wanted = match.group(1).strip().lower()
+            for name in PHAL_AI_NAMES:
+                if name.lower() == wanted:
+                    return name
+            return ""
+    return ""
+
+
+def read_declared_ai(path) -> str:
+    """ファイルの先頭だけを読んで extract_declared_ai に渡す。"""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(4096)
+    except OSError:
+        return ""
+    return extract_declared_ai(raw.decode("utf-8-sig", errors="replace"))
+
+
+def ai_mismatch_warning(declared, target) -> str:
+    """作成AI (declared) と実行先 (target = item.ai) の食い違い警告文。
+
+    どちらかが空なら (行が無い・出どころ不明) ""。比較は大文字小文字
+    を区別せず、前後の空白は無視する。警告だけで実行は止めない。"""
+    declared = (declared or "").strip()
+    target = (target or "").strip()
+    if not declared or not target:
+        return ""
+    if declared.lower() == target.lower():
+        return ""
+    return (f"[警告] パッチの作成AI={declared} と実行先={target} "
+            "が違います")
+
+
+# ---------------------------------------------------------------
 # クリップボードに入れる文
 # ---------------------------------------------------------------
 def truncate_text(text: str, head_lines: int = 200, tail_lines: int = 50,

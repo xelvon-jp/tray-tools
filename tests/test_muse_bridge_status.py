@@ -449,6 +449,86 @@ def test_request_rows_bad_input_is_quiet():
     assert mbs.request_rows(data, NOW) == []
 
 
+# ---- 質問待ち(input)と取り下げ(canceled)(見張り v71) ----
+
+def _ask_req(to="陽太さん", ago=300, text="どちらにしますか", rid="req-20261129-02",
+             **extra):
+    e = _req(rid=rid, stage="input", detected=1000, saved=990, ack=900,
+             input=ago)
+    e.update({"ask_to": to, "ask_text": text, "ask_wait_sec": ago,
+              "ask_total_sec": ago, "ask_stale": False, "prev_stage": "ack"})
+    e.update(extra)
+    return e
+
+
+def test_ask_target_normalizes():
+    assert mbs.ask_target("陽太さん") == "user"
+    assert mbs.ask_target(" 陽太 さん ") == "user"
+    assert mbs.ask_target("Nagato") == "user"
+    assert mbs.ask_target("アカリ") == "muse"
+    assert mbs.ask_target("アオイ") == "claude"
+    assert mbs.ask_target("ミドリ") == "claude"
+    assert mbs.ask_target("宛先不明") == "unknown"
+    assert mbs.ask_target(None) == "unknown"
+    assert mbs.ask_target("") == "unknown"
+
+
+def test_request_rows_input_to_user():
+    rows = mbs.request_rows({"requests": [_ask_req()]}, NOW)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["stage"] == "input" and r["stage_label"] == "質問待ち"
+    assert not r["finished"]
+    assert r["label"] == "質問待ち → 陽太さん 5分00秒"
+    assert r["note"] == "どちらにしますか" and r["warn"] == "none"
+    assert r["ask"]["target"] == "user" and r["fraction"] == 0.8
+    # 受領から30分経っていても、質問待ちを「止まり」の注意にはしない
+    old = _ask_req(ago=1500)
+    old["times"]["ack"] = NOW - 7200
+    assert mbs.request_rows({"requests": [old]}, NOW)[0]["warn"] == "none"
+
+
+def test_request_rows_input_stale_and_unknown():
+    r = mbs.request_rows({"requests": [_ask_req(ago=4000, ask_stale=True)]}, NOW)[0]
+    assert r["warn"] == "warn" and "返事が" in r["note"] and r["ask"]["stale"]
+    # 宛先不明は明示し、注意にする
+    r = mbs.request_rows({"requests": [_ask_req(to="宛先不明")]}, NOW)[0]
+    assert r["label"].startswith("質問待ち → 宛先不明")
+    assert r["warn"] == "warn" and r["ask"]["target"] == "unknown"
+    r = mbs.request_rows({"requests": [_ask_req(to=None)]}, NOW)[0]
+    assert r["ask"]["to"] == "宛先不明"
+    # prev_stage が working なら進みも戻り先に合わせる
+    r = mbs.request_rows({"requests": [_ask_req(prev_stage="working")]}, NOW)[0]
+    assert r["fraction"] == 0.94
+
+
+def test_request_rows_canceled():
+    e = _req(stage="canceled", detected=900, saved=890, ack=800, canceled=60,
+             reason="やらないことにしました")
+    e["done_at"] = NOW - 60
+    rows = mbs.request_rows({"requests": [e]}, NOW)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["stage"] == "canceled" and r["label"] == "取り下げ"
+    assert r["finished"] and r["warn"] == "none"
+    assert r["note"] == "やらないことにしました" and r["fraction"] == 1.0
+    # 24時間を過ぎたら出さない
+    e["done_at"] = NOW - mbs.REQ_DONE_TTL_SEC - 1
+    assert mbs.request_rows({"requests": [e]}, NOW) == []
+
+
+def test_input_asks_lists_all_oldest_first():
+    reqs = [_ask_req(ago=100, rid="req-a"), _ask_req(ago=900, rid="req-b"),
+            _req(rid="req-c", stage="ack", detected=50, saved=40, ack=30)]
+    reqs += [_req(rid=f"req-n{i}", stage="ack", detected=50, saved=40, ack=30)
+             for i in range(8)]
+    rows = mbs.input_asks({"requests": reqs}, NOW)
+    assert [r["id"] for r in rows] == ["req-b", "req-a"]
+    assert mbs.input_asks(None, NOW) == []
+    assert mbs.input_asks({"last_poll": NOW - mbs.FORGET_SEC - 1,
+                           "requests": reqs}, NOW) == []
+
+
 ALL_TESTS = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
 

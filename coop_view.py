@@ -125,6 +125,27 @@ def _auto_view(muse, now):
             "elapsed": now - at}
 
 
+def _ask_view(muse, now):
+    """質問待ち(依頼の stage=input)から連携ステージ用の要約を作る純関数。
+
+    user: 陽太さん宛て・宛先不明の質問(橙のバナーにする。宛先不明は書き忘れに
+          気づけるよう陽太さんと同じ扱い)のうち、いちばん待たせているもの(行)。
+    agents: 宛先が agent の質問の宛先の集合("muse" | "claude")。背景は付けず、
+          その agent を「入力待ち」にするだけ。
+    stale: 60分超の質問があるときの注意文(無ければ None)。"""
+    rows = mbs.input_asks(muse, now)
+    user, agents, stale = None, set(), None
+    for r in rows:   # 待たせている順
+        a = r["ask"]
+        if a["target"] in ("muse", "claude"):
+            agents.add(a["target"])
+        elif user is None:
+            user = r
+        if a["stale"] and stale is None:
+            stale = f"質問が{mbs.fmt_dur(a['wait_sec'])}返事待ち({a['to']})"
+    return {"user": user, "agents": agents, "stale": stale}
+
+
 def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=None):
     """連携ステージの表示内容(dict)。出さないなら None。
 
@@ -169,6 +190,8 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
     asking = [e for e in entries if e.get("state") == "ask"]
     pb = _pb_view(desk, now)
     auto = _auto_view(muse, now)
+    ask = _ask_view(muse, now)
+    ask_row = ask["user"]
 
     if paused:
         # 休止中は last_poll が進まなくても「止まっている」とは言わない
@@ -207,6 +230,13 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         tone, title, sub = "alert", "Muse が返事をしていません", "Claude の発言に未返答です"
     elif kind == "unknown" and ke >= UNKNOWN_ALERT_SEC:
         tone, title, sub = "alert", "状態が分かりません", "Muse の画面を判定できません"
+    elif ask_row is not None:
+        # 陽太さん(または宛先不明)宛ての質問待ち。承認待ちと同じ橙の扱い。
+        a = ask_row["ask"]
+        tone = "approval"
+        title = f"質問待ち（{a['to']}）"
+        sub = a["text"] or ask_row["title"] or ask_row["id"]
+        elapsed = a["total_sec"]
     elif pb is not None:
         tone, title, sub, elapsed = pb["tone"], pb["title"], pb["sub"], pb["elapsed"]
     elif auto is not None:
@@ -252,10 +282,11 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         "props": set(PROPS.get(tone, ())),
         "cards": _cards(muse, kind, ke, stopped, fail, now, paused,
                         desk=desk, entries=entries),
-        "actors": _actors(muse, kind, asking, running),
+        "actors": _actors(muse, kind, asking, running, ask["agents"]),
         "lamps": _lamps(muse, kind, ke, stopped, fail, now, paused,
                         desk=desk, entries=entries),
-        "wait_frac": _wait_frac(tone, kind, elapsed),
+        "wait_frac": _wait_frac(tone, kind, elapsed, ask_row is not None
+                                and kind != "approval"),
         "flag_up": kind == "approval",
         "route": muse.get("route") if isinstance(muse.get("route"), str) else None,
         "pb_active": bool(pb and desk.get("state") == "running"),
@@ -264,7 +295,10 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         "all_idle": all_idle,
         "paused": bool(paused),
         "self": mbs.self_report(muse, now),
-        "caution": mbs.self_caution(muse, now),
+        # 自己申告の食い違いを優先し、無ければ質問の返事待ち(60分超)を注意にする
+        "caution": mbs.self_caution(muse, now) or ask["stale"],
+        "ask": ({"to": ask_row["ask"]["to"], "text": ask_row["ask"]["text"]}
+                if ask_row is not None else None),
         "flights": bev.flights(events, now) if events else [],
         "tape": bev.tape_lines(events, now) if events else [],
     }
@@ -352,7 +386,7 @@ LAMP_OK, LAMP_WARN, LAMP_BAD, LAMP_WORK, LAMP_IDLE = "ok", "warn", "bad", "work"
 ACTOR_WORK, ACTOR_WAIT, ACTOR_IDLE = "work", "wait", "idle"
 
 
-def _actors(muse, kind, asking, running) -> dict:
+def _actors(muse, kind, asking, running, ask_agents=()) -> dict:
     """Muse と Claude それぞれの様子(ステルスの帯のアイコン用)。tone は全体で1つだが、
     二人は別々に動くので、ここで個別に決める。
       work = 作業中 / wait = 入力待ち(陽太さんの承認・許可を待っている) /
@@ -371,10 +405,18 @@ def _actors(muse, kind, asking, running) -> dict:
         claude_state = ACTOR_WORK
     else:
         claude_state = ACTOR_IDLE
+    # agent 宛ての質問待ち: 宛先を「入力待ち」にする(作業中のものは作業中のまま)
+    if "muse" in ask_agents and muse_state == ACTOR_IDLE:
+        muse_state = ACTOR_WAIT
+    if "claude" in ask_agents and claude_state == ACTOR_IDLE:
+        claude_state = ACTOR_WAIT
     return {"muse": muse_state, "claude": claude_state}
 
 
-def _wait_frac(tone, kind, elapsed):
+ASK_METER_SEC = mbs.ASK_STALE_SEC   # 質問待ちのゲージが満杯(赤)になる秒数
+
+
+def _wait_frac(tone, kind, elapsed, ask=False):
     """待ち時間メーター(ステルスの帯)の満ち具合 0〜1。陽太さん待ち(承認など)と
     異常のときだけ出し、それ以外は None(空のメーター)。承認待ちは
     APPROVAL_ALERT_SEC、Muse の未返答は NO_REPLY_ALERT_SEC を満杯(赤)とする。"""
@@ -382,7 +424,8 @@ def _wait_frac(tone, kind, elapsed):
         return 1.0
     if tone != "approval" or elapsed is None:
         return None
-    limit = NO_REPLY_ALERT_SEC if kind == "no_reply" else APPROVAL_ALERT_SEC
+    limit = (ASK_METER_SEC if ask else
+             NO_REPLY_ALERT_SEC if kind == "no_reply" else APPROVAL_ALERT_SEC)
     return max(0.0, min(1.0, elapsed / limit))
 
 

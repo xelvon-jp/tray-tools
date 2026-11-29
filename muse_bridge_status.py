@@ -353,10 +353,12 @@ def panel_view(data, now=None):
 # 知らない段階は行ごと捨てていたので、v63 以降は進行中の依頼が見えなくなっていた(2026-11-14)。
 REQ_FRACTIONS = {"detected": 0.4, "saved": 0.6, "ack": 0.8, "woke": 0.83,
                  "read": 0.86, "accepted": 0.9, "working": 0.94,
+                 "input": 0.8, "canceled": 1.0,
                  "done": 1.0, "failed": 1.0}
 REQ_STAGE_LABELS = {"detected": "検知", "saved": "保存", "ack": "受領",
                     "woke": "起床", "read": "読了", "accepted": "受付",
                     "working": "作業中",
+                    "input": "質問待ち", "canceled": "取り下げ",
                     "done": "完了", "failed": "失敗"}
 REQ_MAX_ACTIVE = 5      # 進行中は新しい順にこの数まで
 REQ_MAX_FINISHED = 3    # 終わったばかりの完了は新しい順にこの数まで
@@ -369,6 +371,30 @@ REQ_SPANS = (("detected", "saved", 60),
              ("saved", "ack", 60),
              ("ack", "done", 30 * 60))
 REQ_NO_ACK_RED_SEC = REQ_LATE_SEC  # 受領が無く遅延(late)になったら赤(red)
+# 質問待ち(input)・取り下げ(canceled)は見張り v71 から(spec-a2a-states.md)。
+# input は誰かの返事が要って止まっている段階。終わりではない。ask_stale(60分超)は
+# 見張りが付ける。canceled は終わり(見張りが24時間で消す。出ていれば描くだけ)。
+ASK_STALE_SEC = 3600
+ASK_UNKNOWN = "宛先不明"
+
+
+def ask_target(ask_to) -> str:
+    """質問の宛先を "user"(陽太さん) | "muse"(アカリ) | "claude"(アオイ・ミドリ) |
+    "unknown"(宛先不明・読めない)に正規化する。宛先を省いた質問を陽太さん扱いに
+    しない(書き忘れに気づけるよう unknown。仕様5節)。"""
+    if not isinstance(ask_to, str):
+        return "unknown"
+    t = ask_to.strip().replace(" ", "").replace("　", "")
+    low = t.lower()
+    if "宛先不明" in t:
+        return "unknown"
+    if "陽太" in t or low.startswith(("nagato", "yota", "user")):
+        return "user"
+    if "アカリ" in t or "あかり" in t or low.startswith(("akari", "muse")):
+        return "muse"
+    if "アオイ" in t or "ミドリ" in t or low.startswith(("aoi", "midori", "ao")):
+        return "claude"
+    return "unknown"
 
 
 def _no_ack_late(entry, now, earliest, late):
@@ -394,14 +420,14 @@ def _req_row(entry, now):
         return None
     times = {}
     for name in ("detected", "saved", "ack", "woke", "read", "accepted",
-                 "working", "done"):
+                 "working", "input", "canceled", "done"):
         v = raw_times.get(name)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
             times[name] = v
     if not times:
         return None
     updated = _num(entry, "updated")
-    finished = stage in ("done", "failed")
+    finished = stage in ("done", "failed", "canceled")
     # 終わった時刻(done_at → times の done → updated の順。欠けたら他方で代用)
     ended = _num(entry, "done_at") or times.get("done") or updated
     if ended is None:
@@ -420,7 +446,36 @@ def _req_row(entry, now):
     # 同じ薄い警告に留める(2026-11-13 の討論、テーマ14)。
     stalled = entry.get("stalled") is True
     warn, note = "none", ""
-    if stage == "done":
+    ask = None
+    if stage == "input":
+        # 質問待ち: 段階間の目安(受領から30分など)は当てない。止まりではなく返事待ち。
+        to = entry.get("ask_to")
+        to = to.strip() if isinstance(to, str) and to.strip() else ""
+        target = ask_target(to)
+        shown_to = ASK_UNKNOWN if target == "unknown" else to
+        text = entry.get("ask_text")
+        text = text.strip() if isinstance(text, str) else ""
+        ask_at = _num(entry, "ask_at") or _num(entry, "ask_since")             or times.get("input")
+        wait = _num(entry, "ask_wait_sec")
+        if wait is None and ask_at is not None:
+            wait = max(0.0, now - ask_at)
+        total = _num(entry, "ask_total_sec")
+        stale = entry.get("ask_stale") is True or (
+            wait is not None and wait >= ASK_STALE_SEC)
+        prev = entry.get("prev_stage")
+        ask = {"to": shown_to, "target": target, "text": text, "wait_sec": wait,
+               "total_sec": total if total is not None else wait,
+               "stale": stale,
+               "prev_stage": prev if prev in REQ_STAGE_LABELS else None}
+        if stale:
+            warn, note = "warn", f"{shown_to}の返事が{fmt_dur(wait)}来ていません"
+        elif target == "unknown":
+            warn, note = "warn", "宛先が書かれていません"
+        if text:
+            note = (text + "・" + note) if note else text
+    elif stage == "canceled":
+        note = reason or ""
+    elif stage == "done":
         # 完了したら注意の色は戻す。受領の遅れだけ小さな印で残す(2026-11-13 合意)
         if late and ack_wait is not None:
             note = f"受領まで{fmt_dur(ack_wait)}"
@@ -454,6 +509,9 @@ def _req_row(entry, now):
     stage_at = ended if finished else times.get(stage)
     if finished or stage_at is None:
         label = REQ_STAGE_LABELS[stage]
+    elif ask is not None:
+        wait = ask["wait_sec"]
+        label = f"質問待ち → {ask['to']}" + (f" {fmt_dur(wait)}" if wait is not None else "")
     else:
         label = f"{REQ_STAGE_LABELS[stage]} {fmt_dur(now - stage_at)}"
     title = entry.get("title")
@@ -462,11 +520,13 @@ def _req_row(entry, now):
         "title": title.strip() if isinstance(title, str) else "",
         "stage": stage,
         "stage_label": REQ_STAGE_LABELS[stage],
-        "fraction": REQ_FRACTIONS[stage],
+        "fraction": (REQ_FRACTIONS.get(ask["prev_stage"], REQ_FRACTIONS["input"])
+                     if ask else REQ_FRACTIONS[stage]),
+        "ask": ask,
         "warn": warn,
         "label": label,
         "note": note,
-        "fail_reason": reason if stage == "failed" else None,
+        "fail_reason": reason if stage in ("failed", "canceled") else None,
         "finished": finished,
         "kind": entry.get("kind") if entry.get("kind") in ("task", "note")
                 else "task",
@@ -500,7 +560,7 @@ def request_rows(data, now=None) -> list:
     raw = data.get("requests")
     if not isinstance(raw, list):
         return []
-    active, failed, done_fresh, done_pool = [], [], [], []
+    active, failed, done_fresh, done_pool, canceled = [], [], [], [], []
     for entry in raw:
         if not isinstance(entry, dict):
             continue
@@ -517,6 +577,10 @@ def request_rows(data, now=None) -> list:
                 continue
             (done_fresh if age <= REQ_DONE_COLLAPSE_SEC
              else done_pool).append(row)
+        elif row["stage"] == "canceled":
+            ended = row["ended_at"] if row["ended_at"] is not None                 else row["sent_at"]
+            if now - ended <= REQ_DONE_TTL_SEC:
+                canceled.append(row)
         elif row["finished"]:
             failed.append(row)
         else:
@@ -532,7 +596,8 @@ def request_rows(data, now=None) -> list:
     done_fresh = _by_ended(done_fresh)
     done_pool.extend(done_fresh[REQ_MAX_FINISHED:])
     done_fresh = done_fresh[:REQ_MAX_FINISHED]
-    rows = active[:REQ_MAX_ACTIVE] + failed + done_fresh
+    canceled = _by_ended(canceled)[:REQ_MAX_FINISHED]
+    rows = active[:REQ_MAX_ACTIVE] + failed + canceled + done_fresh
     if done_pool:
         done_pool = _by_ended(done_pool)
         last = done_pool[0]
@@ -555,6 +620,7 @@ def request_rows(data, now=None) -> list:
             "ack_wait_sec": None,
             "late": False,
             "stalled": False,
+            "ask": None,
             "sent_at": last["sent_at"],
             "ended_at": last["ended_at"],
             # ✕で閉じた判定のキー。畳んだ中身が変われば(キーが変われば)また出る。
@@ -562,3 +628,30 @@ def request_rows(data, now=None) -> list:
                     last["id"], last["ended_at"]),
         })
     return rows
+
+
+def input_asks(data, now=None) -> list:
+    """質問待ち(stage=input)の依頼の行を、request_rows の上限や並びに関係なく
+    すべて返す純関数(連携ステージが「陽太さん待ち」などを決めるのに使う)。
+    古い順(待たせている時間が長いもの先頭)。見張りが止まって FORGET_SEC を
+    過ぎたファイルは空。"""
+    if not isinstance(data, dict):
+        return []
+    now = time.time() if now is None else now
+    last_poll = _num(data, "last_poll")
+    if last_poll is not None and now - last_poll > FORGET_SEC:
+        return []
+    raw = data.get("requests")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict) or entry.get("kind") == "note":
+            continue
+        if entry.get("stage") != "input":
+            continue
+        row = _req_row(entry, now)
+        if row is not None and row.get("ask"):
+            out.append(row)
+    out.sort(key=lambda r: -(r["ask"]["total_sec"] or 0))
+    return out

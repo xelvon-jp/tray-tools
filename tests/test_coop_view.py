@@ -379,6 +379,69 @@ def test_mirror_bad():
     assert view(muse(mirror=fresh))["mirror_bad"] is False
 
 
+def _ask(to="陽太さん", ago=120, text="どちらにしますか", rid="req-20261129-03", **extra):
+    e = {"id": rid, "title": "件名", "stage": "input",
+         "times": {"detected": NOW - 900, "saved": NOW - 890, "ack": NOW - 800,
+                   "input": NOW - ago},
+         "updated": NOW - ago, "ask_to": to, "ask_text": text,
+         "ask_wait_sec": ago, "ask_total_sec": ago, "ask_stale": False,
+         "prev_stage": "ack"}
+    e.update(extra)
+    return e
+
+
+def test_ask_to_user_is_orange_approval():
+    v = view(muse(requests=[_ask()]))
+    assert v["tone"] == "approval"
+    assert v["banner_title"] == "質問待ち（陽太さん）"
+    assert v["banner_sub"] == "どちらにしますか" and v["banner_time"] == "2分00秒"
+    assert v["ask"] == {"to": "陽太さん", "text": "どちらにしますか"}
+    # ゲージは60分で満杯(承認待ちの180秒ではない)
+    assert abs(v["wait_frac"] - 120 / 3600) < 1e-9
+    assert v["caution"] is None and not v["all_idle"]
+
+
+def test_ask_unknown_is_orange_too():
+    v = view(muse(requests=[_ask(to="宛先不明")]))
+    assert v["tone"] == "approval" and v["banner_title"] == "質問待ち（宛先不明）"
+
+
+def test_ask_to_agent_only_marks_actor_wait():
+    v = view(muse(requests=[_ask(to="アカリ")]))
+    assert v["tone"] == "sleep" and v["all_idle"]          # 背景(橙)は付けない
+    assert v["actors"] == {"muse": "wait", "claude": "idle"}
+    v = view(muse(requests=[_ask(to="ミドリ")]))
+    assert v["actors"] == {"muse": "idle", "claude": "wait"}
+    v = view(muse(requests=[_ask(to="アオイ")]))
+    assert v["actors"]["claude"] == "wait"
+    # 作業中の agent は作業中のまま
+    v = view(muse(kind="processing", requests=[_ask(to="アカリ")]))
+    assert v["actors"]["muse"] == "work"
+
+
+def test_ask_stale_sets_caution():
+    v = view(muse(requests=[_ask(ago=4000, ask_stale=True)]))
+    assert v["caution"] and "返事待ち" in v["caution"]
+    v = view(muse(requests=[_ask(to="アカリ", ago=4000, ask_stale=True)]))
+    assert v["tone"] == "sleep" and v["caution"]
+    # 自己申告の食い違いがあればそちらを優先する(既存の挙動)
+    m = muse(kind="idle", requests=[_ask(ago=4000, ask_stale=True)],
+             muse_self={"state": "working", "summary": "x", "at": NOW - 30})
+    assert "食い違っています" in view(m)["caution"]
+
+
+def test_ask_does_not_override_alerts_or_real_approval():
+    v = view(muse(last_poll=NOW - 91, requests=[_ask()]))
+    assert v["tone"] == "alert" and v["banner_title"] == "見張りが止まっています"
+    v = view(muse(kind="approval", kind_since=NOW - 30, cards=1,
+                  requests=[_ask()]))
+    assert v["banner_title"] == "Muse が承認待ち"
+    # 取り下げ・ふつうの依頼は何も変えない
+    c = dict(_ask(), stage="canceled")
+    v = view(muse(requests=[c]))
+    assert v["tone"] == "sleep" and v["all_idle"] and v["ask"] is None
+
+
 ALL_TESTS = [test_none_cases, test_stopped_wins, test_mailbox_fail, test_route_label,
              test_mirror_bad,
              test_route_mailbox_wording, test_desk_and_claude_cards,
@@ -388,7 +451,10 @@ ALL_TESTS = [test_none_cases, test_stopped_wins, test_mailbox_fail, test_route_l
              test_done_window, test_sleep_default, test_cards,
              test_kind_without_kind_since_falls_back, test_negative_last_approval_sec_is_clamped,
              test_state_claude_overrides_stale_kind, test_all_idle_flag, test_paused_view,
-             test_all_idle_elapsed_counts_from_both_idle]
+             test_all_idle_elapsed_counts_from_both_idle,
+             test_ask_to_user_is_orange_approval, test_ask_unknown_is_orange_too,
+             test_ask_to_agent_only_marks_actor_wait, test_ask_stale_sets_caution,
+             test_ask_does_not_override_alerts_or_real_approval]
 
 
 if __name__ == "__main__":

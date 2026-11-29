@@ -861,9 +861,13 @@ class ClaudeProgressPanel(QWidget):
         バーは段階の進み(検知 2/5 → 完了 5/5。送信は見張りからは見えない)。
         割合・注意・ラベルは muse_bridge_status.request_rows が計算済み
         (描くときに計算し直さない)。色は、完了=緑、畳んだ完了=灰緑、
-        失敗と赤信号=赤、注意=橙、それ以外は実行中の青。"""
+        失敗と赤信号=赤、注意=橙、質問待ち=橙、取り下げ=灰、それ以外は実行中の青。"""
         if entry["stage"] == "summary":
             color = MUSE_TONE_COLORS["calm"]
+        elif entry["stage"] == "canceled":
+            color = MUSE_TONE_COLORS["calm"]      # 取り下げは灰色(終わり)
+        elif entry["stage"] == "input":
+            color = MUSE_TONE_COLORS["warn"]      # 質問待ちは橙(承認待ちと同じ系統)
         elif entry["stage"] == "done":
             color = STATE_COLORS[cs.DONE]
         elif entry["stage"] == "failed" or entry["warn"] == "red":
@@ -883,7 +887,8 @@ class ClaudeProgressPanel(QWidget):
         tail_w = fm.horizontalAdvance(tail)
         head = QRect(inner.left(), inner.top(), inner.width() - CLOSE_SIZE - CLOSE_GAP,
                      fm.height())
-        p.setPen(color if entry["warn"] != "none" else SUBTEXT)
+        p.setPen(color if (entry["warn"] != "none" or entry["stage"] == "input")
+                 else SUBTEXT)
         p.drawText(head, Qt.AlignRight | Qt.AlignVCenter, tail)
         p.setPen(TEXT)
         name = fm.elidedText(entry["title"] or entry["id"], Qt.ElideRight,
@@ -909,7 +914,8 @@ class ClaudeProgressPanel(QWidget):
             sub = (sub + "・" if sub else "") + entry["note"]
         p.setFont(self._sub_font)
         sub_fm = QFontMetrics(self._sub_font)
-        p.setPen(color if (entry["warn"] != "none" or entry["stage"] == "failed")
+        p.setPen(color if (entry["warn"] != "none"
+                           or entry["stage"] in ("failed", "input"))
                  else SUBTEXT)
         sub_rect = QRect(inner.left(), int(track.bottom()) + 2, inner.width(),
                          sub_fm.height())

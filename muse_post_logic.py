@@ -8,6 +8,7 @@
 # ここには判断だけを置き、comtypes・copilot_loop は一切 import しない。
 # UIA で実際に窓を扱う側は muse_post.py に残してある。
 import datetime
+import os
 import re
 
 # --- Muse アプリの見え方(2026-11-04 実測。muse_post.py から移設) -----------
@@ -512,3 +513,112 @@ def match_chat_buttons(button_names, title):
         if name == title or any(name == title + s for s in CHAT_UNREAD_SUFFIXES):
             out.append(name)
     return out
+
+
+# =========================================================================
+# 受け口の表(docs/reception.md)から送り先チャットを決める(--to、2026-11-30)
+# =========================================================================
+# 「いま表示中のチャット」で送り先を決めると、陽太さんが別のチャットを開いていた
+# だけで別の相手に届く。送り先は表(| 役割 | チャット名 | chat_id | 更新日 |)から決める。
+RECEPTION_ENV = "MUSE_RECEPTION"
+DEFAULT_RECEPTION_PATH = r"R:\claude\collab-workspace\docs\reception.md"
+DEFAULT_TO = "アオイ取り次ぎ"
+
+
+def reception_path(override=None):
+    """表のパス。引数 > 環境変数 > 既定 の順。"""
+    return override or os.environ.get(RECEPTION_ENV) or DEFAULT_RECEPTION_PATH
+
+
+def _table_cells(line):
+    line = line.strip()
+    if not line.startswith("|"):
+        return None
+    return [c.strip() for c in line.strip("|").split("|")]
+
+
+def _is_separator(cells):
+    return all(c and set(c) <= set("-: ") for c in cells)
+
+
+def parse_reception_table(text, role):
+    """表の文字列から role の行のチャット名を取る。(チャット名, 理由) を返す。
+    取れたら理由は None。表が無い・行が無い・チャット名が空・行が重複は、チャット名 None と理由。"""
+    header = None
+    rows = []
+    for raw in (text or "").splitlines():
+        cells = _table_cells(raw)
+        if cells is None:
+            continue
+        if header is None:
+            if "役割" in cells and "チャット名" in cells:
+                header = (cells.index("役割"), cells.index("チャット名"))
+            continue
+        if _is_separator(cells):
+            continue
+        ri, ci = header
+        if len(cells) <= max(ri, ci):
+            continue
+        rows.append((cells[ri].strip("`"), cells[ci].strip("`").strip()))
+    if header is None:
+        return None, "受け口の表(役割とチャット名の列)が見つからない"
+    hits = [name for r, name in rows if r == role]
+    if not hits:
+        roles = "・".join(r for r, _n in rows) or "(行なし)"
+        return None, f"表に役割『{role}』の行が無い(ある役割: {roles})"
+    if len(hits) > 1:
+        return None, f"表に役割『{role}』の行が {len(hits)} 行ある(曖昧なので投稿しない)"
+    if not hits[0]:
+        return None, f"表の役割『{role}』のチャット名が空"
+    return hits[0], None
+
+
+def load_reception(role, path=None):
+    """表のファイルを読んで role のチャット名を返す。(チャット名, 理由, パス)。"""
+    path = reception_path(path)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            text = f.read()
+    except OSError as e:
+        return None, f"受け口の表を読めない: {path}: {e}", path
+    name, reason = parse_reception_table(text, role)
+    return name, reason, path
+
+
+def to_args_error(to, current_chat=False, chat=None, desk=None):
+    """--to と他の送り先指定の同時指定を弾く。誤りの文字列、無ければ None。"""
+    if to is None:
+        return None
+    if current_chat:
+        return "--to と --current-chat は同時に使えない"
+    if chat:
+        return "--to と --chat は同時に使えない"
+    if desk:
+        return "--to と --desk は同時に使えない"
+    return None
+
+
+def shown_chat_evidence(title, current_names, chat):
+    """表示中のチャットが chat であることの根拠。(確認できたか, 根拠) を返す。
+
+    1. chat_title が読めればそれ(完全一致)。読めて違えば不一致。
+    2. 窓が広くて chat_title が None のときは、チャット一覧で選択中(aria current=page)の行の名前。
+       (入力欄の『<名前>のメッセージ』は透明な placeholder で UIA に出ないので使えない: 2026-11-30 実測)
+    どちらも無ければ確認できない。"""
+    if title is not None:
+        return (title == chat), "chat_title"
+    if current_names and match_chat_buttons(list(current_names), chat):
+        return True, "list_current"
+    return False, "none"
+
+
+def _norm_ws(s):
+    return " ".join((s or "").split())
+
+
+def count_message_texts(texts, message, head=40):
+    """画面の Text のうち、投稿文の先頭 head 文字を含むものの数(送れたかの再確認用)。"""
+    key = _norm_ws(message)[:head]
+    if not key:
+        return 0
+    return sum(1 for t in (texts or []) if key in _norm_ws(t))

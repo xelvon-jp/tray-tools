@@ -1110,6 +1110,225 @@ def test_watch_reacquires_muse_after_not_found():
     assert code == 0 and out["status"] == "done" and len(out["approved"]) == 1, out
 
 
+# ---------------------------------------------------------------
+# post --to(受け口の表から送り先を決める、2026-11-30)
+# ---------------------------------------------------------------
+_TABLE = """# ARiA 受け口一覧
+
+| 役割 | チャット名 | chat_id | 更新日 |
+|---|---|---|---|
+| 実務の受け口 | ARiA 受け口 | fd95 | 2026-11-30 |
+| アオイ取り次ぎ | ARiA 受け口2 | fd96 | 2026-11-30 |
+| 空の役割 |  | fd97 | 2026-11-30 |
+
+- 補足
+"""
+
+
+def test_parse_reception_table_ok():
+    assert mp.parse_reception_table(_TABLE, "実務の受け口") == ("ARiA 受け口", None)
+    assert mp.parse_reception_table(_TABLE, "アオイ取り次ぎ") == ("ARiA 受け口2", None)
+
+
+def test_parse_reception_table_no_row():
+    name, why = mp.parse_reception_table(_TABLE, "存在しない役割")
+    assert name is None and "行が無い" in why and "実務の受け口" in why, why
+
+
+def test_parse_reception_table_empty_name():
+    name, why = mp.parse_reception_table(_TABLE, "空の役割")
+    assert name is None and "空" in why, why
+
+
+def test_parse_reception_table_no_table():
+    for text in ("", "表は無い\n文章だけ", "| a | b |\n|---|---|\n| 1 | 2 |\n"):
+        name, why = mp.parse_reception_table(text, "実務の受け口")
+        assert name is None and "表" in why, (text, why)
+
+
+def test_parse_reception_table_duplicate_role_refuses():
+    text = _TABLE.replace("- 補足\n", "") + "| 実務の受け口 | 別チャット | x | y |\n"
+    name, why = mp.parse_reception_table(text, "実務の受け口")
+    assert name is None and "2 行" in why, why
+
+
+def test_load_reception_file_and_env():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "reception.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(_TABLE)
+        assert mp.load_reception("実務の受け口", path)[:2] == ("ARiA 受け口", None)
+        old = os.environ.get(mp.RECEPTION_ENV)
+        os.environ[mp.RECEPTION_ENV] = path
+        try:
+            assert mp.reception_path() == path
+            assert mp.reception_path("別.md") == "別.md"  # 引数が環境変数に勝つ
+            assert mp.load_reception("アオイ取り次ぎ")[:2] == ("ARiA 受け口2", None)
+        finally:
+            if old is None:
+                os.environ.pop(mp.RECEPTION_ENV, None)
+            else:
+                os.environ[mp.RECEPTION_ENV] = old
+        name, why, _p = mp.load_reception("実務の受け口", os.path.join(d, "無い.md"))
+        assert name is None and "読めない" in why, why
+
+
+def test_to_args_error_exclusive():
+    assert mp.to_args_error(None, True, "x", "d") is None  # --to が無ければ従来どおり
+    assert "--current-chat" in mp.to_args_error("実務の受け口", current_chat=True)
+    assert "--chat" in mp.to_args_error("実務の受け口", chat="x")
+    assert "--desk" in mp.to_args_error("実務の受け口", desk="d")
+    assert mp.to_args_error("実務の受け口") is None
+
+
+def test_main_to_with_current_chat_exits_2():
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = mpost.main(["post", "--message", "x", "--to", "実務の受け口", "--current-chat"])
+    assert code == 2 and "同時に使えない" in buf.getvalue(), buf.getvalue()
+    # --to だけ(値省略)は既定の役割になる。--to 無しは従来どおり None
+    ns = mpost.build_parser().parse_args(["post", "--message", "x", "--to"])
+    assert ns.to == mp.DEFAULT_TO == "アオイ取り次ぎ"
+    ns = mpost.build_parser().parse_args(["post", "--message", "x"])
+    assert ns.to is None
+
+
+def test_main_to_unreadable_table_does_not_post():
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = mpost.main(["post", "--message", "x", "--to", "実務の受け口",
+                           "--reception", r"Z:\無い\reception.md", "--dry-run"])
+    assert code == 1 and '"ok": false' in buf.getvalue(), buf.getvalue()
+
+
+def test_shown_chat_evidence():
+    assert mp.shown_chat_evidence("ARiA 受け口", None, "ARiA 受け口") == (True, "chat_title")
+    assert mp.shown_chat_evidence("別のチャット", ["ARiA 受け口"], "ARiA 受け口")[0] is False
+    # 名前が読めない(None)ときは、一覧の選択中の行で確かめる
+    assert mp.shown_chat_evidence(None, ["ARiA 受け口 未読のチャット"], "ARiA 受け口") == (True, "list_current")
+    assert mp.shown_chat_evidence(None, ["別のチャット"], "ARiA 受け口")[0] is False
+    assert mp.shown_chat_evidence(None, [], "ARiA 受け口")[0] is False
+    assert mp.shown_chat_evidence(None, None, "ARiA 受け口")[0] is False
+
+
+def test_count_message_texts():
+    msg = "[Claudeより] 依頼です。  よろしく"
+    texts = ["ユーザーメッセージ: [Claudeより] 依頼です。 よろしく", "無関係"]
+    assert mp.count_message_texts(texts, msg) == 1
+    assert mp.count_message_texts([], msg) == 0
+    assert mp.count_message_texts(texts, "") == 0
+
+
+class _FakeToMuse(_FakeMuse):
+    """--to 用。chat_title は読めず(None)、一覧の選択中の行 current で見分ける。"""
+
+    def __init__(self, current=("ARiA 受け口",), clears=True, appears=True, **kw):
+        super().__init__(**kw)
+        self.current = list(current)
+        self.clears = clears
+        self.appears = appears
+        self.sent = False
+        self.want_current = False
+
+    def scan(self):
+        s, refs = super().scan()
+        s["chat_title"] = None
+        refs["current"] = list(self.current) if self.want_current else []
+        refs["buttons"] = [("ARiA 受け口", "chatbtn")]
+        refs["texts"] = (["ユーザーメッセージ: 依頼です"] if (self.sent and self.appears) else [])
+        return s, refs
+
+    def invoke(self, el):
+        if el == "chatbtn":
+            self.invoke_calls.append(el)
+            self.current = ["ARiA 受け口"]
+            return
+        if el == "send":
+            self.invoke_calls.append(el)
+            self.sent = True
+            if self.clears:
+                self.value = ""
+            return
+        super().invoke(el)
+
+
+def _to_args(dry_run=False, chat="ARiA 受け口"):
+    from types import SimpleNamespace
+    return SimpleNamespace(current_chat=False, dry_run=dry_run, chat=None,
+                           to_chat=chat, to_role="実務の受け口")
+
+
+def test_cmd_post_to_already_shown_posts_without_switch():
+    fake = _FakeToMuse()
+    code, out = mpost.cmd_post(_to_args(), "依頼です", muse_factory=lambda: fake)
+    assert code == 0 and out["ok"] is True and out["shown"] == "list_current", out
+    assert fake.invoke_calls == ["send"] and fake.set_calls == ["依頼です"]
+
+
+def test_cmd_post_to_switches_then_posts():
+    fake = _FakeToMuse(current=("別のチャット",))
+    code, out = mpost.cmd_post(_to_args(), "依頼です", muse_factory=lambda: fake)
+    assert code == 0 and out["ok"] is True, out
+    assert fake.invoke_calls == ["chatbtn", "send"], fake.invoke_calls
+
+
+def test_cmd_post_to_refuses_when_cannot_confirm():
+    # 切り替えても選択中の行が変わらない(確かめられない)なら投稿しない
+    class _Stuck(_FakeToMuse):
+        def invoke(self, el):
+            if el == "chatbtn":
+                self.invoke_calls.append(el)
+                return  # 切り替わらない
+            super().invoke(el)
+    old = mpost.CHAT_SWITCH_TIMEOUT
+    mpost.CHAT_SWITCH_TIMEOUT = 0.3
+    try:
+        fake = _Stuck(current=("別のチャット",))
+        code, out = mpost.cmd_post(_to_args(), "依頼です", muse_factory=lambda: fake)
+    finally:
+        mpost.CHAT_SWITCH_TIMEOUT = old
+    assert code == 1 and out["ok"] is False, out
+    assert fake.set_calls == [] and "send" not in fake.invoke_calls, (fake.set_calls, out)
+
+
+def test_cmd_post_to_dry_run_touches_nothing():
+    fake = _FakeToMuse(current=("別のチャット",))
+    code, out = mpost.cmd_post(_to_args(dry_run=True), "依頼です", muse_factory=lambda: fake)
+    assert code == 0 and out["plan"] and fake.invoke_calls == [] and fake.set_calls == [], out
+    fake = _FakeToMuse()
+    code, out = mpost.cmd_post(_to_args(dry_run=True), "依頼です", muse_factory=lambda: fake)
+    assert code == 0 and any("切り替えない" in p for p in out["plan"]), out["plan"]
+
+
+def test_cmd_post_not_cleared_but_text_appears_is_ok_without_repost():
+    old = mpost.VERIFY_SENT_TIMEOUT
+    mpost.VERIFY_SENT_TIMEOUT = 0.5
+    try:
+        fake = _FakeToMuse(clears=False, appears=True)
+        code, out = mpost.cmd_post(_to_args(), "依頼です", muse_factory=lambda: fake)
+    finally:
+        mpost.VERIFY_SENT_TIMEOUT = old
+    assert code == 0 and out["ok"] is True and out["verified_by"] == "chat_text", out
+    assert fake.invoke_calls.count("send") == 1  # 再投稿しない
+
+
+def test_cmd_post_not_cleared_and_text_absent_stays_failed():
+    old = mpost.VERIFY_SENT_TIMEOUT
+    mpost.VERIFY_SENT_TIMEOUT = 0.3
+    try:
+        fake = _FakeToMuse(clears=False, appears=False)
+        code, out = mpost.cmd_post(_to_args(), "依頼です", muse_factory=lambda: fake)
+    finally:
+        mpost.VERIFY_SENT_TIMEOUT = old
+    assert code == 1 and out["ok"] is False and "二重投稿" in out["reason"], out
+    assert fake.invoke_calls.count("send") == 1
+
+
 def main():
     tests = [(name, fn) for name, fn in globals().items()
              if name.startswith("test_") and callable(fn)]

@@ -5,6 +5,9 @@
 #   python muse_post.py status
 #   python muse_post.py post --message "..." [--current-chat] [--dry-run]
 #   python muse_post.py post --message "..." --chat "チャット名" [--expect-text "依頼id"]
+#   python muse_post.py post --message "..." --to [アオイ取り次ぎ|実務の受け口] [--reception パス]
+#       (docs/reception.md の表の役割から送り先チャットを決め、違うチャットを表示中なら
+#        一覧から切り替える。--to だけなら役割は アオイ取り次ぎ。--current-chat 等とは併用不可)
 #   python muse_post.py post --message "..." --desk tray-tools --request-id 依頼id [--new-desk]
 #   python muse_post.py desk [--set tray-tools --chat "チャット名" --last-id 依頼id]
 #   python muse_post.py post --message-file handoff\xxx.txt
@@ -62,7 +65,12 @@ from muse_post_logic import (
     is_blank, match_chat_buttons, message_error, now_iso, parse_approval_card,
     parse_ls_remote, public_card, public_summary, redact, split_approval_cards,
     summarize, title_settled, view_signature,
+    DEFAULT_TO, count_message_texts, load_reception, shown_chat_evidence, to_args_error,
 )
+
+# 送信を押したが投稿欄が空に戻らないとき、チャットを読み直して本文が出たかを待つ秒数。
+# 描画が遅れているだけで実際は送れていることがあるため(再投稿はしない)。
+VERIFY_SENT_TIMEOUT = 10.0
 
 # UIA 依存はここでまとめて読む。読めない環境(Linux の VM など)でも、判断の
 # テストや wait のために import だけは通るようにする(#11)。実際に窓を扱う
@@ -85,7 +93,7 @@ except ImportError as _e:  # ModuleNotFoundError を含む
     _ensure_uia = find_window = None
     _UIA_IMPORT_ERROR = _e
 
-VERSION = "20261112-01"
+VERSION = "20261130-01"
 
 
 # =========================================================================
@@ -119,6 +127,7 @@ class Muse:
         self.hwnd_main, self.hwnd_render = main, render
         self.uia = None
         self.true_cond = None
+        self.want_current = False  # True のとき scan が一覧の選択中の行(aria current=page)も集める
         self._wake()
         # 窓が見つかってから初めて COM を触る(見つからなければ COM を初期化しない)。
         uia_mod = _ensure_uia()
@@ -176,7 +185,7 @@ class Muse:
         new_chat = set(_names(profile, "new_chat_button"))
         suffixes = _names(profile, "open_list_suffix")
         refs = {"input": [], "send": [], "new_chat": [], "open_list": [],
-                "buttons": [], "texts": [], "items": []}
+                "buttons": [], "texts": [], "items": [], "current": []}
         items = []
         _root, desc = self._descendants()
         for i in range(desc.Length):
@@ -191,6 +200,12 @@ class Muse:
                 refs["input"].append(el)
             elif ctype == CONTROL_BUTTON:
                 refs["buttons"].append((name, el))
+                if self.want_current:
+                    try:
+                        if "current=page" in (el.CurrentAriaProperties or ""):
+                            refs["current"].append(name)
+                    except Exception:  # noqa: BLE001
+                        pass
                 if name in send:
                     refs["send"].append(el)
                 elif name in new_chat:
@@ -320,14 +335,21 @@ def cmd_status(_args):
         muse.close()
 
 
-def _dry_run_plan(s, current_chat, message, chat=None, expect_text=None):
-    """--dry-run のときに「実行したら何をするか」を並べる。UI には触らない。"""
+def _dry_run_plan(s, current_chat, message, chat=None, expect_text=None,
+                  strict=False, shown_how=None):
+    """--dry-run のときに「実行したら何をするか」を並べる。UI には触らない。
+    strict: --to(表から決めた送り先)。shown_how: 表示中が目的のチャットと確認できた根拠。"""
     plan = []
-    if chat:
+    if chat and strict and shown_how:
+        plan.append(f"表示中のチャットが『{chat}』であることを確認済み({shown_how})。切り替えない")
+    elif chat:
         plan.append("チャット一覧を開く")
         plan.append(f"『{chat}』と完全一致(未読の印つきを含む)のボタンをちょうど1つ見つけて Invoke する")
         if expect_text:
             plan.append(f"切り替え後の画面に『{expect_text}』を含む Text があることを確かめる")
+        if strict:
+            plan.append(f"チャット名か一覧の選択中の行で『{chat}』が表示中と確かめる"
+                        "(確かめられなければ投稿しない)")
         plan.append(f"表示中のチャット『{chat}』に投稿する")
     elif current_chat:
         plan.append(f"表示中のチャット『{s['chat_title'] or '(名前不明)'}』に投稿する")
@@ -386,6 +408,9 @@ def _restore_input(muse, refs, message):
 def cmd_post(args, message, muse_factory=None):
     """投稿の進行。muse_factory はテスト用の差し替え口(偽の Muse を渡せる)。"""
     chat_arg = getattr(args, "chat", None)
+    to_chat = getattr(args, "to_chat", None)  # --to で表から決めたチャット名
+    if to_chat:
+        chat_arg = to_chat
     expect_text = getattr(args, "expect_text", None)
     to_current = bool(args.current_chat or chat_arg)
     result = {"ok": False, "posted_at": None, "chat_title": None,
@@ -393,6 +418,8 @@ def cmd_post(args, message, muse_factory=None):
               "dry_run": bool(args.dry_run), "steps": []}
     if chat_arg:
         result["chat"] = chat_arg
+    if to_chat:
+        result["to"] = getattr(args, "to_role", None)
     steps = result["steps"]
     try:
         muse = (muse_factory or Muse)()
@@ -408,6 +435,8 @@ def cmd_post(args, message, muse_factory=None):
         return f"({'・'.join(leftovers)}が残っている)" if leftovers else ""
 
     try:
+        if to_chat:
+            muse.want_current = True
         if not muse.wait_awake():
             steps.append("木が組み上がらないまま進む(下の確認で止まるはず)")
         s, refs = muse.scan()
@@ -418,14 +447,20 @@ def cmd_post(args, message, muse_factory=None):
         # 表示中のチャットに前回の依頼 id が見えていれば、それが目的のチャット。
         # 一覧を開かずにそのまま投稿する(窓口チャットは Muse の作業後もそのまま
         # 表示されていることが多く、名前が読めなくても続けられるようにするため)。
-        here = bool(expect_text) and any(
+        here = bool(expect_text) and not to_chat and any(
             expect_text in t for t in (refs.get("texts") or []))
+        shown_how = None
+        if to_chat:
+            _shown, _how = shown_chat_evidence(s["chat_title"], refs.get("current"), to_chat)
+            shown_how = _how if _shown else None
+            result["shown"] = shown_how
         if not reason and args.current_chat and expect_text and not here:
             reason = (f"表示中のチャットに『{expect_text}』が見つからない"
                       "(別のチャットの可能性があるので投稿しない)")
         if args.dry_run:
             result["plan"] = [] if reason else _dry_run_plan(
-                s, args.current_chat, message, chat=chat_arg, expect_text=expect_text)
+                s, args.current_chat, message, chat=chat_arg, expect_text=expect_text,
+                strict=bool(to_chat), shown_how=shown_how)
             result["ok"] = reason is None
             result["reason"] = reason
             result["chat_title"] = s["chat_title"]
@@ -437,6 +472,8 @@ def cmd_post(args, message, muse_factory=None):
 
         if chat_arg and here:
             steps.append(f"表示中のチャットに『{expect_text}』があるので切り替えない")
+        elif to_chat and shown_how:
+            steps.append(f"表示中のチャットが『{to_chat}』だと確認できたので切り替えない({shown_how})")
         elif chat_arg:
             # 一覧を開き、名前の合うチャットをちょうど1つ選んで切り替える
             if s["open_list"] > 1:
@@ -465,6 +502,13 @@ def cmd_post(args, message, muse_factory=None):
             steps.append(f"チャット『{chat_arg}』を開いた")
 
             def _switched(s2, r2):
+                if to_chat:
+                    # --to は名前が読めなくても、一覧の選択中の行で確かめる(読めなければ止まる)
+                    ok2, _how2 = shown_chat_evidence(s2["chat_title"], r2.get("current"), to_chat)
+                    if not ok2:
+                        return False
+                    return not expect_text or any(
+                        expect_text in t for t in (r2.get("texts") or []))
                 # 実機(2026-11-05)では、一覧からチャットを開いても一覧は開いたままで、
                 # チャット名の取り出し元(…を開くボタン)が消えて chat_title は None になる。
                 # そのときは --expect-text の一致だけを切り替わりの証拠にする
@@ -480,7 +524,10 @@ def cmd_post(args, message, muse_factory=None):
 
             s, refs, ok = _poll_scan(muse, _switched, CHAT_SWITCH_TIMEOUT)
             if not ok:
-                if s["chat_title"] != chat_arg:
+                if to_chat and s["chat_title"] is None:
+                    result["reason"] = (f"チャット『{chat_arg}』に切り替わったと確かめられない"
+                                         "(一覧の選択中の行が見えない)") + note_suffix()
+                elif s["chat_title"] != chat_arg:
                     result["reason"] = (f"チャット『{chat_arg}』に切り替わらなかった"
                                          f"(表示中: {s['chat_title']})") + note_suffix()
                 else:
@@ -513,6 +560,13 @@ def cmd_post(args, message, muse_factory=None):
                 return 1, result
 
         title_before = s["chat_title"]
+        if to_chat:
+            # 投稿の直前に、いま表示中のチャットが送り先だと確かめ直す(どの経路でも通る最後の関門)
+            _ok3, _how3 = shown_chat_evidence(s["chat_title"], refs.get("current"), to_chat)
+            if not _ok3:
+                result["reason"] = (f"表示中のチャットが『{to_chat}』だと確かめられない"
+                                    f"(chat_title={s['chat_title']}、投稿しない)") + note_suffix()
+                return 1, result
         reason = check_before_set(s, allow_busy=getattr(args, "interrupt", False))
         if reason:
             result["reason"] = reason + note_suffix()
@@ -525,6 +579,7 @@ def cmd_post(args, message, muse_factory=None):
                                 "(入力中かもしれないので上書きしない)") + note_suffix()
             return 1, result
 
+        texts_before = count_message_texts(refs.get("texts"), message)
         muse.set_value(refs["input"][0], message)
         wrote = True
         steps.append("投稿欄に書いた")
@@ -559,8 +614,23 @@ def cmd_post(args, message, muse_factory=None):
         s, refs, ok = muse.poll(lambda x: x["inputs"] == 1 and x["input_empty"] is True,
                                 CLEAR_TIMEOUT)
         if not ok:
+            # 描画が遅れているだけで、実際は送れていることがある。再投稿はせず、
+            # 数秒待ってチャットを読み直し、本文が増えたかで判定し直す。
+            try:
+                _s2, _r2, seen = _poll_scan(
+                    muse, lambda _x, r: count_message_texts(r.get("texts"), message) > texts_before,
+                    VERIFY_SENT_TIMEOUT)
+            except Exception:  # noqa: BLE001
+                seen = False
+            if seen:
+                steps.append("投稿欄は空に戻らなかったが、チャットに本文が出たので送れたと判定した")
+                result["verified_by"] = "chat_text"
+                result["chat_title"] = _s2["chat_title"]
+                result["ok"] = True
+                return 0, result
             result["reason"] = ("送信を押したが投稿欄が空に戻らない"
-                                "(送れたか不明。二重投稿に注意)") + note_suffix()
+                                f"(送れたか不明。{VERIFY_SENT_TIMEOUT:g} 秒待ってチャットを読み直しても"
+                                "本文が見つからない。二重投稿に注意)") + note_suffix()
             result["chat_title"] = s["chat_title"]
             return 1, result
 
@@ -1042,6 +1112,12 @@ def build_parser():
     post.add_argument("--current-chat", action="store_true",
                       help="新しいサイドチャットを作らず、表示中のチャットに投稿する")
     post.add_argument("--chat", help="この名前の既存チャットを開いて投稿する")
+    post.add_argument("--to", nargs="?", const=DEFAULT_TO, default=None, metavar="役割",
+                      help="受け口の表(docs/reception.md)の役割(例: アオイ取り次ぎ / 実務の受け口)で"
+                           "送り先チャットを決め、違うチャットを表示中なら切り替える。"
+                           f"値を省いた --to は {DEFAULT_TO}")
+    post.add_argument("--reception", help="--to で読む表のパス(既定は環境変数 MUSE_RECEPTION、"
+                                          "無ければ collab-workspace/docs/reception.md)")
     post.add_argument("--expect-text",
                       help="--chat で切り替えた画面にこの文字列があることを確かめる")
     post.add_argument("--desk", help="このリポジトリの窓口チャットに投稿する(例: tray-tools)")
@@ -1098,7 +1174,8 @@ def _journal_post(args, message, out):
         if args.dry_run or not isinstance(out, dict):
             return
         import bridge_journal
-        to = args.desk or args.chat or ("current-chat" if args.current_chat else "new-chat")
+        to = (args.desk or args.chat or getattr(args, "to_chat", None)
+              or ("current-chat" if args.current_chat else "new-chat"))
         bridge_journal.log("post_out", to=to, head=" ".join(str(message).split())[:80],
                            ok=bool(out.get("ok")), reason=out.get("reason"),
                            request_id=getattr(args, "request_id", None))
@@ -1122,6 +1199,13 @@ def main(argv=None):
         if args.cmd == "status":
             code, out = cmd_status(args)
         elif args.cmd == "post":
+            err = to_args_error(args.to, args.current_chat, args.chat, args.desk)
+            if err:
+                _emit({"ok": False, "reason": f"引数の誤り: {err}"})
+                return 2
+            if args.reception and args.to is None:
+                _emit({"ok": False, "reason": "引数の誤り: --reception は --to と一緒に使う"})
+                return 2
             if args.chat and args.current_chat:
                 _emit({"ok": False, "reason": "引数の誤り: --chat と --current-chat は同時に使えない"})
                 return 2
@@ -1147,6 +1231,13 @@ def main(argv=None):
             if err:
                 _emit({"ok": False, "reason": err})
                 return 2
+            if args.to is not None:
+                chat_name, why, tpath = load_reception(args.to, args.reception)
+                if why:
+                    _emit({"ok": False, "reason": why, "to": args.to, "reception": tpath,
+                           "dry_run": bool(args.dry_run)})
+                    return 1
+                args.to_chat, args.to_role = chat_name, args.to
             if args.desk:
                 code, out = cmd_post_desk(args, message)
             else:

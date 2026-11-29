@@ -58,6 +58,17 @@ Windows 常駐トレイアプリ（Python 3.10 以上 + PySide6）。トレイ�
 
 Claude Code への登録先や annotations など、Claude 固有の事情は `CLAUDE.md` にある。
 
+### 入力ツール（`click` / `key` / `type`、`safe_input.py`）の前面化
+
+**既定は前面化しない。** SendInput は「いま前面にある対象窓」にだけ送り、窓の移動・サイズ変更・最小化・起動（`SetWindowPos` / `ShowWindow`）は一切しない。前面化してよいのは、呼び出しが `focus=true`（CLI は `--focus`）を付けたときで、**次の条件がすべて満たされたときだけ**:
+
+- 対象が最小化でも管理者権限でもない（最小化は復元しない）
+- ユーザーが直近 3 秒以上操作していない（`GetLastInputInfo`。設定 `input.focus_idle_seconds`）
+- 対象が許可リスト（設定 `input.focus_allow`。既定は msedge.exe のタイトルに「Muse」を含む窓だけ）に入っている
+- 前面化（`AttachThreadInput` ＋ `SetForegroundWindow`。ALT 押下のハックは使わない）のあと、**`GetForegroundWindow` が対象 hwnd と厳密に一致したと確かめるまで入力を1件も送らない**。前面化ロックで別窓へ誤入力した事故があったための最重要の約束。この確認を外す・弱める変更をしないこと
+
+送ったあと、撮影を済ませてから元の前面窓へ戻す（`restore=false` で戻さない。元の窓が消えた／ユーザーが別窓へ移していたら戻さない）。`dry` と併用したときは前面化せず判定だけ返す。テストは `tests/test_safe_input.py` に Win32 をスタブにして書く（**実機で入力・前面化を送る検証を、人の作業中の PC でしないこと**）。
+
 ## 単一起動の判定
 
 **名前付きミューテックス（`CreateMutexW`）で決める。`QLocalServer` では決まらない。**

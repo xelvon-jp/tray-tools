@@ -369,9 +369,9 @@ PC を落とすスクリプトからは `traytools_send.py tomorrow-memo` を呼
 | `pushover` | `message`（必須）, `title`, `priority`, `sound` | `openWorldHint` |
 | `capture` | `screen`, または `x`/`y`/`width`/`height`, または `window`, または `select` | |
 | `windows` | `exe`, `title`, `all` | `readOnlyHint` |
-| `click` | `window`（必須）, `x`, `y`（必須）, `button`, `double`, `dry` | 入力を送る（`readOnlyHint: false`） |
-| `key` | `window`, `keys`（必須）, `dry` | 同上 |
-| `type` | `window`, `text`（必須）, `dry` | 同上 |
+| `click` | `window`（必須）, `x`, `y`（必須）, `button`, `double`, `dry`, `focus`, `restore` | 入力を送る（`readOnlyHint: false`） |
+| `key` | `window`, `keys`（必須）, `dry`, `focus`, `restore` | 同上 |
+| `type` | `window`, `text`（必須）, `dry`, `focus`, `restore` | 同上 |
 | `bookmark` | `path` | |
 | `agent_loop` | `action`（必須）, `prompt_file`, `watch`, `auto`, `max_rounds`, `finish_word` | **`destructiveHint`** |
 
@@ -413,12 +413,12 @@ traytools_send.py capture --select           範囲選択のオーバーレイ�
 
 ### 窓を崩さない入力（`click` / `key` / `type`）
 
-computer-use の `left_click` / `key` は、許可外の窓を全部最小化して窓配置を崩し、Claude 本体まで縮める。代わりに使うための口で、`SendInput` で**前面にある対象窓にだけ**送り、**窓の移動・前面化・サイズ変更・最小化・アプリ起動は一切しません**（`SetForegroundWindow` / `SetWindowPos` / `ShowWindow` は使わない）。既定オフも毎回の確認ダイアログもありません。確認はすべて自動で、違えば**送らずに理由と次の手を返します**。トーストや通知は出しません。
+computer-use の `left_click` / `key` は、許可外の窓を全部最小化して窓配置を崩し、Claude 本体まで縮める。代わりに使うための口で、`SendInput` で**前面にある対象窓にだけ**送り、**窓の移動・サイズ変更・最小化・アプリ起動は一切しません**（`SetWindowPos` / `ShowWindow` は使わない）。**既定は前面化もしません**（`focus=true` を付けたときだけ、下の条件つきで前面化します）。既定オフも毎回の確認ダイアログもありません。確認はすべて自動で、違えば**送らずに理由と次の手を返します**。トーストや通知は出しません。
 
 ```
-traytools_send.py click --window=chrome 100 200 [--right] [--double] [--dry]
-traytools_send.py key   --window=chrome ctrl+r [--dry]
-traytools_send.py type  --window=chrome "本文" [--dry]
+traytools_send.py click --window=chrome 100 200 [--right] [--double] [--dry] [--focus [--no-restore]]
+traytools_send.py key   --window=chrome ctrl+r [--dry] [--focus [--no-restore]]
+traytools_send.py type  --window=chrome "本文" [--dry] [--focus [--no-restore]]
 ```
 
 `--window` は `capture --window=` と同じ解決（exe名 or hwnd、同じ exe が複数なら一覧つき ERR）で必須。送る前の確認（どれか違えば ERR）:
@@ -429,6 +429,18 @@ traytools_send.py type  --window=chrome "本文" [--dry]
 - `click` のみ: 座標が対象窓の矩形内で、かつ座標の下の窓のルート（または所有者連鎖）が対象であること。違えば重なっている窓の exe/タイトルを返します。座標は `windows` / `capture` と同じ論理座標。
 
 `click` は `SetCursorPos` → `SendInput` で、送信後カーソルを元の位置へ戻します。`key` は修飾キーを押す→キー→離すを1回の `SendInput` で送り、途中失敗でも押しっぱなしを残さないよう後始末の KEYUP を送ります（`ctrl+r` `enter` `alt+left` `f5` `ctrl+shift+t` `ctrl++` の形式。記号キーは US 配列の VK。Win キー系と `ctrl+alt+del` は拒否）。`type` は `KEYEVENTF_UNICODE` で送り、改行は Enter キー、上限1000文字（超えたら ERR）。`SendInput` の戻り値が要求数と違えば ERR（黙って失敗させない）。
+
+#### 前面化オプション（`focus=true` / `--focus`）
+
+**既定は前面化しない**（上の動き・拒否理由は一切変わらない）。「対象が前面でないと送れず、人が前面にする手間が出る」ことへの任意の逃げ道で、MCP では `focus: true`（`restore: false` で元に戻さない）、CLI では `--focus [--no-restore]`。**次のすべてを満たすときだけ**対象を前面化してから送り、1つでも外れれば**前面化も入力もせず**理由と次の手を返します。
+
+1. 対象が最小化でも管理者権限でもない（最小化の窓は復元しない＝拒否）。
+2. ユーザーが入力中でない: `GetLastInputInfo` で直近の入力から **3 秒以上**（`safe_input.FOCUS_IDLE_SECONDS`、設定 `input.focus_idle_seconds`）たっている。足りなければ「ユーザーが操作中」と待ち時間の目安を返す。取得できなければ安全側で拒否。
+3. 対象が許可リスト（`settings.json` の `input.focus_allow`）に入っている。要素は `{"exe": "msedge.exe", "title_contains": "Muse"}`（`title_contains` は省略可、exe名だけの文字列も可）。**既定は msedge.exe のうちタイトルに「Muse」を含む窓だけ**。許可外は「許可リストに追加が必要」と返す。
+4. 前面化は `AttachThreadInput` ＋ `SetForegroundWindow`（ALT キー押下のハックは使わない）。**前面化のあと `GetForegroundWindow` が対象 hwnd と厳密に一致したと確かめるまで、入力は1件も送りません**（短く待って再確認し、送る直前にもう一度確認する。ならなければ「前面化に失敗」。`click` は前面化後に座標の下の窓も確かめ、外れたら送らず元へ戻す）。前面化ロックで別窓へ誤入力する事故を起こさないための、最重要の設計。
+5. 前面化の直前の前面窓を覚えておき、**撮影のあと**（先に戻すと対象が元の窓に覆われて写るため）に元の窓へ戻す。元の窓が消えていた、または送信後にユーザーが別の窓を前面にしていたときは戻さない。応答に「戻しました／戻していません」と出る。
+
+すでに対象が前面なら（所有するダイアログ含む）前面化せず、`focus` を付けなかったときと同じ動きになります。`dry` と併用すると前面化せず「前面化すれば送れるか」の判定だけを返します（`click` の座標の下の確認だけは前面化後でないとできないので、dry では行いません）。操作ログには `窓入力(focus)` として、実行／中止・前面化の成否・戻したかを残します（`type` の本文は従来どおり文字数だけ）。許可リストと待ち秒数は常駐が `focus=true` のたびに `settings.json` から読むため、変えても再起動は要りません。テストは Win32 をスタブにして `tests/test_safe_input.py` にあります（実際の前面化・入力はしない）。
 
 成功時の応答は「何をしたか1行」＋約0.3秒待ってその窓の矩形を撮った画像のパス（`capture --window=` と同じ経路。重なり警告は付けない）。操作ログ（`action.log`）には `窓入力` として残し、`type` の本文は出さず文字数だけ。`--dry`（MCP では `dry: true`）は確認だけして送りません。実機確認はこれで行います。実装は `safe_input.py`（純関数＋`Win32Env`）、テストは `tests/test_safe_input.py`（`SendInput` はモックで、実際の入力は送らない）。
 

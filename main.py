@@ -795,7 +795,8 @@ INPUT_SETTLE_MS = 300  # 入力を送ってから窓を撮るまでの待ち
 
 def _input_dispatch(screen, kind, args, reply) -> None:
     """click / key / type の入口。確認→送信は同期、撮影は約0.3秒待ってから非同期で返す。
-    窓には触れない(前面化・移動・サイズ変更なし)。トースト・通知は出さない。"""
+    窓の移動・サイズ変更はしない。前面化は focus=true の条件を満たすときだけ(既定はしない)。
+    前面化したときは、撮影のあとに元の前面窓へ戻す。トースト・通知は出さない。"""
     params, error = safe_input.parse_input_args(kind, args)
     if error:
         reply(f"ERR {error}")
@@ -806,25 +807,46 @@ def _input_dispatch(screen, kind, args, reply) -> None:
         reply(f"ERR 窓を列挙できません: {e}")
         return
     env = safe_input.Win32Env(dpr_at=capture_grab.dpr_at_device_point)
-    result = safe_input.execute(kind, params, windows, env)
+    focus_cfg = None
+    if params.get("focus"):
+        try:
+            sec = settings_module.load_settings().get("input") or {}
+            focus_cfg = {"idle_seconds": float(sec.get("focus_idle_seconds", safe_input.FOCUS_IDLE_SECONDS)),
+                         "allow": sec.get("focus_allow", safe_input.DEFAULT_FOCUS_ALLOW)}
+        except Exception:  # noqa: BLE001  設定が読めなくても既定(厳しいほう)で続ける
+            focus_cfg = None
+    result = safe_input.execute(kind, params, windows, env, focus_cfg)
+    if params.get("focus") and not params.get("dry"):
+        # 前面化を伴う入力は、実行も中止も残す。type の本文は result.log に入っていない
+        action_log.record("窓入力(focus)", ("実行 " if result.sent else "中止 ") + (result.log or result.text[:60]),
+                          "external")
     if not result.ok:
         reply(f"ERR {result.text}")
         return
     if not result.sent:
         reply(f"OK {result.text}")
         return
-    action_log.record("窓入力", result.log, "external")
+    if not params.get("focus"):
+        action_log.record("窓入力", result.log, "external")
 
     def finish():
         try:
             shot = _capture_command(screen, [f"--window={result.hwnd}"])
-            if shot.startswith("OK"):
-                # 重なり警告(3行目以降)は付けない
-                reply("OK " + result.text + "\n" + "\n".join(shot.splitlines()[:2]))
-            else:
-                reply(f"OK {result.text}\n（実行後の撮影はできませんでした: {shot}）")
         except Exception as e:  # noqa: BLE001  Qtのスロットから例外を出さない
-            reply(f"OK {result.text}\n（実行後の撮影はできませんでした: {e}）")
+            shot = f"{e}"
+        # 撮影のあとで元の前面窓へ戻す(先に戻すと、対象が元の窓に覆われて写る)
+        try:
+            note, log_word = safe_input.finish_restore(env, result)
+        except Exception as e:  # noqa: BLE001
+            note, log_word = f"（元の窓へ戻す処理で例外: {e}）", f"restore例外({e})"
+        if log_word:
+            action_log.record("窓入力(focus)", f"{log_word} hwnd={result.hwnd}", "external")
+        head = "OK " + result.text + (note and "\n" + note)
+        if shot.startswith("OK"):
+            # 重なり警告(3行目以降)は付けない
+            reply(head + "\n" + "\n".join(shot.splitlines()[:2]))
+        else:
+            reply(f"{head}\n（実行後の撮影はできませんでした: {shot}）")
 
     QTimer.singleShot(INPUT_SETTLE_MS, finish)
 

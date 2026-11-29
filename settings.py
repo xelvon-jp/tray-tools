@@ -39,6 +39,14 @@ DEFAULT_SETTINGS = {
         # キャプチャそのものの成否は変わらない(待機役が居なければ従来の道へ落ちる)。
         "prewarm": True,
     },
+    # 窓を崩さない入力(click / key / type)の focus=true(前面化してから送る)の条件。
+    # 既定は前面化しない。focus=true でも、focus_allow に入っていない窓・ユーザーが直近
+    # focus_idle_seconds 秒以内に操作した間は前面化も入力もしない。
+    # focus_allow の要素は {"exe": "msedge.exe", "title_contains": "Muse"}(title_contains は省略可)。
+    "input": {
+        "focus_idle_seconds": 3,
+        "focus_allow": [{"exe": "msedge.exe", "title_contains": "Muse"}],
+    },
     "screen": {
         # スリープ抑止サブメニューに並べる時限(分)。「無期限」と「解除」は常に付く。
         # スリープ抑止のメニューに並べる時間(分)。ここに無い長さは「時間を指定…」から

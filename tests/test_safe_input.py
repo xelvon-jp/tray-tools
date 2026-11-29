@@ -300,6 +300,214 @@ def test_execute_short_sendinput_is_error_and_releases():
     assert not r.ok
 
 
+# --- focus=true（Win32 はスタブ。実際には前面化も入力もしない） ---
+class FocusEnv(FakeEnv):
+    """前面化をスタブにした環境。focus_ok=False なら SetForegroundWindow が効かない(前面化ロック)。
+    steal_to を指定すると、前面化のあとに別の窓が前面を奪う。"""
+
+    def __init__(self, fg=2, idle=10.0, focus_ok=True, alive=(1, 2), steal_to=None, **kw):
+        super().__init__(fg=fg, **kw)
+        self.idle, self.focus_ok, self.alive, self.steal_to = idle, focus_ok, set(alive), steal_to
+        self.focus_calls = []
+        self.slept = 0
+
+    def idle_seconds(self):
+        return self.idle
+
+    def is_window(self, h):
+        return h in self.alive
+
+    def sleep(self, s):
+        self.slept += 1
+
+    def focus(self, hwnd):
+        self.focus_calls.append(hwnd)
+        if self.focus_ok:
+            self.fg = self.steal_to if (self.steal_to and hwnd == 1) else hwnd
+        return self.focus_ok
+
+
+MUSE = dict(exe="msedge.exe", title="Muse - Edge")
+
+
+def fwin(hwnd=1, **kw):
+    d = dict(MUSE)
+    d.update(kw)
+    return win(hwnd, **d)
+
+
+def frun(kind, argv, env, windows=None, cfg=None):
+    return run_cfg(kind, argv, windows or [fwin(1), win(2, "o.exe")], env, cfg)
+
+
+def run_cfg(kind, argv, windows, env, cfg):
+    p, e = si.parse_input_args(kind, argv)
+    assert e is None, e
+    return si.execute(kind, p, windows, env, cfg)
+
+
+def test_focus_parse_and_default_off():
+    p, _ = si.parse_input_args("key", ["--window=1", "enter"])
+    assert p["focus"] is False and p["restore"] is True
+    p, _ = si.parse_input_args("key", ["--window=1", "enter", "--focus", "--no-restore"])
+    assert p["focus"] is True and p["restore"] is False
+    # 既定 false: 前面が別なら従来どおりの拒否理由で、前面化は呼ばれない
+    env = FocusEnv(fg=2)
+    r = frun("key", ["--window=1", "enter"], env)
+    assert not r.ok and "前面に出して" in r.text
+    assert env.focus_calls == [] and env.sent == []
+
+
+def test_focus_defaults_match_settings():
+    import settings
+    sec = settings.DEFAULT_SETTINGS["input"]
+    assert sec["focus_idle_seconds"] == si.FOCUS_IDLE_SECONDS
+    assert sec["focus_allow"] == si.DEFAULT_FOCUS_ALLOW
+    assert si.DEFAULT_FOCUS_ALLOW == [{"exe": "msedge.exe", "title_contains": "Muse"}]
+
+
+def test_focus_refused_when_user_active():
+    env = FocusEnv(idle=1.0)
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    assert not r.ok and "操作中" in r.text and "秒ほど待って" in r.text
+    assert env.focus_calls == [] and env.sent == []
+    env = FocusEnv(idle=None)  # 判定不能は安全側
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    assert not r.ok and env.focus_calls == [] and env.sent == []
+    env = FocusEnv(idle=3.0)  # ちょうど閾値は通る
+    assert frun("key", ["--window=1", "enter", "--focus"], env).ok
+
+
+def test_focus_refused_when_not_allowed():
+    env = FocusEnv()
+    ws = [fwin(1, exe="chrome.exe"), win(2, "o.exe")]  # exe が許可外
+    r = frun("key", ["--window=1", "enter", "--focus"], env, ws)
+    assert not r.ok and "許可リスト" in r.text and env.focus_calls == [] and env.sent == []
+    ws = [fwin(1, title="Gmail - Edge"), win(2, "o.exe")]  # exe は同じでもタイトルが外れ
+    r = frun("key", ["--window=1", "enter", "--focus"], env, ws)
+    assert not r.ok and "許可リスト" in r.text and env.focus_calls == []
+    cfg = {"idle_seconds": 3, "allow": ["chrome"]}  # 設定で追加(exe名だけ・.exe 省略可)
+    ws = [fwin(1, exe="chrome.exe"), win(2, "o.exe")]
+    assert frun("key", ["--window=1", "enter", "--focus"], FocusEnv(), ws, cfg).ok
+    cfg = {"idle_seconds": 3, "allow": []}
+    r = frun("key", ["--window=1", "enter", "--focus"], FocusEnv(), None, cfg)
+    assert not r.ok
+
+
+def test_focus_refused_minimized_and_elevated():
+    env = FocusEnv()
+    r = frun("key", ["--window=1", "enter", "--focus"], env, [fwin(1, minimized=True), win(2, "o.exe")])
+    assert not r.ok and "最小化" in r.text and env.focus_calls == [] and env.sent == []
+    r = frun("key", ["--window=1", "enter", "--focus"], env, [fwin(1, elevated=True), win(2, "o.exe")])
+    assert not r.ok and "管理者" in r.text and env.focus_calls == [] and env.sent == []
+
+
+def test_focus_failure_sends_nothing():
+    env = FocusEnv(focus_ok=False)  # 前面化ロック: 前面は 2 のまま
+    for kind, argv in (("key", ["--window=1", "enter", "--focus"]),
+                       ("type", ["--window=1", "--text=hi", "--focus"]),
+                       ("click", ["--window=1", "150", "200", "--focus"])):
+        r = frun(kind, argv, env)
+        assert not r.ok and "前面化に失敗" in r.text and "1件も送っていません" in r.text, r.text
+        assert r.restore_to == 0
+    assert env.sent == [] and env.cursor_calls == []
+    assert env.slept > 0  # 待ってから判定している
+    # 前面化したつもりが別窓(3)が前面になった場合も送らない
+    env = FocusEnv(steal_to=3, alive=(1, 2, 3))
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    assert not r.ok and env.sent == []
+
+
+def test_focus_success_and_restore():
+    env = FocusEnv(fg=2)
+    r = frun("key", ["--window=1", "ctrl+r", "--focus"], env)
+    assert r.ok and r.sent and r.hwnd == 1 and r.restore_to == 2
+    assert env.focus_calls == [1] and len(env.sent) == 1 and "focus=on" in r.log
+    assert env.fg == 1  # 撮影前はまだ戻していない
+    note, word = si.finish_restore(env, r)
+    assert env.fg == 2 and env.focus_calls == [1, 2]
+    assert "戻しました" in note and "restore=" in word
+    # restore=false なら戻さない
+    env = FocusEnv(fg=2)
+    r = frun("key", ["--window=1", "enter", "--focus", "--no-restore"], env)
+    assert r.ok and r.restore_to == 0
+    assert si.finish_restore(env, r) == ("", "") and env.fg == 1
+    # click も前面化後に座標の下を確かめて送る
+    env = FocusEnv(fg=2, root=1)
+    r = frun("click", ["--window=1", "150", "200", "--focus"], env)
+    assert r.ok and env.sent == [[("m", 2), ("m", 4)]]
+
+
+def test_focus_click_covered_after_focus_aborts_and_restores():
+    env = FocusEnv(fg=2, root=9)  # 前面化しても座標の一番上が別窓
+    r = frun("click", ["--window=1", "150", "200", "--focus"], env)
+    assert not r.ok and "fake9" in r.text and env.sent == [] and env.cursor_calls == []
+    assert env.fg == 2 and "戻しました" in r.text  # 失敗時はその場で元へ戻す
+
+
+def test_focus_send_failure_restores():
+    env = FocusEnv(fg=2, accept=0)
+    r = frun("key", ["--window=1", "ctrl+r", "--focus"], env)
+    assert not r.ok and "SendInput" in r.text and env.fg == 2
+
+
+def test_restore_skips_when_original_gone_or_user_moved():
+    env = FocusEnv(fg=2, alive=(1,))  # 元の窓が消えた
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    note, _ = si.finish_restore(env, r)
+    assert "無くなって" in note and env.focus_calls == [1] and env.fg == 1
+    env = FocusEnv(fg=2, alive=(1, 2, 7))
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    env.fg = 7  # 送信後にユーザーが別の窓を前面にした
+    note, _ = si.finish_restore(env, r)
+    assert "途中で変わって" in note and env.focus_calls == [1] and env.fg == 7
+
+
+def test_focus_already_front_is_plain():
+    env = FocusEnv(fg=1, idle=0.0)  # 既に前面なら前面化も無操作確認も不要(従来と同じ)
+    r = frun("key", ["--window=1", "enter", "--focus"], env)
+    assert r.ok and r.sent and env.focus_calls == [] and r.restore_to == 0
+
+
+def test_focus_dry_never_focuses():
+    env = FocusEnv(fg=2)
+    for kind, argv in (("click", ["--window=1", "150", "200", "--focus", "--dry"]),
+                       ("key", ["--window=1", "enter", "--focus", "--dry"]),
+                       ("type", ["--window=1", "--text=hi", "--focus", "--dry"])):
+        r = frun(kind, argv, env)
+        assert r.ok and not r.sent and "前面化すれば" in r.text, r.text
+    assert env.focus_calls == [] and env.sent == [] and env.fg == 2
+    r = frun("key", ["--window=1", "enter", "--focus", "--dry"], FocusEnv(idle=0.5))  # dry でも条件は効く
+    assert not r.ok and "操作中" in r.text
+    r = frun("key", ["--window=1", "enter", "--focus", "--dry"], FocusEnv(), [fwin(1, exe="x.exe"), win(2)])
+    assert not r.ok and "許可リスト" in r.text
+
+
+def test_focus_never_calls_forbidden_apis():
+    src = Path(si.__file__).read_text(encoding="utf-8")
+    for bad in ("SetWindowPos", "ShowWindow", "keybd_event", "SwitchToThisWindow"):
+        assert bad not in src.replace("SetWindowPos / ShowWindow 禁止", ""), bad
+
+
+def test_mcp_focus_translation():
+    c = mcp_server._to_command
+    assert c("key", {"window": "w", "keys": "enter", "focus": True}) == (
+        "key", ["--window=w", "--keys=enter", "--focus"])
+    assert c("type", {"window": "w", "text": "a", "dry": True, "focus": True, "restore": False}) == (
+        "type", ["--window=w", "--text=a", "--dry", "--focus", "--no-restore"])
+    assert c("click", {"window": "w", "x": 1, "y": 2, "restore": False}) == (
+        "click", ["--window=w", "--button=left", "1", "2"])  # focus 無しなら restore は無視
+    for t in mcp_server.TOOLS:
+        if t["name"] in ("click", "key", "type"):
+            props = t["inputSchema"]["properties"]
+            assert props["focus"]["type"] == "boolean" and props["restore"]["type"] == "boolean"
+            assert "focus" not in t["inputSchema"]["required"]
+            assert "窓は動かさ" in t["description"] and "readOnly ではない" in t["description"]
+    cmd, args = c("key", {"window": "w", "keys": "enter", "focus": True, "restore": False})
+    p, e = si.parse_input_args(cmd, args)
+    assert e is None and p["focus"] is True and p["restore"] is False
+
+
 def main():
     tests = [(name, fn) for name, fn in globals().items()
              if name.startswith("test_") and callable(fn)]

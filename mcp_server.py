@@ -90,6 +90,18 @@ def _tool(name, title, description, properties=None, required=None, **annotation
     }
 
 
+# click / key / type 共通の focus / restore の説明
+FOCUS_DESC = (
+    "既定(false)は前面化しない。focus=true にすると、対象が前面でなくても次を**すべて**満たすときだけ"
+    "対象窓を前面化してから送る: 最小化・管理者権限でない / ユーザーが直近3秒以上操作していない / "
+    "対象が前面化の許可リスト(settings.json の input.focus_allow。既定は msedge.exe の「Muse」窓のみ)に入っている。"
+    "前面化後に本当に対象が前面になったと確かめられなければ、入力は1件も送らず「前面化に失敗」と返す。"
+    "送って撮影したあと、元の前面窓へ戻す(restore=false で戻さない)。窓の移動・サイズ変更・最小化・起動はしない。"
+    "dry=true と併用すると、前面化せず「前面化すれば送れるか」だけ返す"
+)
+FOCUS_PROP = {"type": "boolean", "description": "true で、条件を満たすときだけ前面化してから送る(既定 false)"}
+RESTORE_PROP = {"type": "boolean", "description": "focus=true で前面化したとき、送信後に元の前面窓へ戻すか(既定 true)"}
+
 TOOLS = [
     _tool(
         "status",
@@ -240,11 +252,11 @@ TOOLS = [
         "click",
         "窓を崩さずクリックする",
         "computer-use の代わりに、対象窓へマウスクリックを送る(SendInput)。**前面にある対象窓にだけ送る。"
-        "窓は動かさない**(前面化・移動・サイズ変更・最小化・アプリ起動をしない)。"
+        "窓は動かさない**(移動・サイズ変更・最小化・アプリ起動をしない。既定は前面化もしない)。"
         "対象が前面でない・座標の一番上が別の窓・管理者権限の窓・最小化・座標が窓の外、のどれかなら"
         "送らずに理由と次の手を返す(承認は不要。確認は自動)。成功すると実行後の窓の画像パスを返す。"
         "座標は windows / capture と同じ論理座標。送信後カーソルは元の位置へ戻す。"
-        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。**",
+        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。** " + FOCUS_DESC,
         {
             "window": {"type": "string", "description": "対象窓。exe名(例: chrome.exe)か hwnd(windows で分かる)。"
                        "同じexeが複数なら一覧つきのエラーになるので hwnd で指定し直す"},
@@ -253,6 +265,8 @@ TOOLS = [
             "button": {"type": "string", "enum": ["left", "right"], "description": "既定 left"},
             "double": {"type": "boolean", "description": "true でダブルクリック"},
             "dry": {"type": "boolean", "description": "true なら確認だけして送らない"},
+            "focus": FOCUS_PROP,
+            "restore": RESTORE_PROP,
         },
         ["window", "x", "y"],
         readOnlyHint=False, destructiveHint=False, openWorldHint=False,
@@ -264,11 +278,13 @@ TOOLS = [
         "窓は動かさない**。違えば送らずに理由を返す(確認は自動)。"
         "keys は \"ctrl+r\" \"enter\" \"alt+left\" \"f5\" \"ctrl+shift+t\" の形式(修飾は ctrl/shift/alt)。"
         "Win キー系と ctrl+alt+del は拒否。成功すると実行後の窓の画像パスを返す。"
-        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。**",
+        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。** " + FOCUS_DESC,
         {
             "window": {"type": "string", "description": "対象窓。exe名か hwnd(windows で分かる)"},
             "keys": {"type": "string", "description": "例: ctrl+r / enter / alt+left / f5 / ctrl+shift+t"},
             "dry": {"type": "boolean", "description": "true なら確認だけして送らない"},
+            "focus": FOCUS_PROP,
+            "restore": RESTORE_PROP,
         },
         ["window", "keys"],
         readOnlyHint=False, destructiveHint=False, openWorldHint=False,
@@ -279,11 +295,13 @@ TOOLS = [
         "computer-use の代わりに、対象窓へ文字列を入力する(KEYEVENTF_UNICODE)。**前面にある対象窓にだけ"
         "送る。窓は動かさない**。違えば送らずに理由を返す(確認は自動)。上限1000文字。"
         "改行は Enter キーとして送る。成功すると実行後の窓の画像パスを返す(本文は操作ログに残さず文字数だけ)。"
-        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。**",
+        "dry=true なら確認だけして送らない。**入力を送るので readOnly ではない。** " + FOCUS_DESC,
         {
             "window": {"type": "string", "description": "対象窓。exe名か hwnd(windows で分かる)"},
             "text": {"type": "string", "description": "入力する本文(最大1000文字)"},
             "dry": {"type": "boolean", "description": "true なら確認だけして送らない"},
+            "focus": FOCUS_PROP,
+            "restore": RESTORE_PROP,
         },
         ["window", "text"],
         readOnlyHint=False, destructiveHint=False, openWorldHint=False,
@@ -465,6 +483,10 @@ def _to_command(name: str, params: dict):
             args.append(f"--text={text}")  # 本文は加工しない(前後の空白・改行も入力のうち)
         if params.get("dry") is True:
             args.append("--dry")
+        if params.get("focus") is True:
+            args.append("--focus")
+            if params.get("restore") is False:
+                args.append("--no-restore")
         return name, args
 
     if name == "bookmark":

@@ -2,8 +2,11 @@
 # 「窓を崩さない入力」(MCP `click` / `key` / `type`、traytools_send.py の click / key / type)の部品。
 #
 # computer-use の left_click / key は、許可外の窓を全部最小化して窓配置を崩す。こちらは
-# SendInput で「いま前面にある対象の窓」にだけ送り、窓の移動・前面化・サイズ変更・起動は
-# 一切しない(SetForegroundWindow / SetWindowPos / ShowWindow 禁止)。
+# SendInput で「いま前面にある対象の窓」にだけ送り、窓の移動・サイズ変更・最小化・起動は
+# 一切しない(SetWindowPos / ShowWindow 禁止)。既定は前面化もしない。
+# 例外が focus=true(任意): 条件を全部満たすときだけ対象を前面化してから送り、送り終えたら
+# 元の前面窓へ戻す。前面化したあと GetForegroundWindow が本当に対象 hwnd になったと確かめて
+# からでないと1件も送らない(前面化ロックで別窓へ誤入力した事故があったため。ここが最重要)。
 # 送る前の確認はすべて自動で、違えば送らずに理由と次の手を返す。承認や既定オフは付けない。
 #
 # 前半は Win32 にも Qt にも触れない純関数(引数解釈・キー指定の解析・拒否キー・前面/所有者連鎖/
@@ -31,6 +34,12 @@ MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_RIGHTDOWN = 0x0008
 MOUSEEVENTF_RIGHTUP = 0x0010
+
+# focus=true の条件(settings.json の "input" で上書きできる。settings.py の既定と同じ値)
+FOCUS_IDLE_SECONDS = 3.0  # 直近の入力からこれ以上たっていないと前面化しない(ユーザー操作中の横取り防止)
+DEFAULT_FOCUS_ALLOW = [{"exe": "msedge.exe", "title_contains": "Muse"}]
+FOCUS_POLL_TRIES = 5
+FOCUS_POLL_SECONDS = 0.05
 
 VK_RETURN = 0x0D
 VK_TAB = 0x09
@@ -225,10 +234,11 @@ def click_events(button="left", double=False):
 # ---------------------------------------------------------------
 def parse_input_args(kind, args):
     """常駐が受ける引数を (params, エラー文 or None) にする。
-    オプション: --window=… --dry --double --button=left|right --right --text=… --keys=…
+    オプション: --window=… --dry --focus --no-restore --double --button=left|right --right --text=… --keys=…
     それ以外は位置引数(click: x y / key: キー指定 / type: 本文)。"""
     window = None
-    dry = double = False
+    dry = double = focus = False
+    restore = True
     button = "left"
     text = keys = None
     positional = []
@@ -240,6 +250,10 @@ def parse_input_args(kind, args):
             dry = True
         elif s == "--double":
             double = True
+        elif s == "--focus":
+            focus = True
+        elif s == "--no-restore":
+            restore = False
         elif s == "--right":
             button = "right"
         elif s.startswith("--button="):
@@ -252,7 +266,7 @@ def parse_input_args(kind, args):
             positional.append(s)
     if not window or not window_list.parse_window_spec(window):
         return None, "window（exe名 か hwnd）が必要です"
-    params = {"window": window, "dry": dry}
+    params = {"window": window, "dry": dry, "focus": focus, "restore": restore}
     if kind == "click":
         if button not in ("left", "right"):
             return None, f"button は left / right です: {button}"
@@ -334,6 +348,44 @@ def check_under_point(root, target_hwnd, get_owner, describe, x, y):
             "（対象が覆われています。送りません）")
 
 
+def focus_allowed(target, allow):
+    """対象窓が focus 許可リストに入っているか。許可リストの要素は
+    {"exe": "msedge.exe", "title_contains": "Muse"}（title_contains は省略可）か、exe名だけの文字列。
+    exe は window_list.exe_equals（.exe の有無は問わない完全一致）、タイトルは大文字小文字を無視した部分一致。"""
+    for entry in allow or []:
+        if isinstance(entry, str):
+            entry = {"exe": entry}
+        if not isinstance(entry, dict):
+            continue
+        exe = str(entry.get("exe") or "").strip()
+        if not exe or not window_list.exe_equals(target.get("exe"), exe):
+            continue
+        need = str(entry.get("title_contains") or "").strip().lower()
+        if need and need not in (target.get("title") or "").lower():
+            continue
+        return True
+    return False
+
+
+def check_focus_allowed(target, allow):
+    if focus_allowed(target, allow):
+        return None
+    return (f"対象 {target['exe']}「{(target['title'] or '')[:30]}」は前面化の許可リストに入っていません。"
+            "settings.json の input.focus_allow に {\"exe\": \"…\", \"title_contains\": \"…\"} を足してください"
+            "（前面化も入力もしていません）")
+
+
+def check_user_idle(idle_seconds, need):
+    """ユーザーが入力中でないこと。判定できない(None)なら安全側で拒否。"""
+    if idle_seconds is None:
+        return "ユーザーの最終入力時刻を取得できないため前面化しません（前面化も入力もしていません）"
+    if idle_seconds >= need:
+        return None
+    wait = max(1, int(need - idle_seconds + 0.999))
+    return (f"ユーザーが操作中です（最後の入力から {idle_seconds:.1f} 秒。{need:g} 秒以上必要）。"
+            f"前面化も入力もしていません。{wait} 秒ほど待ってからもう一度送ってください")
+
+
 # ---------------------------------------------------------------
 # 実行(env を差し替えればテストできる)
 # ---------------------------------------------------------------
@@ -342,12 +394,13 @@ class InputError(Exception):
 
 
 class Result:
-    def __init__(self, ok, text, sent=False, hwnd=0, log=""):
+    def __init__(self, ok, text, sent=False, hwnd=0, log="", restore_to=0):
         self.ok = ok        # False なら ERR（text に理由）
         self.text = text    # 応答の1行目以降（"OK …" / "ERR …" は付けない）
         self.sent = sent    # 実際に SendInput したか（dry や中止は False）
         self.hwnd = hwnd
         self.log = log      # 操作ログ用（type の本文は入れない）
+        self.restore_to = restore_to  # 送信後に前面へ戻す元の窓（0 なら戻さない）。finish_restore で戻す
 
 
 def _send(env, inputs, cleanup=()):
@@ -365,8 +418,48 @@ def _who(w):
     return f"{w['exe'] or '?'} hwnd={w['hwnd']}「{(w['title'] or '')[:30]}」"
 
 
-def execute(kind, p, windows, env) -> Result:
-    """確認 → 送信。窓には一切触れない（前面化・移動・サイズ変更をしない）。"""
+def _wait_foreground(env, hwnd):
+    """前面が hwnd(厳密一致)になるのを短く待って、なったかを返す。"""
+    for i in range(FOCUS_POLL_TRIES):
+        if env.foreground() == hwnd:
+            return True
+        if i + 1 < FOCUS_POLL_TRIES:
+            env.sleep(FOCUS_POLL_SECONDS)
+    return env.foreground() == hwnd
+
+
+def _restore(env, orig, target_hwnd):
+    """前面化の前の窓へ戻す。戻した/戻さなかった理由を短い文で返す。
+    元の窓が消えている、または前面が(対象以外へ)変わっていたら戻さない（ユーザーの操作を奪わない）。"""
+    if not orig or orig == target_hwnd:
+        return "元の前面窓は戻し不要"
+    if not env.is_window(orig):
+        return "元の前面窓が無くなっていたため戻していません"
+    if not owner_chain_reaches(env.foreground(), target_hwnd, env.owner):
+        return "前面が途中で変わっていたため元の窓へは戻していません"
+    try:
+        env.focus(orig)
+    except Exception:  # noqa: BLE001  戻しの失敗で結果を隠さない
+        pass
+    if _wait_foreground(env, orig):
+        return "元の前面窓へ戻しました"
+    return "元の前面窓へ戻せませんでした（前面は対象のままか別の窓です）"
+
+
+def finish_restore(env, result):
+    """送信と撮影が済んだあとに呼ぶ。元の前面窓へ戻し、(ユーザー向けの1行, ログ用の語)を返す。
+    戻す対象が無ければ ("", "")。"""
+    if not result or not result.restore_to:
+        return "", ""
+    note = _restore(env, result.restore_to, result.hwnd)
+    return f"（{note}）", f"restore={note}"
+
+
+def execute(kind, p, windows, env, focus_cfg=None) -> Result:
+    """確認 → 送信。窓の移動・サイズ変更・最小化・起動はしない。
+    p["focus"] が真で、条件(許可リスト・ユーザー無操作・最小化/権限なし)を満たすときだけ前面化する。
+    前面化したあと前面が対象 hwnd と厳密に一致したと確かめるまで、入力は1件も送らない。
+    focus_cfg は {"idle_seconds": 秒, "allow": [許可リスト]}（省略時は既定）。"""
     spec = window_list.parse_window_spec(p["window"])
     target, candidates, err = window_list.resolve_window(windows, spec)
     if target is None:
@@ -379,17 +472,22 @@ def execute(kind, p, windows, env) -> Result:
     err = check_elevated(target)
     if err:
         return Result(False, err)
-    err = check_foreground(env.foreground(), hwnd, env.owner, env.describe)
+
+    cfg = focus_cfg or {}
+    orig = env.foreground()
+    need_focus = bool(p.get("focus")) and not owner_chain_reaches(orig, hwnd, env.owner)
+    if need_focus:
+        err = check_focus_allowed(target, cfg.get("allow", DEFAULT_FOCUS_ALLOW))
+        if not err:
+            err = check_user_idle(env.idle_seconds(), float(cfg.get("idle_seconds", FOCUS_IDLE_SECONDS)))
+    else:
+        err = check_foreground(orig, hwnd, env.owner, env.describe)
     if err:
         return Result(False, err)
 
     if kind == "click":
         x, y = p["x"], p["y"]
         err = check_click_point(x, y, target["rect"])
-        if err:
-            return Result(False, err)
-        px, py = env.to_physical(x, y, hwnd)
-        err = check_under_point(env.root_at(px, py), hwnd, env.owner, env.describe, x, y)
         if err:
             return Result(False, err)
         what = f"{p['button']}{'ダブル' if p['double'] else ''}クリック({x},{y})"
@@ -402,9 +500,51 @@ def execute(kind, p, windows, env) -> Result:
         what = f"{n}文字を入力"
         log = f"type {target['exe']} hwnd={hwnd} {n}文字"  # 本文はログに出さない
 
-    if p.get("dry"):
-        return Result(True, f"確認のみ（dry）: {_who(target)} に {what} を送れる状態です（送っていません）",
-                      sent=False, hwnd=hwnd)
+    if need_focus:
+        if p.get("dry"):
+            return Result(True, f"確認のみ（dry）: 前面化の条件は満たしています。{_who(target)} を前面化すれば "
+                                f"{what} を送れる見込みです（前面化も送信もしていません。"
+                                "クリックは座標の下が対象かを前面化後にしか確かめられません）",
+                          sent=False, hwnd=hwnd)
+    else:
+        if kind == "click":
+            px, py = env.to_physical(x, y, hwnd)
+            err = check_under_point(env.root_at(px, py), hwnd, env.owner, env.describe, x, y)
+            if err:
+                return Result(False, err)
+        if p.get("dry"):
+            return Result(True, f"確認のみ（dry）: {_who(target)} に {what} を送れる状態です（送っていません）",
+                          sent=False, hwnd=hwnd)
+
+    restore_to = 0
+    if need_focus:
+        log += " focus=on"
+        try:
+            env.focus(hwnd)
+        except Exception as e:  # noqa: BLE001  Win32 の例外で落とさない
+            log += f" focus例外({e})"
+        if not _wait_foreground(env, hwnd):
+            now = env.foreground()
+            note = _restore(env, orig, hwnd) if now != orig and owner_chain_reaches(now, hwnd, env.owner) else ""
+            return Result(False, (f"前面化に失敗しました（前面は {env.describe(now)}）。"
+                                  f"入力は1件も送っていません。{note}").rstrip(),
+                          hwnd=hwnd, log=log + " 前面化失敗 入力なし")
+        restore_to = orig if p.get("restore", True) else 0
+
+    def abort(msg):
+        note = _restore(env, orig, hwnd) if restore_to else ""
+        return Result(False, msg + (f"（{note}）" if note else ""), hwnd=hwnd,
+                      log=log + (f" 中止 {note}" if note else ""))
+
+    if need_focus:
+        # 送る直前にもう一度、前面が対象と厳密に一致していることを確かめる
+        if env.foreground() != hwnd:
+            return abort("前面化の直後に前面が変わりました。入力は1件も送っていません")
+        if kind == "click":
+            px, py = env.to_physical(x, y, hwnd)
+            err = check_under_point(env.root_at(px, py), hwnd, env.owner, env.describe, x, y)
+            if err:
+                return abort(err)
 
     try:
         if kind == "click":
@@ -423,8 +563,9 @@ def execute(kind, p, windows, env) -> Result:
         else:
             _send(env, text_events(p["text"]))
     except InputError as e:
-        return Result(False, str(e), hwnd=hwnd)
-    return Result(True, f"{_who(target)} に {what} を送りました", sent=True, hwnd=hwnd, log=log)
+        return abort(str(e))
+    text = f"{_who(target)} に {what} を送りました" + ("（前面化してから送信）" if need_focus else "")
+    return Result(True, text, sent=True, hwnd=hwnd, log=log, restore_to=restore_to)
 
 
 # ---------------------------------------------------------------
@@ -452,6 +593,20 @@ class Win32Env:
         u.SetCursorPos.restype = ctypes.c_bool
         u.SendInput.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
         u.SendInput.restype = ctypes.c_uint
+        u.IsWindow.argtypes = [ctypes.c_void_p]
+        u.IsWindow.restype = ctypes.c_bool
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SetForegroundWindow.restype = ctypes.c_bool
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(W.DWORD)]
+        u.GetWindowThreadProcessId.restype = W.DWORD
+        u.AttachThreadInput.argtypes = [W.DWORD, W.DWORD, ctypes.c_bool]
+        u.AttachThreadInput.restype = ctypes.c_bool
+        u.GetLastInputInfo.argtypes = [ctypes.c_void_p]
+        u.GetLastInputInfo.restype = ctypes.c_bool
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetTickCount.restype = W.DWORD
+        k.GetCurrentThreadId.restype = W.DWORD
+        self._k = k
         self._u = u
 
     def foreground(self):
@@ -484,3 +639,37 @@ class Win32Env:
 
     def send_input(self, array, n):
         return int(self._u.SendInput(n, array, ctypes.sizeof(INPUT)))
+
+    def sleep(self, seconds):
+        import time
+        time.sleep(seconds)
+
+    def is_window(self, hwnd):
+        return bool(self._u.IsWindow(hwnd))
+
+    def idle_seconds(self):
+        """直近のキー/マウス入力からの経過秒。取れなければ None。"""
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", W.UINT), ("dwTime", W.DWORD)]
+        info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
+        if not self._u.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        return ((int(self._k.GetTickCount()) - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+
+    def focus(self, hwnd):
+        """AttachThreadInput + SetForegroundWindow で前面化を試みる(ALT 押下のハックは使わない)。
+        成否は戻り値ではなく、呼び出し側が GetForegroundWindow で確かめる。"""
+        u, me = self._u, int(self._k.GetCurrentThreadId())
+        fg = int(u.GetForegroundWindow() or 0)
+        attached = []
+        try:
+            for h in (fg, hwnd):
+                if not h:
+                    continue
+                tid = int(u.GetWindowThreadProcessId(h, None))
+                if tid and tid != me and tid not in attached and u.AttachThreadInput(me, tid, True):
+                    attached.append(tid)
+            return bool(u.SetForegroundWindow(hwnd))
+        finally:
+            for tid in attached:
+                u.AttachThreadInput(me, tid, False)

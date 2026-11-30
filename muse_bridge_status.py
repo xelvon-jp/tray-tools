@@ -42,6 +42,10 @@
 #                 (時刻は epoch 秒)。updated は最後に更新した時刻(epoch 秒)。
 #                 表示への変換は request_rows(純関数)。
 #
+#   display_stall PC の Muse 窓の表示が止まり、アカリの依頼を読めていない疑い(見張り v75)。
+#                 注意文の全文(文字列)または null / 無し。文字列のときだけ注意の行
+#                 (caution。橙)としてバー・ステルス帯に出し、ツールチップに全文を足す。
+#
 # 使い道は2つ: ツールチップの行(describe)と、進捗パネルの Muse 見張り行
 # (panel_view。バーの割合まで含めてここで計算し、描画は claude_progress が担う)。
 import json
@@ -241,6 +245,17 @@ def self_caution(data, now=None):
     return None
 
 
+def display_stall(data):
+    """見張りの display_stall(窓の表示が止まっている疑い)。文字列のときだけ返す。
+    null・無い・空文字・文字列以外は None(何も出さない)。"""
+    if not isinstance(data, dict):
+        return None
+    v = data.get("display_stall")
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    return None
+
+
 def describe(data, now=None) -> list:
     """ツールチップに足す行(0〜2行)を返す。
 
@@ -286,6 +301,9 @@ def describe(data, now=None) -> list:
     lines = [head]
     if parts:
         lines.append("監視 " + "・".join(parts))
+    stall = display_stall(data)
+    if stall:
+        lines.append("⚠ " + stall)   # ツールチップは全文
     return lines
 
 
@@ -316,7 +334,8 @@ def panel_view(data, now=None):
         "self_label": rep["label"] if rep else None,
         "self_summary": rep["summary"] if rep else "",
         "self_age": rep["age"] if rep else None,
-        "caution": self_caution(data, now),
+        # 窓の表示停止(display_stall)を最優先、次に自己申告の食い違い
+        "caution": display_stall(data) or self_caution(data, now),
         "kind": kind,
         "kind_label": kind_label,
         "kind_elapsed": kind_elapsed,

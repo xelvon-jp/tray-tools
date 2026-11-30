@@ -442,6 +442,18 @@ def test_ask_does_not_override_alerts_or_real_approval():
     assert v["tone"] == "sleep" and v["all_idle"] and v["ask"] is None
 
 
+def test_display_stall_sets_caution():
+    msg = "PC の Muse 窓の表示が止まっているようです(req-20261130-02)。再読み込みしても直りません。"
+    assert view(muse(display_stall=msg))["caution"] == msg
+    # 自己申告の食い違いより優先
+    m = muse(kind="idle", display_stall=msg,
+             muse_self={"state": "working", "summary": "x", "at": NOW - 30})
+    assert view(m)["caution"] == msg
+    for val in (None, "", 3):
+        assert view(muse(display_stall=val))["caution"] is None
+    assert view(muse())["caution"] is None
+
+
 ALL_TESTS = [test_none_cases, test_stopped_wins, test_mailbox_fail, test_route_label,
              test_mirror_bad,
              test_route_mailbox_wording, test_desk_and_claude_cards,
@@ -454,7 +466,8 @@ ALL_TESTS = [test_none_cases, test_stopped_wins, test_mailbox_fail, test_route_l
              test_all_idle_elapsed_counts_from_both_idle,
              test_ask_to_user_is_orange_approval, test_ask_unknown_is_orange_too,
              test_ask_to_agent_only_marks_actor_wait, test_ask_stale_sets_caution,
-             test_ask_does_not_override_alerts_or_real_approval]
+             test_ask_does_not_override_alerts_or_real_approval,
+             test_display_stall_sets_caution]
 
 
 if __name__ == "__main__":

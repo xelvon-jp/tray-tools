@@ -529,6 +529,25 @@ def test_input_asks_lists_all_oldest_first():
                            "requests": reqs}, NOW) == []
 
 
+def test_display_stall_line_and_caution():
+    msg = "PC の Muse 窓の表示が止まっているようです(req-20261130-02)。再読み込みしても直りません。"
+    base = {"state": "idle", "since": NOW - 65, "poll_sec": 15,
+            "last_poll": NOW - 8, "kind": "idle", "kind_since": NOW - 30}
+    v = mbs.panel_view({**base, "display_stall": msg}, NOW)
+    assert v["caution"] == msg
+    assert mbs.describe({**base, "display_stall": msg}, NOW)[-1] == "⚠ " + msg
+    # 自己申告の食い違いよりも優先
+    d = {**base, "display_stall": msg, "muse_self": {"state": "working", "summary": "x", "at": NOW - 60}}
+    assert mbs.panel_view(d, NOW)["caution"] == msg
+    # null / 無し / 空 / 文字列以外は何も出ない
+    for val in (None, "", "  ", 5, ["x"]):
+        d = {**base, "display_stall": val}
+        assert mbs.display_stall(d) is None
+        assert mbs.panel_view(d, NOW)["caution"] is None
+        assert all("⚠" not in ln for ln in mbs.describe(d, NOW))
+    assert mbs.panel_view(base, NOW)["caution"] is None
+
+
 ALL_TESTS = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
 

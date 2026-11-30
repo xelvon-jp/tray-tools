@@ -295,8 +295,10 @@ def coop_view(muse, claude_entries, now=None, paused=False, events=None, desk=No
         "all_idle": all_idle,
         "paused": bool(paused),
         "self": mbs.self_report(muse, now),
-        # 自己申告の食い違いを優先し、無ければ質問の返事待ち(60分超)を注意にする
-        "caution": mbs.self_caution(muse, now) or ask["stale"],
+        # 窓の表示停止(display_stall)を最優先、次に自己申告の食い違い、
+        # 無ければ質問の返事待ち(60分超)を注意にする
+        "caution": (mbs.display_stall(muse) or mbs.self_caution(muse, now)
+                    or ask["stale"]),
         "ask": ({"to": ask_row["ask"]["to"], "text": ask_row["ask"]["text"]}
                 if ask_row is not None else None),
         "flights": bev.flights(events, now) if events else [],

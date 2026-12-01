@@ -23,7 +23,8 @@ from dataclasses import dataclass
 
 import filer_core as core
 
-TAR_EXTS = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")
+TAR_EXTS = (".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+            ".tar.zst", ".tzst", ".tar")   # zst は Python 3.14 以降の tarfile が読む
 
 ARCHIVE_EXTS = (".zip", ".7z") + TAR_EXTS
 

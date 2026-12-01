@@ -3186,6 +3186,16 @@ def test_archive_tar_aes_whole():
         pindex = fa.get_index(ppath)
         assert [e.name for e in pindex.list_dir("")] == ["one.txt"]
 
+        # tar.zst(Python 3.14 以降の tarfile が読む。古い Python では飛ばす)
+        if hasattr(tarfile, "ZstdError") or sys.version_info >= (3, 14):
+            zpath = os.path.join(tmp, "z.tar.zst")
+            with tarfile.open(zpath, "w:zst") as tf:
+                info = tarfile.TarInfo("z.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"Z"))
+            assert fa.is_archive_name("a.tzst") and fa.archive_stem("a.tar.zst") == "a"
+            assert [e.name for e in fa.get_index(zpath).list_dir("")] == ["z.txt"]
+
         # 書庫名のフォルダ名(複合拡張子はまとめて除く)
         assert fa.archive_stem("a.tar.gz") == "a" and fa.archive_stem("a.tgz") == "a"
         assert fa.archive_stem("a.tar.bz2") == "a" and fa.archive_stem("a.zip") == "a"

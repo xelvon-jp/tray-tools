@@ -17,6 +17,9 @@ import tempfile
 from dataclasses import dataclass
 
 DEFAULT_HOST = "app.box.com"
+# 共有用テキストの URL に使うホスト。会社の Box のように独自の URL(https://会社名.app.box.com 等)だと
+# サインインを求められずに開けるので、settings.json の filer.box_host で差し替える(filer.py が起動時に入れる)。
+HOST = DEFAULT_HOST
 ROOT_NAME = "Box"          # 1行目の先頭に付ける固定の見出し(実フォルダ名ではない)
 INDENT = "　"          # 全角スペース。習慣の字下げ
 NEWLINE = "\r\n"           # core.clip_text と同じ(クリップボードの複数行は CRLF)
@@ -306,8 +309,29 @@ def resolve_many(paths, cache_dir: str = None, ambiguous: list = None, mismatche
 # ---------------------------------------------------------------
 # 共有用テキスト
 # ---------------------------------------------------------------
+def normalize_host(value) -> str:
+    """settings の box_host を、ホスト名だけの形にする。"https://nec.app.box.com/" や
+    "nec.app.box.com/folder/1" と書かれていても "nec.app.box.com" にする。空・不正なら既定。"""
+    if not isinstance(value, str):
+        return DEFAULT_HOST
+    host = value.strip()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0].strip().lower()
+    if not host or any(c.isspace() for c in host) or "@" in host:
+        return DEFAULT_HOST
+    return host
+
+
+def set_host(value) -> str:
+    """URL に使うホストを設定して、実際に使う値を返す(空なら既定に戻す)。"""
+    global HOST
+    HOST = normalize_host(value)
+    return HOST
+
+
 def folder_url(folder_id: str) -> str:
-    return f"https://{DEFAULT_HOST}/folder/{folder_id}"
+    return f"https://{HOST}/folder/{folder_id}"
 
 
 def _header(parts, folder_id) -> list:

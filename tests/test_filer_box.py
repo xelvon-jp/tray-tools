@@ -156,6 +156,18 @@ def test_build_share_text_single_file_and_folder():
         # 共有リンク(/s/<鍵>)の形は出さない
         assert "/s/" not in fb.build_share_text([f, d])
         assert fb.folder_url("9101") == "https://app.box.com/folder/9101"
+        # ホストは差し替えられる(会社の Box の独自 URL)。/folder/<ID> 以降は同じ
+        try:
+            assert fb.set_host("https://corp.app.box.com/") == "corp.app.box.com"
+            assert fb.folder_url("9101") == "https://corp.app.box.com/folder/9101"
+            assert fb.build_share_text([item(env, "ProjA")]) == (
+                "/Box/ProjA/\r\n" f"{IN}https://corp.app.box.com/folder/9100")
+            assert fb.normalize_host("Corp.App.Box.com/folder/1") == "corp.app.box.com"
+            for bad in (None, "", "  ", "a b", 5, "user@x.com"):
+                assert fb.normalize_host(bad) == "app.box.com", bad
+        finally:
+            fb.set_host(None)
+        assert fb.folder_url("9101") == "https://app.box.com/folder/9101"
 
 
 def test_build_share_text_multiple():

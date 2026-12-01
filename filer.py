@@ -3088,6 +3088,8 @@ class FilerWindow(QWidget):
         # Enter でビュアに回す拡張子(あふｗの拡張子判別実行)。開いているビュアの窓。
         self.viewer_extensions = core.normalize_viewer_extensions(
             section.get("viewer_extensions"))
+        # Box の共有用テキストの URL のホスト(会社の Box の独自 URL 用。既定は app.box.com)。
+        filer_box.set_host(section.get("box_host"))
         # E キーで表に無い拡張子を開くか聞いた答え(拡張子 → 開くか)。
         # settings の filer.editor_open_extensions から読む。
         self._editor_open_extensions = _normalize_editor_open_extensions(

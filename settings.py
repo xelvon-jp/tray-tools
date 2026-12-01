@@ -412,6 +412,9 @@ DEFAULT_SETTINGS = {
     #     ネットワーク上の書庫は目録の読み取りに時間がかかるので、ふつうのフォルダより長い
     #   time_tolerance_sec … W(同名ファイル比較マーク)で時刻を「同じ」とみなす誤差(秒)。
     #     FAT は2秒刻み、ネットワーク越しでもずれるため
+    #   box_host … C→P の Box 共有用テキストの URL に使うホスト。会社の Box のように独自の URL
+    #     (例 "会社名.app.box.com")だとサインインを求められず開けるので、そちらに替える。
+    #     既定は app.box.com。/folder/<ID> 以降は同じ
     #   keys … キー割り当ての上書き。あふｗの AFXW.KEY と同じ4桁(前1桁が SHIFT=1/CTRL=2/
     #     ALT=4 の和、後3桁が仮想キーコード)をキーに、コマンド名を値に書く。空文字で外せる。
     #     コマンド名は filer_core.DEFAULT_KEYMAP を参照
@@ -478,6 +481,7 @@ DEFAULT_SETTINGS = {
             "md5", "sha1", "sha256", "lst", "gcode", "scad", "asm", "s", "ld", "env",
             "gitignore",
         ],
+        "box_host": "app.box.com",
         "winmerge": "",
         "show_fkey_bar": True,
         "fkey_labels": {},

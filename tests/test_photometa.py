@@ -2068,6 +2068,24 @@ def test_writer_edits_roundtrip():
         session.close()
 
 
+def test_edits_tags_round_integer_fields():
+    """ExifTool の整数型の項目（コントラスト・彩度・色温度・色合い）は、小数を四捨五入して書く（小数だと捨てられる）。"""
+    from photometa import writer
+    from photometa.xmp import Edits
+    tags = writer.edits_tags(Edits(exposure=0.37, contrast=4.4, saturation=-2.5, temperature=-3.6,
+                                   tint=7.5, shadows=12.34))
+    assert "-XMP-crs:Exposure2012=0.37" in tags
+    assert "-XMP-crs:Contrast2012=4" in tags
+    assert "-XMP-crs:Saturation=-3" in tags            # 0.5 は遠い側
+    assert "-XMP-crs:IncrementalTemperature=-4" in tags
+    assert "-XMP-crs:IncrementalTint=8" in tags
+    assert "-XMP-photoculler:Shadows=12.34" in tags
+    # 読み直し検査は、丸めた分(0.5)までを許す
+    want = Edits(contrast=4.4, temperature=-3.6)
+    got = Edits(contrast=4, temperature=-4)
+    assert writer.verify_written(("edits", want), type("M", (), {"edits": got})()) is None
+
+
 def main():
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
     failed = 0

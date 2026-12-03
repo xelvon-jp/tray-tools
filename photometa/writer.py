@@ -101,6 +101,15 @@ def _num(v: float) -> str:
     return s if s not in ("", "-0") else "0"
 
 
+def _int_num(v: float) -> str:
+    """ExifTool の crs:Contrast2012 などは整数型で、小数を渡すと警告だけで捨てられる（-m のため気づけない）。
+    四捨五入（0.5 は遠い側）した整数で書く。"""
+    import math
+    f = float(v)
+    r = int(math.floor(abs(f) + 0.5)) * (1 if f >= 0 else -1)
+    return str(r)
+
+
 def edits_tags(edits) -> list[str]:
     """補正（crs:）を書く ExifTool の引数。edits が None なら補正を全部消す。"""
     tags: list[str] = []
@@ -123,13 +132,13 @@ def edits_tags(edits) -> list[str]:
         tags.append("-XMP-photoculler:Shadows=")
     else:
         tags += [f"-XMP-crs:Exposure2012={_num(edits.exposure)}",
-                 f"-XMP-crs:Contrast2012={_num(edits.contrast)}",
-                 f"-XMP-crs:Saturation={_num(edits.saturation)}",
+                 f"-XMP-crs:Contrast2012={_int_num(edits.contrast)}",
+                 f"-XMP-crs:Saturation={_int_num(edits.saturation)}",
                  # 色温度・色合いは相対値の形（Lightroom が JPEG などに使うもの）で書く。
                  # 以前の "Temperature"/"TemperatureUnit" は ExifTool に無い名前で、
                  # -m のせいで警告だけで捨てられていた（2026-11-04）
-                 f"-XMP-crs:IncrementalTemperature={_num(edits.temperature)}",
-                 f"-XMP-crs:IncrementalTint={_num(edits.tint)}"]
+                 f"-XMP-crs:IncrementalTemperature={_int_num(edits.temperature)}",
+                 f"-XMP-crs:IncrementalTint={_int_num(edits.tint)}"]
         # 影は PhotoCuller 独自の名前空間（Lightroom の crs:Shadows2012 とは別物）。0 は書かず消す
         tags.append(f"-XMP-photoculler:Shadows={_num(edits.shadows)}" if edits.shadows
                     else "-XMP-photoculler:Shadows=")
@@ -160,6 +169,7 @@ _EDIT_FIELDS = (("angle", "傾き"), ("exposure", "明るさ"), ("contrast", "�
                 ("saturation", "彩度"), ("temperature", "色温度"), ("tint", "色合い"),
                 ("shadows", "影"))
 _EDIT_TOLERANCE = 1e-3
+_INT_FIELDS = ("contrast", "saturation", "temperature", "tint")
 
 
 def verify_written(op: tuple, after) -> str | None:
@@ -196,7 +206,8 @@ def verify_written(op: tuple, after) -> str | None:
                                               for a, b in zip(want.crop, got.crop))):
             names.append("切り抜き")
         for attr, label in _EDIT_FIELDS:
-            if abs(float(getattr(want, attr)) - float(getattr(got, attr))) > _EDIT_TOLERANCE:
+            tol = 0.5 + _EDIT_TOLERANCE if attr in _INT_FIELDS else _EDIT_TOLERANCE   # 整数型の項目は丸めて書く
+            if abs(float(getattr(want, attr)) - float(getattr(got, attr))) > tol:
                 names.append(label)
         if names:
             return f"補正の「{'・'.join(names)}」が書いた値と違います"

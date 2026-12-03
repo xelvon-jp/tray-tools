@@ -43,7 +43,9 @@ APP_PATHS_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
 # &SLIDESHOW <フォルダ> は写真のスライドショー(slideshow.py)をそのフォルダで起こす。
 # &TEDIT は内蔵テキストエディタ(editor/)で開く(filer.py の open_text_editor)。
 INTERNAL_COMMANDS = frozenset({"EXCD", "EDIT", "NOP", "SHELL", "PROPERTY", "VIEW", "OPEN",
-                               "SLIDESHOW", "TEDIT", "PLAY"})
+                               "SLIDESHOW", "TEDIT", "PLAY", "AUTOCOLOR", "AUTOCOLORUNDO"})
+# &AUTOCOLOR <ファイル> は写真に自動補正（方式3＋肌補正）を XMP の補正として一括で付ける
+# （進捗ダイアログ filer_autocolor.py・実処理は別プロセスの batch_apply.py）。&AUTOCOLORUNDO は直前の一括適用の取り消し。
 # &PLAY は動画を内蔵プレーヤ(反対窓いっぱい。filer_video.py)で再生する。
 # 書庫の中でも使える内部命令(書庫の中のパスを扱えるもの)。外部ツール・&SHELL・
 # &PROPERTY・&SLIDESHOW は実体のファイルが要るので、書庫の中では出さない。

@@ -5195,6 +5195,12 @@ class FilerWindow(QWidget):
         if name == "SLIDESHOW":
             self.start_slideshow(paths)
             return
+        if name == "AUTOCOLOR":
+            self.start_auto_color(paths)
+            return
+        if name == "AUTOCOLORUNDO":
+            self.start_auto_color(None, undo=True)
+            return
         if name == "OPEN":
             if pane.archive is not None and uses_targets:
                 for entry in pane.targets() or [pane.cursor_entry()]:
@@ -5204,6 +5210,36 @@ class FilerWindow(QWidget):
             for path in paths:
                 self._open_path(path)
             return
+
+    def start_auto_color(self, paths, undo: bool = False) -> None:
+        """&AUTOCOLOR: 選んだ写真に自動補正（方式3＋肌補正）を一括で付ける。undo=True は直前の一括適用の取り消し。
+        実処理は別プロセス（photometa/auto_batch.py → batch_apply.py）。画像以外は除く。
+        本体が使う Python には torch が無いので、auto_batch が torch 入りの Python を探して使う。"""
+        from photometa import auto_batch
+        script, python = auto_batch.find_script(), auto_batch.find_python()
+        problem = auto_batch.missing_message(script, python)
+        if problem:
+            self.log(f"自動補正: {problem}")
+            return
+        targets = []
+        if not undo:
+            targets = [p for p in (paths or [])
+                       if not os.path.isdir(p) and os.path.splitext(p)[1].lower() in auto_batch.IMAGE_EXT]
+            if not targets:
+                self.log("自動補正: 対象の画像がありません")
+                return
+        import filer_autocolor  # 使うときに読む
+        dialog = filer_autocolor.AutoColorDialog(self, targets, python, script, undo_only=undo)
+        try:
+            self.exec_dialog(dialog)
+            if dialog.changed:
+                self.log("自動補正: " + getattr(dialog, "summary", "完了"))
+                for pane in (self.left, self.right):
+                    pane.reload()
+                if self.preview_on:
+                    self.schedule_preview(immediate=True)
+        finally:
+            dialog.deleteLater()
 
     def start_slideshow(self, paths) -> None:
         """&SLIDESHOW: 写真のスライドショー(slideshow.py)を、そのフォルダ(サブフォルダ込み)で

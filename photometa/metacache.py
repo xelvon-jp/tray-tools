@@ -63,6 +63,7 @@ def _edits_to_text(edits: Edits | None) -> str | None:
         "angle": edits.angle, "exposure": edits.exposure,
         "contrast": edits.contrast, "saturation": edits.saturation,
         "temperature": edits.temperature, "tint": edits.tint,
+        "shadows": edits.shadows,
     }, ensure_ascii=False)
 
 
@@ -79,7 +80,8 @@ def _text_to_edits(text) -> Edits | None:
             contrast=float(d.get("contrast") or 0.0),
             saturation=float(d.get("saturation") or 0.0),
             temperature=float(d.get("temperature") or 0.0),
-            tint=float(d.get("tint") or 0.0))
+            tint=float(d.get("tint") or 0.0),
+            shadows=float(d.get("shadows") or 0.0))
     except (ValueError, TypeError, AttributeError):
         return None
     return edits.sanitized()

@@ -3,13 +3,15 @@
 #
 # 元の写真は書き換えない。フォトフレーム同期とスマホへ送るときに、その場で
 # 補正を当てた JPEG を作るために使う。当てる順番は、EXIF の向き → 傾き →
-# トリミング → 明るさ・コントラスト・彩度。
+# トリミング → 明るさ・コントラスト・彩度・色温度・色合い → 影。
 #
 # 計算は Lightroom と同じではない簡易なもの:
 #   明るさ   … Exposure2012 を EV として 2**EV 倍
 #   コントラスト・彩度 … (100 + 値) / 100 倍（-100〜100 → 0〜2 倍）
 #   色温度・色合い … チャンネルごとの利得（色温度 + で R を上げ B を下げる、
 #                    色合い + で G を下げる＝マゼンタ寄り）
+#   影       … photoculler:Shadows（0〜60）。暗い部分だけ曲線で持ち上げる（lift_shadows）。
+#              最後に当てる（試作 fast_fit.render と同じ順）
 #   傾き     … CropAngle 度だけ反時計回りに回す（Pillow の rotate は反時計が正。
 #              Lightroom の CropAngle は「写真を時計回りに回して真っ直ぐにする」
 #              向きなので、符号を反転して渡す）。回した四隅の余白は切り落とさず
@@ -60,7 +62,29 @@ def apply_edits(image, edits: Edits | None):
         img = ImageEnhance.Color(img).enhance((100.0 + edits.saturation) / 100.0)
     if edits.temperature or edits.tint:
         img = _white_balance(img, edits.temperature, edits.tint)
+    if edits.shadows:
+        img = lift_shadows(img, edits.shadows)
     return img
+
+
+def lift_shadows(img, amount: float):
+    """影の持ち上げ（0〜60。0 以下は何もしない）。暗さの判定は R・G・B の最大値（明度）で、
+    曲線で上げて色は比率を保つ（最大チャンネルが 1.0 を超えない範囲に倍率を抑える）。
+    試作 auto_color.lift_shadows / fast_fit.render_np と同じ式。"""
+    if amount <= 0:
+        return img
+    import numpy as np
+    from PIL import Image
+
+    a = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
+    lum = a.max(axis=2)
+    k = amount / 100.0 * 2.5
+    l2 = np.clip(lum + k * lum * (1 - lum) ** 2, 0, 1)
+    scale = np.where(lum > 1e-4, l2 / np.maximum(lum, 1e-4), 1.0)[..., None]
+    mxc = np.maximum(a.max(axis=2, keepdims=True), 1e-4)
+    scale = np.minimum(scale, 1.0 / mxc)
+    out = np.clip(a * scale, 0, 1)
+    return Image.fromarray((out * 255 + 0.5).astype(np.uint8))
 
 
 def _white_balance(img, temperature: float, tint: float):

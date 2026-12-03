@@ -12,6 +12,8 @@
 #     XMP-xmp:Rating（-1〜5。正本）
 #     XMP-microsoft:RatingPercent / EXIF:RatingPercent（★1=1 ★2=25 ★3=50 ★4=75 ★5=99、0 と -1 は 0）
 #     EXIF:Rating（0〜5。EXIF の Rating は符号なしなので -1 は書けない。削除候補は 0）
+#   補正（crs:）のうち影だけは PhotoCuller 独自の XMP-photoculler:Shadows（photoculler.config を
+#   `-config` で渡して ExifTool に教える。Lightroom の crs:Shadows2012 とは意味が違うため別名）。
 #   キーワードは XMP-dc:Subject に足す／消すだけ（ほかのキーワードは触らない）。
 # - 必ず `-P`（更新日時を保つ。PhotoCuller のキャッシュは「パス＋更新日時」がキー）と
 #   `-overwrite_original`（_original の控えを作らない）。`-m` で軽い警告では止めない。
@@ -40,10 +42,20 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 JOURNAL_PATH = os.path.join(_config.data_dir(), "photometa_journal.jsonl")
 JOURNAL_MAX_BYTES = 2 * 1024 * 1024
 
+# ExifTool に PhotoCuller 独自の XMP 名前空間（photoculler:。影を持つ）を教える設定。
+# 起動引数の先頭に `-config` で渡す（ExifTool の決まり）。無ければ渡さない
+EXIFTOOL_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "photoculler.config")
+
 RATING_PERCENT = {1: 1, 2: 25, 3: 50, 4: 75, 5: 99}
 
 _COMMON_ARGS = ["-charset", "filename=utf8", "-P", "-overwrite_original", "-m"]
 _RE_COUNT = re.compile(r"(\d+) (?:image )?files? (updated|created|unchanged)")
+
+
+def _config_args() -> list[str]:
+    """ExifTool の起動引数に足す `-config`（ファイルがあるときだけ。先頭に置くこと）。"""
+    return ["-config", EXIFTOOL_CONFIG] if os.path.isfile(EXIFTOOL_CONFIG) else []
 
 
 class ExifToolError(Exception):
@@ -108,6 +120,7 @@ def edits_tags(edits) -> list[str]:
         tags += [f"-XMP-crs:{name}=" for name in
                  ("Exposure2012", "Contrast2012", "Saturation",
                   "IncrementalTemperature", "IncrementalTint")]
+        tags.append("-XMP-photoculler:Shadows=")
     else:
         tags += [f"-XMP-crs:Exposure2012={_num(edits.exposure)}",
                  f"-XMP-crs:Contrast2012={_num(edits.contrast)}",
@@ -117,6 +130,9 @@ def edits_tags(edits) -> list[str]:
                  # -m のせいで警告だけで捨てられていた（2026-11-04）
                  f"-XMP-crs:IncrementalTemperature={_num(edits.temperature)}",
                  f"-XMP-crs:IncrementalTint={_num(edits.tint)}"]
+        # 影は PhotoCuller 独自の名前空間（Lightroom の crs:Shadows2012 とは別物）。0 は書かず消す
+        tags.append(f"-XMP-photoculler:Shadows={_num(edits.shadows)}" if edits.shadows
+                    else "-XMP-photoculler:Shadows=")
     # 以前の版が色合いを書いていた crs:Tint は、読み取りの予備になるので消しておく
     # （残すと、補正を消した・0 にしたあとも古い色合いが読まれる）
     tags.append("-XMP-crs:Tint=")
@@ -141,7 +157,8 @@ class WriteResult:
 
 # 補正の項目の表示名（verify_written の説明に使う）と、読み直しで許すずれ
 _EDIT_FIELDS = (("angle", "傾き"), ("exposure", "明るさ"), ("contrast", "コントラスト"),
-                ("saturation", "彩度"), ("temperature", "色温度"), ("tint", "色合い"))
+                ("saturation", "彩度"), ("temperature", "色温度"), ("tint", "色合い"),
+                ("shadows", "影"))
 _EDIT_TOLERANCE = 1e-3
 
 
@@ -225,7 +242,7 @@ class ExifToolSession:
     def _start(self):
         try:
             self._proc = self._popen(
-                [self.exe, "-stay_open", "True", "-@", "-"],
+                [self.exe] + _config_args() + ["-stay_open", "True", "-@", "-"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 creationflags=CREATE_NO_WINDOW)
         except OSError as e:
@@ -484,6 +501,7 @@ def append_journal(path: str, rating: int, keywords, journal_path: str | None = 
             "angle": edits.angle, "exposure": edits.exposure,
             "contrast": edits.contrast, "saturation": edits.saturation,
             "temperature": edits.temperature, "tint": edits.tint,
+            "shadows": edits.shadows,
         }
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     try:

@@ -17,6 +17,7 @@
 #   None                        … 読めない（開けない・壊れている）。フィルタでは「不明」になる
 from __future__ import annotations
 
+import math
 import os
 import struct
 import zlib
@@ -31,6 +32,8 @@ RAW_EXTS = frozenset({
 })
 ALL_EXTS = PHOTO_EXTS | RAW_EXTS
 
+SHADOWS_MAX = 60.0              # 影（Edits.shadows）の上限
+
 HEAD_BYTES = 1024 * 1024        # 簡易法で先頭から探す量
 TAIL_BYTES = 256 * 1024         # 見つからなかったときに末尾から探す量
 
@@ -39,6 +42,10 @@ _NS_RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 _NS_XMP = "http://ns.adobe.com/xap/1.0/"
 _NS_DC = "http://purl.org/dc/elements/1.1/"
 _NS_CRS = "http://ns.adobe.com/camera-raw-settings/1.0/"
+# PhotoCuller 独自の名前空間（影など、Lightroom に同じ意味のタグが無い補正を持つ）。
+# photometa/photoculler.config と同じ URI にすること（ExifTool に教える設定ファイル）
+NS_PHOTOCULLER = "http://ns.photoculler.local/1.0/"
+_SHADOWS = f"{{{NS_PHOTOCULLER}}}Shadows"
 _RATING = f"{{{_NS_XMP}}}Rating"
 _SUBJECT = f"{{{_NS_DC}}}subject"
 _DESCRIPTION = f"{{{_NS_DC}}}description"
@@ -56,7 +63,10 @@ class Edits:
     exposure は EV（crs:Exposure2012）、contrast / saturation は -100〜100
     （crs:Contrast2012 / crs:Saturation）。temperature（色温度）と tint（色合い）は
     色被りの補正で -100〜100（crs:IncrementalTemperature / crs:IncrementalTint。
-    Lightroom が JPEG など非 RAW の相対値に使う形）。"""
+    Lightroom が JPEG など非 RAW の相対値に使う形）。
+    shadows（影）は 0〜60（0 = 無効）で、暗い部分を持ち上げる量。Lightroom の
+    crs:Shadows2012 とはスケールも意味も違うので、他のソフトに誤解釈されないよう
+    PhotoCuller 独自の名前空間（photoculler:Shadows）に持つ。"""
     crop: tuple[float, float, float, float] | None = None
     angle: float = 0.0
     exposure: float = 0.0
@@ -64,11 +74,13 @@ class Edits:
     saturation: float = 0.0
     temperature: float = 0.0
     tint: float = 0.0
+    shadows: float = 0.0
 
     def is_empty(self) -> bool:
         return (self.crop is None and self.angle == 0 and self.exposure == 0
                 and self.contrast == 0 and self.saturation == 0
-                and self.temperature == 0 and self.tint == 0)
+                and self.temperature == 0 and self.tint == 0
+                and self.shadows == 0)
 
     def sanitized(self) -> "Edits | None":
         """値の範囲を正した補正を返す（文章など外から来た値の検査用）。
@@ -77,8 +89,6 @@ class Edits:
         切りそろえた上で、幅・高さが 1% 未満なら枠ごと捨てる。
         全部空になれば None。
         """
-        import math
-
         def clamp(v, lo, hi):
             try:
                 v = float(v)
@@ -102,15 +112,19 @@ class Edits:
                     contrast=clamp(self.contrast, -100.0, 100.0),
                     saturation=clamp(self.saturation, -100.0, 100.0),
                     temperature=clamp(self.temperature, -100.0, 100.0),
-                    tint=clamp(self.tint, -100.0, 100.0))
+                    tint=clamp(self.tint, -100.0, 100.0),
+                    shadows=clamp(self.shadows, 0.0, SHADOWS_MAX))
         return None if out.is_empty() else out
 
     def signature(self) -> str:
         """台帳の「作り方の署名」に入れる安定した文字列。"""
         crop = "" if self.crop is None else ",".join(f"{v:.4f}" for v in self.crop)
-        return (f"crop[{crop}]a{self.angle:.2f}e{self.exposure:.2f}"
-                f"c{self.contrast:.0f}s{self.saturation:.0f}"
-                f"t{self.temperature:.0f}u{self.tint:.0f}")
+        sig = (f"crop[{crop}]a{self.angle:.2f}e{self.exposure:.2f}"
+               f"c{self.contrast:.0f}s{self.saturation:.0f}"
+               f"t{self.temperature:.0f}u{self.tint:.0f}")
+        if self.shadows:      # 影が無いときは従来の署名のまま（同期済みの作り直しを起こさない）
+            sig += f"h{self.shadows:.1f}"
+        return sig
 
 
 @dataclass(frozen=True)
@@ -211,7 +225,23 @@ def _parse_edits(root) -> Edits | None:
             name = el.tag[len(_NS_CRS) + 2:]
             if name not in values and el.text:
                 values[name] = el.text
-    if not values:
+    shadows = 0.0
+    for el in root.iter():
+        if el.tag == _DESC:
+            v = el.attrib.get(_SHADOWS)
+        elif el.tag == _SHADOWS:
+            v = el.text
+        else:
+            continue
+        if v is not None:
+            try:
+                shadows = float(v)
+                if not math.isfinite(shadows):
+                    shadows = 0.0
+                break
+            except ValueError:
+                pass
+    if not values and not shadows:
         return None
 
     def num(name: str):
@@ -240,7 +270,8 @@ def _parse_edits(root) -> Edits | None:
                   contrast=num("Contrast2012") or 0.0,
                   saturation=num("Saturation") or 0.0,
                   temperature=temperature,
-                  tint=tint or 0.0)
+                  tint=tint or 0.0,
+                  shadows=max(0.0, min(SHADOWS_MAX, shadows)))
     return None if edits.is_empty() else edits
 
 

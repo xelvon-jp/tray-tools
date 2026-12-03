@@ -1976,24 +1976,91 @@ def test_writer_verify_written():
     assert v(("rating", 4), None) is None
 
 
+def test_edits_shadows():
+    """影（photoculler:Shadows）: 読み取り・互換・範囲・署名・キャッシュ・書く引数・描画。"""
+    from PIL import Image
+
+    from photometa import metacache, render, writer
+    from photometa import xmp as px
+    from photometa.xmp import Edits
+
+    def packet(body: str, attrs: str = "") -> bytes:
+        return ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                '<rdf:Description rdf:about="" '
+                'xmlns:photoculler="http://ns.photoculler.local/1.0/" '
+                'xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"' + attrs + ">"
+                + body + "</rdf:Description></rdf:RDF></x:xmpmeta>").encode("utf-8")
+
+    # 要素形式・属性形式の両方。影だけでも補正あり。Lightroom の Shadows2012 は読まない
+    got = px.parse_xmp(packet("<photoculler:Shadows>25.5</photoculler:Shadows>")).edits
+    assert got is not None and got.shadows == 25.5, got
+    assert px.parse_xmp(packet("", ' photoculler:Shadows="30"')).edits.shadows == 30
+    assert px.parse_xmp(packet("<crs:Shadows2012>40</crs:Shadows2012>")).edits is None
+    # 影の無い既存 XMP は影 0
+    old = px.parse_xmp(packet("<crs:Exposure2012>0.5</crs:Exposure2012>")).edits
+    assert old.shadows == 0 and old.exposure == 0.5
+    # 範囲外・壊れた値
+    assert px.parse_xmp(packet("<photoculler:Shadows>999</photoculler:Shadows>")).edits.shadows == 60
+    assert px.parse_xmp(packet("<photoculler:Shadows>abc</photoculler:Shadows>")).edits is None
+    # is_empty / sanitized / signature
+    assert not Edits(shadows=10).is_empty() and Edits(shadows=0).is_empty()
+    assert Edits(shadows=100).sanitized().shadows == 60
+    assert Edits(shadows=-5).sanitized() is None
+    assert Edits(shadows=float("nan")).sanitized() is None
+    assert Edits(exposure=1).signature() == "crop[]a0.00e1.00c0s0t0u0"   # 影なしは従来のまま
+    assert Edits(shadows=20).signature() != Edits(shadows=30).signature()
+    # キャッシュの往復
+    e = Edits(exposure=0.5, shadows=22.5)
+    assert metacache._text_to_edits(metacache._edits_to_text(e)) == e
+    assert metacache._text_to_edits('{"exposure": 1.0}') == Edits(exposure=1.0)   # 旧い形
+    # 書く引数: 0 のとき・None のときは消す。crs:Shadows2012 は使わない
+    tags = writer.edits_tags(Edits(shadows=25))
+    assert "-XMP-photoculler:Shadows=25" in tags
+    assert not any("Shadows2012" in t for t in tags + writer.edits_tags(None))
+    assert "-XMP-photoculler:Shadows=" in writer.edits_tags(Edits(exposure=1))
+    assert "-XMP-photoculler:Shadows=" in writer.edits_tags(None)
+    assert writer.verify_written(("edits", Edits(shadows=25)),
+                                 px.PhotoMeta(0, (), Edits(shadows=10))) ==         "補正の「影」が書いた値と違います"
+    assert os.path.isfile(writer.EXIFTOOL_CONFIG)
+    # 描画: 暗い画素が持ち上がり、明るい画素はほぼそのまま。0 は何も変えない
+    img = Image.new("RGB", (20, 10), (40, 40, 40))
+    img.paste((240, 240, 240), (10, 0, 20, 10))
+    lifted = render.apply_edits(img, Edits(shadows=40))
+    assert lifted.getpixel((2, 5))[0] > 60, lifted.getpixel((2, 5))
+    assert abs(lifted.getpixel((15, 5))[0] - 240) <= 8
+    same = render.apply_edits(img, Edits(shadows=0, exposure=0.0001))
+    assert same.getpixel((2, 5)) == (40, 40, 40)
+
+
 def test_writer_edits_roundtrip():
     """ExifTool で補正を書いて読み直す（ExifTool が無ければ飛ばす）。"""
     from photometa import writer
     from photometa.xmp import Edits, read_meta
 
-    session = writer.open_session()
-    if session is None:
+    exe = _exiftool()
+    if not exe:
         print("  (ExifTool が無いので飛ばす)")
         return
+    session = writer.ExifToolSession(exe)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             src = _exif_jpeg(Path(tmp, "a.jpg"), size=(100, 80))
             edits = Edits(crop=(0.1, 0.1, 0.9, 0.9), angle=2.0, exposure=0.75,
-                          contrast=15, saturation=-5, temperature=30, tint=-10)
+                          contrast=15, saturation=-5, temperature=30, tint=-10,
+                          shadows=27.5)
             results = session.set_edits([src], edits)
             assert results[0].ok, results
+            assert results[0].mismatch is None, results[0].mismatch
             got = read_meta(src)
             assert got is not None and got.edits == edits, got
+            # 影だけ 0 に戻す → タグが消え、ほかは残る
+            from dataclasses import replace
+            results = session.set_edits([src], replace(edits, shadows=0))
+            assert results[0].ok and results[0].mismatch is None, results
+            assert read_meta(src).edits == replace(edits, shadows=0)
+            assert b"photoculler:Shadows" not in open(src, "rb").read()
+            results = session.set_edits([src], edits)
             results = session.set_edits([src], None)
             assert results[0].ok
             assert read_meta(src).edits is None

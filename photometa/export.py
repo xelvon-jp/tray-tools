@@ -386,7 +386,7 @@ def build_frame_jpeg(src: str, out_path: str, settings: dict, edits=None) -> str
     長辺を max_long_edge 以下に縮小（拡大しない・LANCZOS）、quality で保存。EXIF の向きは
     画素を回して直し、向き情報は付けない。日時のタグは残し、GPS は strip_gps なら消す
     （ほかの EXIF は付けない）。色の ICC プロファイルは残す。読めなければ例外。
-    edits（補正）があれば、縮小の前に当てる（向き→傾き→切り抜き→明るさ）。
+    edits（補正）があれば、縮小の前に当てる（向き→傾き→切り抜き→明るさ・色→影）。
     切り抜きは補正にあるものだけ（同期が勝手に縦横比で切り抜くことはしない）。
     """
     from PIL import Image, ImageOps

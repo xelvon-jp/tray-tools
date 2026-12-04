@@ -282,6 +282,26 @@ DEFAULT_SETTINGS = {
     "snippets": {
         "recent": [],
     },
+    # クリップボード履歴・FIFO 貼り付け(clipboard_history.py ほか)。
+    #   enabled … 履歴の取り込み(コピーの監視)。false なら履歴は空のまま
+    #   limit … 履歴の件数(固定したものは数えない・押し出さない)。既定 200
+    #   max_text_kb / max_image_mb / max_total_image_mb … テキスト1件・画像1件・画像の合計の上限
+    #   autosave … 既定 false(メモリのみ)。true なら履歴の窓のチェックと同じで、テキストだけを
+    #     %LOCALAPPDATA%\traytools\ に保存して起動時に復元する。窓のチェックを入れると書き込まれる
+    #   paste_on_pick … 「取り出しと同時に貼り付け」。窓のチェックと同じ(窓で変えると書き戻される)
+    #   fifo_auto_finish … FIFO で全部貼り終えたら自動で終える。false なら残して Ctrl+V は通常に戻る
+    #   theme … auto(OS に従う)/ dark / light
+    "clipboard_history": {
+        "enabled": True,
+        "limit": 200,
+        "max_text_kb": 1024,
+        "max_image_mb": 8,
+        "max_total_image_mb": 64,
+        "autosave": False,
+        "paste_on_pick": True,
+        "fifo_auto_finish": True,
+        "theme": "auto",
+    },
     # 各ディスプレイのタスクバーに置く、通知領域の代わりの小さなウィジェット。
     # Windowsは通知領域をプライマリのタスクバーにしか出さないため、正面のモニタを
     # セカンダリにしている構成では、トレイを触るたびに視線と手が別の画面へ行ってしまう。
@@ -617,6 +637,16 @@ DEFAULT_SETTINGS = {
         "color_picker": "ctrl+alt+c",
         "always_on_top": "ctrl+alt+t",
         "snippet_picker": "ctrl+alt+v",
+        # クリップボード履歴の窓と FIFO 貼り付けのオン/オフ。ctrl+alt+v(定型文)・
+        # ctrl+alt+f(画面ミラーの一時停止)の「Shift を足した」形。keyboard は押している
+        # キーの集合が完全一致したときだけ発火するので、Shift の有無で別物として扱われ、
+        # 衝突しない。FIFO の巻き戻し・1つ飛ばす・空にするは既定では未割り当て(メニューと
+        # 窓のボタンから呼べる。使うなら settings.json の hotkeys に組み合わせを書く)。
+        "clipboard_history": "ctrl+alt+shift+v",
+        "clipboard_fifo": "ctrl+alt+shift+f",
+        "clipboard_fifo_rewind": "",
+        "clipboard_fifo_skip": "",
+        "clipboard_fifo_reset": "",
         # あふｗ側でも同じ機能を J に割り当てているので、単独で呼ぶときも同じ指に置く。
         # 統合ピッカー(J ピッカー/パレット/ランチャを寄せた窓)はこのキー1つで開く。
         "launcher": "win+j",

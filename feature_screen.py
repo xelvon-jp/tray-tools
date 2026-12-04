@@ -28,6 +28,7 @@ import bg_remove_launch
 import calendar_popup
 import calculator
 import capture_process
+import clipboard_capture
 import color_picker
 import command_launcher
 import command_palette
@@ -271,6 +272,15 @@ class ScreenFeature:
         self.picker = None
         self.ruler = None
         self.snippet_picker = None
+        # クリップボード履歴・FIFO 貼り付け。コピーの監視は起動直後から始まるので、ここで
+        # 作る(窓を開いたときに初めて作ると、それ以前のコピーが履歴に残らない)。
+        # 作れなくても他の機能は動かす(履歴だけが使えない状態で起動を続ける)。
+        self.clip_history = None
+        try:
+            self.clip_history = clipboard_capture.ClipboardHistoryController(
+                app_settings, settings_path, self._notify)
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray-tools] クリップボード履歴を起動できません: {e}", file=sys.stderr)
         self.calendar_popup = None
         self.text_editor = None
         self.tomorrow_memo_window = None
@@ -515,6 +525,29 @@ class ScreenFeature:
             self._with_hotkey("📋 定型文", hotkey_config.get("snippet_picker")),
             self.start_snippet_picker,
         )
+        self.menu.addAction(
+            self._with_hotkey("🕘 クリップボード履歴", hotkey_config.get("clipboard_history")),
+            self.show_clipboard_history,
+        )
+        # FIFO 貼り付け。トグルのほかに、キューの操作(先頭へ戻す・1つ飛ばす・空にする)を
+        # ここに畳む。新しいトレイアイコンは作らない(通知領域のアイコンは2つ固定)。
+        self._clip_fifo_menu = self.menu.addMenu("📥 FIFO貼り付け")
+        self._clip_fifo_toggle_action = self._clip_fifo_menu.addAction(
+            self._with_hotkey("FIFO貼り付けをオン", hotkey_config.get("clipboard_fifo")),
+            self.toggle_clipboard_fifo,
+        )
+        self._clip_fifo_toggle_action.setCheckable(True)
+        self._clip_fifo_menu.addSeparator()
+        self._clip_fifo_menu.addAction(
+            self._with_hotkey("先頭へ戻す", hotkey_config.get("clipboard_fifo_rewind")),
+            self.clipboard_fifo_rewind)
+        self._clip_fifo_menu.addAction(
+            self._with_hotkey("1つ飛ばす", hotkey_config.get("clipboard_fifo_skip")),
+            self.clipboard_fifo_skip)
+        self._clip_fifo_menu.addAction(
+            self._with_hotkey("キューを空にする", hotkey_config.get("clipboard_fifo_reset")),
+            self.clipboard_fifo_reset)
+        self._clip_fifo_menu.aboutToShow.connect(self._refresh_clipboard_fifo_menu)
         # 定型文(クリップボードの書式を落とす口もここ)の隣に置く。どちらも
         # 「クリップボードの中身を整えて戻す」道具なので、探す場所を揃える。
         self.menu.addAction(
@@ -896,6 +929,11 @@ class ScreenFeature:
             "color_picker": self.start_color_picker,
             "always_on_top": self.toggle_always_on_top,
             "snippet_picker": self.start_snippet_picker,
+            "clipboard_history": self.show_clipboard_history,
+            "clipboard_fifo": self.toggle_clipboard_fifo,
+            "clipboard_fifo_rewind": self.clipboard_fifo_rewind,
+            "clipboard_fifo_skip": self.clipboard_fifo_skip,
+            "clipboard_fifo_reset": self.clipboard_fifo_reset,
             "bg_remove": self.start_bg_remove,
             "launcher": lambda: self.start_launcher(),
             "filer": self.start_filer,
@@ -1242,6 +1280,44 @@ class ScreenFeature:
         self.snippet_picker = None
         picker.close()
         picker.deleteLater()
+
+    # ---------------------------------------------------------------
+    # クリップボード履歴・FIFO 貼り付け(clipboard_capture.py が司令塔)
+    # ---------------------------------------------------------------
+    def show_clipboard_history(self):
+        if self.clip_history is None:
+            self._notify("クリップボード履歴", "起動時に初期化できなかったため使えません")
+            return
+        self.clip_history.show_window()
+
+    def toggle_clipboard_fifo(self):
+        if self.clip_history is None:
+            return
+        self.clip_history.toggle_fifo()
+        if self.clip_history.fifo_active:
+            self._notify("FIFO貼り付け", "オン：コピーしたものが順に積まれ、Ctrl+V で先頭から1つずつ貼れます")
+        else:
+            self._notify("FIFO貼り付け", "オフ")
+
+    def clipboard_fifo_rewind(self):
+        if self.clip_history is not None:
+            self.clip_history.fifo_rewind()
+
+    def clipboard_fifo_skip(self):
+        if self.clip_history is not None:
+            self.clip_history.fifo_skip()
+
+    def clipboard_fifo_reset(self):
+        if self.clip_history is not None:
+            self.clip_history.fifo_reset()
+
+    def _refresh_clipboard_fifo_menu(self):
+        """開く直前にチェックと文言をいまの状態へ合わせる。"""
+        active = bool(self.clip_history is not None and self.clip_history.fifo_active)
+        self._clip_fifo_toggle_action.setChecked(active)
+        hotkey = self.app_settings.get("hotkeys", {}).get("clipboard_fifo")
+        self._clip_fifo_toggle_action.setText(
+            self._with_hotkey("FIFO貼り付けをオフ" if active else "FIFO貼り付けをオン", hotkey))
 
     # ---------------------------------------------------------------
     # テキストエディタ(editor/。秀丸の代替の内蔵エディタ)
@@ -3905,6 +3981,13 @@ class ScreenFeature:
             # 子は常駐が落ちても最後まで進むが、結果の知らせと記録が受け手ごと消える。
             # 長くても数分(各手順の待ちの合計)で終わるので、待ってもらうほうが安い。
             blockers.append("一人会議の立ち上げ")
+        try:
+            # FIFO 貼り付けのキューはメモリだけにある(積んだ分は再起動で消える)。
+            # 積んでいなければ失うものは無い。
+            if self.clip_history is not None and self.clip_history.fifo.total:
+                blockers.append(f"FIFO貼り付けのキュー {self.clip_history.fifo.total}件")
+        except Exception:  # noqa: BLE001
+            blockers.append("FIFO貼り付けのキュー(状態を読めず)")
         if self.sleep_seconds_left() is not None:
             # 予約は再起動で消える。寝るつもりだったのに寝ないのは、
             # 気づきにくいぶん厄介。

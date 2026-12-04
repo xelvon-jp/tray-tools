@@ -158,6 +158,28 @@ def init_keyboard() -> None:
 # unhook_all した直後に片方が登録する、という読みにくい順番になる。
 _rebind_lock = threading.Lock()
 
+# 張り直しのあとに呼ぶ関数。張り直しは keyboard.unhook_all() を呼ぶので、このモジュールの
+# 外で独自に登録したフック(クリップボード FIFO の Ctrl+V 横取りなど)も道連れに消える。
+# そうした持ち主は add_rebind_listener で関数を預けておき、張り直しの直後に登録し直す。
+_rebind_listeners = []
+
+
+def add_rebind_listener(fn) -> None:
+    """ホットキーの張り直し直後に呼ばれる関数を預ける(引数なし)。
+
+    keyboard のコールバックスレッドから、GC を止めた状態で呼ばれる。例外は飲み込まれる
+    ので、中で握り潰す必要は無い(記録だけは残る)。"""
+    if fn not in _rebind_listeners:
+        _rebind_listeners.append(fn)
+
+
+def _run_rebind_listeners() -> None:
+    for fn in list(_rebind_listeners):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001  1つの不調で他の持ち主の復旧を止めない
+            print(f"[tray-tools] 張り直し後の復旧に失敗しました: {e}", file=sys.stderr)
+
 
 def _clear_stale_pressed_state() -> None:
     """keyboard が覚えている「押されたまま」を白紙に戻す。
@@ -222,6 +244,7 @@ def _rebind(bridge: "HotkeyBridge", app_settings: dict, handlers: dict,
             _clear_stale_pressed_state()
             keyboard.unhook_all()
             registered = _register_hotkeys(bridge, app_settings, handlers, on_error)
+            _run_rebind_listeners()
         finally:
             gc.enable()
     except Exception as e:

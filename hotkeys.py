@@ -333,6 +333,12 @@ def _make_trigger(bridge: HotkeyBridge, app_settings: dict, handlers: dict,
     return trigger
 
 
+# 押したキーを前面のアプリに通さないホットキー(suppress=True)。
+# 履歴窓は ctrl+shift+v に割り当てられる。これは多くのアプリで「書式なしで貼り付け」なので、
+# 通すと履歴窓が開くと同時に前面のアプリへ貼り付いてしまう。
+SUPPRESS_NAMES = {"clipboard_history"}
+
+
 def _combo_for(app_settings: dict, hotkey_config: dict, name: str):
     """設定キー名に対応する組み合わせを返す(無ければ None)。
 
@@ -366,8 +372,10 @@ def _register_hotkeys(bridge: HotkeyBridge, app_settings: dict, handlers: dict,
         if not combo:
             continue
         try:
+            kwargs = {"suppress": True} if name in SUPPRESS_NAMES else {}
             keyboard.add_hotkey(
-                combo, _make_trigger(bridge, app_settings, handlers, on_error, name, combo))
+                combo, _make_trigger(bridge, app_settings, handlers, on_error, name, combo),
+                **kwargs)
             registered.append(name)
         except Exception as e:
             print(f"[tray-tools] ホットキー登録に失敗しました ({name}: {combo}): {e}",

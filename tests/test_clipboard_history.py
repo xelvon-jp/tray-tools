@@ -330,7 +330,8 @@ def test_send():
         calls.append([(array[i].ki.wVk, bool(array[i].ki.dwFlags & si.KEYEVENTF_KEYUP)) for i in range(n)])
         return n
 
-    check("Ctrl 押下中は V だけ送る", cf.send_ctrl_v(ok_send, ctrl_held=True) is True
+    check("Ctrl 押下中は V の押し/離しだけを送る(Ctrl には触れない)",
+          cf.send_ctrl_v(ok_send, ctrl_held=True) is True
           and calls[-1] == [(0x56, False), (0x56, True)], str(calls))
     check("Ctrl を離していたら Ctrl+V を揃えて送る", cf.send_ctrl_v(ok_send, ctrl_held=False) is True
           and calls[-1] == [(0x11, False), (0x56, False), (0x56, True), (0x11, True)], str(calls))
@@ -376,61 +377,114 @@ class FakeKeyboard:
 
 def test_hook(app):
     import clipboard_fifo as cf
-    kb = FakeKeyboard()
+    from PySide6.QtCore import Qt
+
+    class Ev:
+        def __init__(self, t):
+            self.event_type = t
+
+    DOWN, UP = Ev("down"), Ev("up")
+
+    class FakeKb(FakeKeyboard):
+        def hook_key(self, key, cb, suppress=False):
+            self.adds += 1
+            self.hotkeys[key] = (cb, suppress)
+
+            def remove():
+                self.removed += 1
+                self.hotkeys.pop(key, None)
+            return remove
+
+    kb = FakeKb()
     t = [100.0]
-    state = {"can": True}
-    hook = cf.FifoPasteHook(lambda: state["can"], keyboard_module=kb, clock=lambda: t[0])
+    state = {"can": True, "mods": (True, False, False, False)}
+    hook = cf.FifoPasteHook(lambda: state["can"], keyboard_module=kb, clock=lambda: t[0],
+                            mods=lambda: state["mods"])
     requested = []
-    hook.paste_requested.connect(lambda: requested.append(1), __import__("PySide6.QtCore", fromlist=["Qt"]).Qt.DirectConnection)
+    hook.paste_requested.connect(lambda: requested.append(1), Qt.DirectConnection)
 
     check("FIFO オフの間はフックを登録しない", kb.adds == 0 and not kb.hotkeys and not hook.installed)
-    check("install で suppress 付きの ctrl+v を登録", hook.install() and kb.hotkeys["ctrl+v"][1] is True and hook.installed)
+    check("install で V だけを suppress 付きで登録(ctrl+v のホットキーは使わない)",
+          hook.install() and kb.hotkeys["v"][1] is True and list(kb.hotkeys) == ["v"] and hook.installed)
     check("二重に install しても登録は1つ", hook.install() and kb.adds == 1)
-    cb = kb.hotkeys["ctrl+v"][0]
+    h = kb.hotkeys["v"][0]
 
-    check("貼るものがあれば握り潰して知らせる", cb() is False and requested == [1])
-    check("貼り付けの最中の連打は握り潰して二重に進めない", cb() is False and requested == [1])
+    def press(mods=(True, False, False, False), can=True):
+        state["mods"] = mods
+        state["can"] = can
+        return h(DOWN)
+
+    check("Ctrl+V の down は止めて知らせる", press() is False and requested == [1])
+    check("オートリピートの down は止め、二重に進めない", h(DOWN) is False and h(DOWN) is False and requested == [1])
+    check("止めた down の up も止める", h(UP) is False)
+    check("up の後に押し直しても、処理中は捨てる(二重に進めない)", h(DOWN) is False and requested == [1])
+    h(UP)
     hook.begin_injection()
-    check("送り直した V は1回だけ通す(再入しない)", cb() is True and requested == [1])
-    check("注入フラグは1回で消える(次の本物の Ctrl+V は処理中なので握り潰す)", cb() is False)
+    check("送り直した V の down は1回だけ通す", h(DOWN) is True and requested == [1])
+    check("送り直した V の up も通す", h(UP) is True)
+    check("注入の印は使い切り(処理中の次の Ctrl+V は止める)", h(DOWN) is False)
+    h(UP)
     hook.finish()
-    state["can"] = False
-    check("貼るものが無ければ通常の Ctrl+V を通す", cb() is True)
-    state["can"] = True
+    check("処理が終われば次の Ctrl+V をまた止める", press() is False and len(requested) == 2)
+    h(UP)
     hook.finish()
-    check("終わった後は再び横取りする", cb() is False and len(requested) == 2)
+    # 通すもの
+    check("Ctrl 無しの V は通す", press((False, False, False, False)) is True and h(UP) is True)
+    check("Ctrl+Shift+V は通す", press((True, True, False, False)) is True and h(UP) is True)
+    check("Ctrl+Alt+V は通す", press((True, False, True, False)) is True and h(UP) is True)
+    check("Ctrl+Win+V は通す", press((True, False, False, True)) is True and h(UP) is True)
+    check("貼るものが無ければ通常の Ctrl+V を通す", press(can=False) is True and h(UP) is True)
+    check("通したものでは知らせない", len(requested) == 2)
+    # 注入を取り消したら本物の V を通さない
+    check("貼るものがあれば止める", press() is False)
+    h(UP)
     hook.finish()
     hook.begin_injection()
     hook.cancel_injection()
-    check("注入を取り消したら本物の Ctrl+V を通さない", cb() is False)
+    check("注入を取り消したら本物の Ctrl+V は止める(通さない)", press() is False)
+    h(UP)
+    hook.finish()
     # 返事が無いまま長すぎたら横取りを解く
+    check("止めている", press() is False)
     t[0] += cf.BUSY_TIMEOUT + 0.1
-    state["can"] = False
-    check("メインスレッドの返事が無くても Ctrl+V が永久に死なない", cb() is True)
-    state["can"] = True
+    h(UP)
+    check("メインスレッドの返事が無くても V が永久に死なない", press(can=False) is True)
+    h(UP)
     hook.finish()
     hook.begin_injection()
     t[0] += cf.INJECT_TIMEOUT + 0.1
-    check("古い注入フラグは捨てる", cb() is False)
+    check("古い注入フラグは捨てる(本物の Ctrl+V として扱う)", press() is False)
+    h(UP)
     hook.finish()
+
+    # up を取り逃がしても V が効かなくならない
+    t[0] += 1
+    press()
+    t[0] += cf.BUSY_TIMEOUT + 0.5  # up が来ないまま
+    hook.finish()
+    check("up を取り逃がした後も、期限後は通常の V を通す", press((False, False, False, False)) is True)
 
     # 例外は飲み込んで「通す」
     def can_raise():
         raise ValueError
-    h2 = cf.FifoPasteHook(can_raise, keyboard_module=FakeKeyboard(), clock=lambda: t[0])
+    h2 = cf.FifoPasteHook(can_raise, keyboard_module=FakeKb(), clock=lambda: t[0],
+                          mods=lambda: (True, False, False, False))
     h2.install()
-    check("コールバックの例外は通す側に倒す", h2._callback() is True)
+    check("handler の例外は通す側に倒す", h2._handler(DOWN) is True)
+    h3 = cf.FifoPasteHook(lambda: True, keyboard_module=FakeKb(), clock=lambda: t[0], mods=lambda: 1 / 0)
+    check("修飾キーを読めなければ通す", h3._handler(DOWN) is True)
 
     # 張り直し(unhook_all)で消えたら復旧する
     kb.unhook_all()
-    check("unhook_all で消える", "ctrl+v" not in kb.hotkeys)
+    check("unhook_all で消える", "v" not in kb.hotkeys)
     hook.on_rebind()
-    check("on_rebind で復旧", "ctrl+v" in kb.hotkeys and kb.adds == 2)
+    check("on_rebind で復旧", "v" in kb.hotkeys and kb.adds == 2)
     hook.uninstall()
-    check("uninstall で外れて、以後触らない", "ctrl+v" not in kb.hotkeys and not hook.installed)
+    check("uninstall で外れて、以後触らない", "v" not in kb.hotkeys and not hook.installed)
     hook.on_rebind()
-    check("オフなら張り直しでも登録しない", "ctrl+v" not in kb.hotkeys)
+    check("オフなら張り直しでも登録しない", "v" not in kb.hotkeys)
     kb.fail = True
+    kb.hook_key = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("fail"))
     check("登録失敗は False", hook.install() is False)
 
 
@@ -890,7 +944,8 @@ def test_source_rules():
     check("チップは raise_ を呼ばない", ".raise_(" not in fifo)
     # FIFO のフックは install() の中でだけ登録する(コンストラクタや import で登録しない)
     init_body = fifo.split("def __init__(self, can_paste", 1)[1].split("# keyboard は import", 1)[0]
-    check("FIFO のフックはコンストラクタで登録しない", "add_hotkey" not in init_body)
+    check("FIFO のフックはコンストラクタで登録しない", "hook_key" not in init_body and "add_hotkey" not in init_body)
+    check("V キーだけを suppress するフックを使う", "hook_key(HOTKEY_KEY, self._handler, suppress=True)" in fifo)
     # ホットキー表に FIFO 系が入っている / feature_screen がつないでいる
     fs = (repo / "feature_screen.py").read_text(encoding="utf-8")
     for key in ("clipboard_history", "clipboard_fifo", "clipboard_fifo_rewind",

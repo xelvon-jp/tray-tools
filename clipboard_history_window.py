@@ -507,6 +507,25 @@ class ClipboardHistoryWindow(QWidget):
         self.raise_()
         self.activateWindow()
         self.search.setFocus()
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self._ensure_foreground)
+
+    def _ensure_foreground(self) -> None:
+        """前面が自分でなければ取りにいく(picker.py と同じ)。取れなければ黙って諦める。"""
+        try:
+            import ctypes
+            hwnd = int(self.winId())
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            if user32.GetForegroundWindow() == hwnd:
+                return
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            user32.SetForegroundWindow.restype = ctypes.c_bool
+            if user32.SetForegroundWindow(ctypes.c_void_p(hwnd)):
+                self.activateWindow()
+                self.search.setFocus()
+        except Exception:  # noqa: BLE001  フォーカスのために窓を落とさない
+            pass
 
     def closeEvent(self, event) -> None:
         super().closeEvent(event)

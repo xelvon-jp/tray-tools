@@ -1,7 +1,7 @@
 # clipboard_fifo.py
 # クリップボード FIFO 貼り付けの「入力まわり」と「浮かぶ状態表示」。
 #
-#   FifoPasteHook … FIFO が ON の間だけ Ctrl+V を横取りする(keyboard の suppress 付きホットキー)
+#   FifoPasteHook … FIFO が ON の間だけ Ctrl+V を横取りする(V キーだけを suppress するフック)
 #   send_ctrl_v   … 横取りした Ctrl+V の代わりに、本物の Ctrl+V を送り直す(SendInput)
 #   FifoChip      … 画面の隅に出す小さな状態表示(フォーカスも入力も奪わない)
 #
@@ -9,13 +9,15 @@
 # 貼り付けの段取りは clipboard_capture.py。ここは Qt の部品と Win32 の薄い層だけ。
 #
 # ── Ctrl+V 横取りの仕組み ─────────────────────────────────────────────
-# keyboard.add_hotkey("ctrl+v", cb, suppress=True) の cb は keyboard のフックスレッドで
-# 同期的に呼ばれ、**戻り値が「そのキーを通すか」になる**(True=通す / それ以外=握り潰す)。
-#   1. 利用者が Ctrl+V → cb が False を返して握り潰し、Qt のメインスレッドへシグナルを送る
-#   2. メインスレッドがクリップボードを「次の項目」に差し替え、Ctrl+V を送り直す
-#   3. 送り直した V は再びこの cb に来る。**注入フラグ**が立っているので True を返して通す
-# 送り直しの V が自分のフックに再入して握り潰されたり、無限に繰り返したりしないための
-# 要はこの注入フラグ(begin_injection / cb の先頭の判定)。
+# keyboard.add_hotkey("ctrl+v", ..., suppress=True) は使えない: Ctrl の押下までアプリへ渡さず
+# 止めてしまい、送り直しても Ctrl が付かず `v` だけが入った(実機で確認)。そこで **V キーだけ**を
+# keyboard.hook_key("v", handler, suppress=True) で止める。handler は keyboard のフック
+# スレッドで同期的に呼ばれ、戻り値が True なら通す・False なら止める。
+#   1. 利用者が Ctrl+V → V の down を止め(対応する up も止める)、メインスレッドへシグナル
+#   2. メインスレッドがクリップボードを「次の項目」に差し替え、V の押し/離しを送り直す
+#      (Ctrl は利用者が押していてアプリへそのまま届いている)
+#   3. 送り直した V は再びこの handler に来る。**注入フラグ**で1回だけ通す
+# 送り直しの V が自分のフックに再入して止められないための要がこの注入フラグ。
 #
 # FIFO が OFF の間はフックを1つも登録しない(常時フックを増やさない)。
 # 「張り直し」(hotkeys._rebind が keyboard.unhook_all() を呼ぶ)でこのフックも消えるので、
@@ -35,7 +37,7 @@ import safe_input
 VK_V = 0x56
 VK_CONTROL = 0x11
 
-HOTKEY_COMBO = "ctrl+v"
+HOTKEY_KEY = "v"
 
 # 握り潰したあと、メインスレッドから「貼り終えた」が返ってこないときに、横取りを解く秒数。
 # メインスレッドが詰まっていても、Ctrl+V が永久に効かなくなることは無いようにする。
@@ -74,12 +76,27 @@ def ctrl_is_held() -> bool:
         return False
 
 
+VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN = 0x10, 0x12, 0x5B, 0x5C
+
+
+def modifier_state() -> tuple:
+    """(Ctrl, Shift, Alt, Win) がいま押されているか。確かめられなければ全部 False
+    (= Ctrl が無いので V は通す側に倒れる)。"""
+    try:
+        u = _u()
+        down = lambda vk: bool(u.GetAsyncKeyState(vk) & 0x8000)  # noqa: E731
+        return (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU), down(VK_LWIN) or down(VK_RWIN))
+    except Exception:  # noqa: BLE001
+        return (False, False, False, False)
+
+
 def build_paste_events(ctrl_held: bool, scan_of=None) -> list:
     """Ctrl+V の代わりに送る INPUT 列。
 
-    利用者が Ctrl を押さえたままなら V の押し/離しだけ(Ctrl を物理的に押している最中に
-    Ctrl の離しを注入すると、押しているのに離れたことになってしまう)。もう離していたら
-    Ctrl+V をひと揃い送る。"""
+    フックは **V だけ**を止めていて Ctrl には触れていない(Ctrl の押下はアプリへそのまま
+    届いている)ので、Ctrl が押されたままなら V の押し/離しだけを送る。Ctrl を物理的に
+    押している最中に Ctrl の押し/離しを注入すると、状態が食い違う。
+    送り直す前に Ctrl が離されていたら、Ctrl 押し→V→Ctrl 離しをひと揃い送る。"""
     scan_of = scan_of or safe_input._scan_code
     if ctrl_held:
         return [safe_input.key_input(VK_V, scan=scan_of(VK_V)),
@@ -118,23 +135,39 @@ def send_ctrl_v(send=None, ctrl_held=None) -> bool:
 # Ctrl+V の横取り
 # ---------------------------------------------------------------
 class FifoPasteHook(QObject):
-    """FIFO が ON の間だけ Ctrl+V を握り潰してメインスレッドへ知らせる。
+    """FIFO が ON の間だけ、Ctrl が押された V を止めてメインスレッドへ知らせる。
 
-    can_paste() は「いま貼る項目があるか」を返す関数(フックスレッドから呼ばれる。
-    ごく軽い読み取りだけにすること)。無ければ Ctrl+V は通常どおり通す。"""
+    **止めるのは V のキーだけ**(keyboard.hook_key("v", ..., suppress=True))。
+    add_hotkey("ctrl+v", suppress=True) は Ctrl の押下までアプリへ渡さず止めてしまい、
+    送り直しても Ctrl が付かず `v` だけが入った(2026-12-04 実機)。V だけなら Ctrl は
+    そのままアプリに届いているので、V の押し/離しだけを送り直せば Ctrl+V になる。
+
+    handler の戻り値は keyboard の規約で、True=通す / False=止める。
+      止める … V の down で、Ctrl が押され・Shift/Alt/Win が押されておらず、送り直しの V
+               でなく、貼るものがあるとき。止めた down に対応する up と、押しっぱなしの
+               オートリピートの down も止める(1回の押下で1回だけ進む)
+      通す   … それ以外すべて(Ctrl 無しの V・Ctrl+Shift+V・貼るもの無し・送り直しの V・例外)
+
+    can_paste() は「いま貼る項目があるか」(フックスレッドから呼ばれる。ごく軽く)。
+    mods() は (Ctrl, Shift, Alt, Win) の押下状態(テストで差し替える)。"""
 
     paste_requested = Signal()
 
-    def __init__(self, can_paste, parent=None, keyboard_module=None, clock=time.monotonic):
+    def __init__(self, can_paste, parent=None, keyboard_module=None, clock=time.monotonic,
+                 mods=None):
         super().__init__(parent)
         self._can_paste = can_paste
         self._clock = clock
         self._kb = keyboard_module
+        self._mods = mods or self._lib_modifier_state
         self._lock = threading.Lock()
         self._remover = None
         self._wanted = False  # install() されている(張り直しで消えたら復旧する)
-        self._busy_since = None
-        self._inject_until = 0.0
+        self._busy_since = None  # 貼り付け処理中(メインスレッドの返事待ち)
+        self._inject_until = 0.0  # 送り直しの V の down を1回通す期限
+        self._inject_up = False  # 送り直しの V の up を通す
+        self._blocked_down = False  # 止めた down があり、up がまだ来ていない
+        self._blocked_at = 0.0
 
     # keyboard は import に時間がかかり、無い環境(テスト)もあるので、使うときまで遅らせる。
     def _keyboard(self):
@@ -142,6 +175,23 @@ class FifoPasteHook(QObject):
             import keyboard
             self._kb = keyboard
         return self._kb
+
+    def _lib_modifier_state(self) -> tuple:
+        """(Ctrl, Shift, Alt, Win)。フックの中では **keyboard が持つ押下状態**を読む。
+
+        GetAsyncKeyState は低レベルフックの中では、直前のキー(同じ SendInput の束の中の
+        Ctrl の押し)をまだ反映していないことがある。実測(2026-12-04)で、V の down の
+        フックから見て Ctrl は「押されていない」と答えた。keyboard は V のフックを呼ぶ前に
+        自分の押下状態(_pressed_events)を更新するので、こちらなら食い違わない。
+        読めなければ全部 False(= Ctrl が無いので V は通す側に倒れる)。"""
+        try:
+            kb = self._keyboard()
+            with kb._pressed_events_lock:
+                names = [str(getattr(e, "name", "") or "").lower() for e in list(kb._pressed_events.values())]
+            has = lambda word: any(word in n for n in names)  # noqa: E731
+            return (has("ctrl"), has("shift"), has("alt"), has("windows"))
+        except Exception:  # noqa: BLE001
+            return (False, False, False, False)
 
     @property
     def installed(self) -> bool:
@@ -154,29 +204,31 @@ class FifoPasteHook(QObject):
             return self._register_locked()
 
     def uninstall(self) -> None:
-        """フックを外す。外したあとは Ctrl+V に一切触れない。"""
+        """フックを外す。外したあとは V にも Ctrl+V にも一切触れない。"""
         with self._lock:
             self._wanted = False
             self._busy_since = None
             self._inject_until = 0.0
+            self._inject_up = False
+            self._blocked_down = False
             remover, self._remover = self._remover, None
         if remover is not None:
             try:
                 remover()
             except Exception as e:  # noqa: BLE001  既に unhook_all で消えていても良い
-                print(f"[tray-tools] Ctrl+V フックの解除: {e}", file=sys.stderr)
+                print(f"[tray-tools] V フックの解除: {e}", file=sys.stderr)
 
     def _register_locked(self) -> bool:
         if self._remover is not None:
             return True
-        # hotkeys._rebind と同じ手当て: add_hotkey は keyboard の初期化(COM でキー名を引く)に
+        # hotkeys._rebind と同じ手当て: 登録は keyboard の初期化(COM でキー名を引く)に
         # 入ることがあり、その最中に GC が comtypes を片付けにくると落ちる。数ミリ秒止める。
         gc.disable()
         try:
-            self._remover = self._keyboard().add_hotkey(HOTKEY_COMBO, self._callback, suppress=True)
+            self._remover = self._keyboard().hook_key(HOTKEY_KEY, self._handler, suppress=True)
             return True
         except Exception as e:  # noqa: BLE001
-            print(f"[tray-tools] Ctrl+V フックを登録できません: {e}", file=sys.stderr)
+            print(f"[tray-tools] V フックを登録できません: {e}", file=sys.stderr)
             self._remover = None
             return False
         finally:
@@ -188,45 +240,70 @@ class FifoPasteHook(QObject):
             if not self._wanted:
                 return
             self._remover = None  # unhook_all で既に消えている
+            self._blocked_down = False
             self._register_locked()
 
     # ---- フックスレッドで呼ばれる ----
-    def _callback(self):
-        """True なら Ctrl+V を通す。False(None 含む)なら握り潰す。
-
-        例外は必ず飲み込んで **True(通す)** を返す。ここで落とすとフックスレッドが
-        止まり、キーボード全体が効かなくなる。"""
+    def _handler(self, event) -> bool:
+        """True なら通す。False なら止める。例外は必ず飲み込んで **True(通す)** を返す
+        (ここで落とすとフックスレッドが止まり、キーボード全体が効かなくなる)。"""
         try:
+            is_up = getattr(event, "event_type", "down") == "up"
             now = self._clock()
             with self._lock:
+                if is_up:
+                    if self._inject_up:
+                        self._inject_up = False
+                        return True  # 送り直した V の up
+                    if self._blocked_down:
+                        self._blocked_down = False
+                        return False  # 止めた down の up も止める
+                    return True
+                # ---- down ----
                 if self._inject_until and now < self._inject_until:
                     # 送り直した V が戻ってきた。1回だけ通す。
                     self._inject_until = 0.0
+                    self._inject_up = True
                     return True
                 self._inject_until = 0.0
+                ctrl, shift, alt, win = self._mods()
+                if self._blocked_down:
+                    # 止めている最中の down = オートリピート。Ctrl がまだ押され、直近なら止める。
+                    # (up を取り逃がした古い印で V が効かなくなるのを避けて期限を設ける)
+                    if ctrl and now - self._blocked_at < BUSY_TIMEOUT:
+                        self._blocked_at = now
+                        return False
+                    self._blocked_down = False
+                if not ctrl or shift or alt or win:
+                    return True  # Ctrl+V ではない
                 if self._busy_since is not None:
                     if now - self._busy_since < BUSY_TIMEOUT:
-                        return False  # 前の貼り付けの最中の連打は捨てる(二重に進めない)
+                        self._blocked_down = True  # 処理中の連打は捨てる(二重に進めない)
+                        self._blocked_at = now
+                        return False
                     self._busy_since = None  # 返事が無いまま長すぎる。横取りを解く
                 if not self._can_paste():
                     return True  # 貼るものが無い: 普通の Ctrl+V
                 self._busy_since = now
+                self._blocked_down = True
+                self._blocked_at = now
             self.paste_requested.emit()
             return False
         except Exception as e:  # noqa: BLE001
-            print(f"[tray-tools] Ctrl+V フックで例外: {e}", file=sys.stderr)
+            print(f"[tray-tools] V フックで例外: {e}", file=sys.stderr)
             return True
 
     # ---- メインスレッドから呼ぶ ----
     def begin_injection(self) -> None:
-        """これから Ctrl+V を送り直す。戻ってくる V を1回だけ通す印を立てる。"""
+        """これから V(か Ctrl+V)を送り直す。戻ってくる V を1回だけ通す印を立てる。"""
         with self._lock:
             self._inject_until = self._clock() + INJECT_TIMEOUT
 
     def cancel_injection(self) -> None:
-        """送れなかった(印だけ立っていても、利用者の本物の Ctrl+V を誤って通さない)。"""
+        """送れなかった(印だけ立っていても、利用者の本物の V を誤って通さない)。"""
         with self._lock:
             self._inject_until = 0.0
+            self._inject_up = False
 
     def finish(self) -> None:
         """この貼り付けの処理が終わった(成否を問わず)。連打の捨てを解く。"""

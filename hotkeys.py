@@ -308,7 +308,10 @@ def _make_trigger(bridge: HotkeyBridge, app_settings: dict, handlers: dict,
     肝心で、Qtのスロット(dispatch)まで持ち越してはいけない。スレッドをまたぐシグナルは
     キューイングされるので、そこで訊き直すと、待っている間に利用者が指を離していた
     ぶんまで「押されていない」と判断し、正当な操作を捨ててしまう。"""
-    groups = required_modifier_vks(combo)
+    # suppress=True のホットキーは、押された修飾キー自体も keyboard が OS に渡さない。
+    # GetAsyncKeyState では「押されていない」と見えるので、ここで確認すると毎回暴発として
+    # 捨ててしまい、ホットキーが一度も働かなくなる。確認は通すホットキーだけで行う。
+    groups = [] if name in SUPPRESS_NAMES else required_modifier_vks(combo)
 
     def trigger():
         try:

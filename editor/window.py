@@ -1065,6 +1065,8 @@ class EditorWindow(QMainWindow):
                 self._cmd_convert_lead_half_to_full,
             "convert_lead_full_to_half":
                 self._cmd_convert_lead_full_to_half,
+            "convert_newline_lf": self._cmd_convert_newline_lf,
+            "convert_newline_crlf": self._cmd_convert_newline_crlf,
             "replace_next": self._cmd_replace_next,
             "replace_all": self._cmd_replace_all,
         }
@@ -2323,6 +2325,13 @@ class EditorWindow(QMainWindow):
         self._action("行頭の全角スペース → 半角スペース（幅を保つ）(&N)",
                      lambda: self.execute_command(
                          "convert_lead_full_to_half"),
+                     None, convert_menu)
+        convert_menu.addSeparator()
+        self._action("改行コード CRLF → LF",
+                     lambda: self.execute_command("convert_newline_lf"),
+                     None, convert_menu)
+        self._action("改行コード LF → CRLF",
+                     lambda: self.execute_command("convert_newline_crlf"),
                      None, convert_menu)
         self._action("指定行へ移動(&G)…", self.ask_goto_line,
                      "goto_line", edit_menu)
@@ -4476,6 +4485,56 @@ class EditorWindow(QMainWindow):
         """行頭のスペースを全部半角に組み直す(命令
         convert_lead_full_to_half)。幅は保たれる。"""
         return self._convert_lines(convmod.lead_full_to_half)
+
+    def _convert_newline(self, newline):
+        """改行コードを newline(CRLF / LF)にそろえる。
+
+        ほかの変換と同じく、選択があればその行の範囲だけ、無ければ
+        文書全体が対象。本文は常に "\n" で、改行の種類は行ごとの
+        控えとして持ち保存のときに書き分けるので、控えを差し替えて
+        未保存の変更にする。範囲だけを変えて CRLF と LF が混ざれば、
+        保存のときの3択(混在のまま／統一)に任せる。すべてすでに
+        そろっていれば None(何も起こさない)。"""
+        self._sync_text()
+        has_selection = self._edit.textCursor().hasSelection()
+        count = self._edit.document().blockCount()
+        kinds = self._edit.line_newlines()
+        if kinds is None:
+            kinds = self._doc.line_newlines
+        if kinds is None or len(kinds) != count:
+            kinds = [self._doc.newline] * (count - 1) + [None]
+        first, last = self._target_line_range()
+        new_kinds = list(kinds)
+        for n in range(first, min(last, count - 1) + 1):
+            if new_kinds[n] is not None:
+                new_kinds[n] = newline
+        label = docmod.NEWLINE_LABELS[newline]
+        if new_kinds == list(kinds) and (
+                has_selection or (self._doc.newline == newline
+                                  and not self._doc.mixed_newlines)):
+            self.statusBar().showMessage(
+                f"すでに {label} です", 4000)
+            return None
+        if not has_selection:
+            self._doc.newline = newline
+        self._doc.line_newlines = new_kinds
+        self._doc.mixed_newlines = docmod.kinds_are_mixed(new_kinds)
+        # 控えは分割した2枚目と共有の置き場なので、1回で足りる。
+        self._edit.set_line_newlines(new_kinds, self._doc.newline)
+        self._edit.document().setModified(True)
+        self._schedule_session_save()
+        self._refresh_all()
+        where = "選択した行" if has_selection else "文書全体"
+        self.statusBar().showMessage(
+            f"{where}の改行コードを {label} にしました"
+            "（保存すると反映されます）", 6000)
+        return {}
+
+    def _cmd_convert_newline_lf(self, args):
+        return self._convert_newline(docmod.LF)
+
+    def _cmd_convert_newline_crlf(self, args):
+        return self._convert_newline(docmod.CRLF)
 
     def _cmd_find_next(self, args):
         return self._find_command(args, forward=True)

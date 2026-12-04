@@ -4519,6 +4519,64 @@ def test_keymap_collision_first_command_wins_at_runtime():
         discard_close(window)
 
 
+def test_convert_newline_lf_crlf():
+    import tempfile
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.txt")
+    with open(path, "wb") as f:
+        f.write(b"a\r\nb\r\nc")
+    window = make_window(path=path)
+    try:
+        assert window.execute_command("convert_newline_lf")
+        assert window._doc.newline == "\n"
+        assert window._edit.document().isModified()
+        assert window.save()
+        assert open(path, "rb").read() == b"a\nb\nc"
+        assert window.execute_command("convert_newline_crlf")
+        assert window.save()
+        assert open(path, "rb").read() == b"a\r\nb\r\nc"
+    finally:
+        discard_close(window)
+
+
+def test_rect_tab_inserts_at_line_head():
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    window = make_window()
+    try:
+        window._edit.setPlainText("abc\n\nxyz")
+        window._edit.set_block_selection((0, 0), (2, 0))
+        window._edit.keyPressEvent(
+            QKeyEvent(QEvent.KeyPress, Qt.Key_Tab, Qt.NoModifier, "\t"))
+        assert window.text() == "\tabc\n\t\n\txyz"
+    finally:
+        discard_close(window)
+
+
+def test_convert_newline_selection_only():
+    import tempfile
+    from PySide6.QtGui import QTextCursor
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "a.txt")
+    with open(path, "wb") as f:
+        f.write(b"a\r\nb\r\nc\r\nd")
+    window = make_window(path=path)
+    try:
+        doc = window._edit.document()
+        cur = QTextCursor(doc.findBlockByNumber(1))
+        cur.setPosition(doc.findBlockByNumber(2).position() + 1,
+                        QTextCursor.KeepAnchor)
+        window._edit.setTextCursor(cur)
+        assert window.execute_command("convert_newline_lf")
+        assert window._doc.mixed_newlines
+        assert window._edit.line_newlines() == [
+            "\r\n", "\n", "\n", None]
+        window.save_to(path, line_newlines=window._edit.line_newlines())
+        assert open(path, "rb").read() == b"a\r\nb\nc\nd"
+    finally:
+        discard_close(window)
+
+
 def main():
     tests = [(name, fn) for name, fn in globals().items()
              if name.startswith("test_") and callable(fn)]

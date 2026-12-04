@@ -22,6 +22,7 @@ import unicodedata
 from PySide6.QtCore import QPoint, QTimer, Qt
 from PySide6.QtGui import (
     QColor,
+    QPainter,
     QFontMetrics,
     QGuiApplication,
     QTextCharFormat,
@@ -177,6 +178,49 @@ class RectEditMixin:
             sel.cursor = cursor
             selections.append(sel)
         return selections
+
+    def paintEvent(self, event):  # noqa: N802  Qt の上書き
+        super().paintEvent(event)
+        self._paint_rect_carets()
+
+    def _paint_rect_carets(self) -> None:
+        """幅0の矩形(行頭など、文字を含まない桁)は、背景を塗る範囲が
+        無く何も見えない。そこで、矩形の各行の桁に細い縦線を描く
+        (行頭へ一括で文字・インデントを入れる操作が、見て分かる
+        ように)。幅があるときは背景の塗りで足りるので描かない。"""
+        rng = self.block_range()
+        if rng is None:
+            return
+        first, last, d0, d1 = rng
+        if d1 != d0:
+            return
+        doc = self.document()
+        painter = QPainter(self.viewport())
+        painter.setPen(QColor("#2060d0"))
+        half = max(1, QFontMetrics(self.font()).horizontalAdvance("0"))
+        bottom = self.viewport().height()
+        for row in range(first, last + 1):
+            block = doc.findBlockByNumber(row)
+            if not block.isValid():
+                continue
+            text = block.text()
+            width = display_width(text)
+            if width >= d0:
+                i0 = index_at_col(text, d0, "left")
+                cur = QTextCursor(block)
+                cur.setPosition(block.position() + i0)
+                rect = self.cursorRect(cur)
+                x = rect.x()
+            else:
+                # 行が桁まで届かない: 末尾から足りない桁ぶん右へ。
+                cur = QTextCursor(block)
+                cur.movePosition(QTextCursor.EndOfBlock)
+                rect = self.cursorRect(cur)
+                x = rect.x() + (d0 - width) * half
+            if rect.bottom() < 0 or rect.top() > bottom:
+                continue
+            painter.drawLine(x, rect.top(), x, rect.bottom())
+        painter.end()
 
     # --- 中身の読み書き ---
     def block_text(self) -> str:
@@ -441,7 +485,10 @@ class RectEditMixin:
             self.clear_block_selection()
             return False
         text = event.text()
-        if text and text.isprintable():
+        if key == Qt.Key_Tab and not (mods & Qt.ShiftModifier):
+            # Tab も全行へ入れる(行頭へインデントを一括で入れる用)。
+            text = "	"
+        if text and (text.isprintable() or text == "	"):
             self.block_insert_text(text)
             return True
         self.clear_block_selection()

@@ -92,6 +92,7 @@ from PySide6.QtWidgets import (
 import affx_icon
 import filer_archive
 import filer_box
+import filer_collision
 import filer_core as core
 import filer_everything
 import filer_extmenu
@@ -7102,7 +7103,11 @@ class FilerWindow(QWidget):
         targets = src.targets()
         if not targets:
             return
-        if not dst.path or core.same_dir(src.path, dst.path):
+        if not dst.path:
+            self.log(f"{label}: 反対窓が同じフォルダです")
+            return
+        # 左右が同じフォルダでも、複写なら同名の確認窓で別名にして複製できる(移動は意味が無い)
+        if core.same_dir(src.path, dst.path) and (move or src.archive is not None):
             self.log(f"{label}: 反対窓が同じフォルダです")
             return
         if src.archive is not None:
@@ -7110,7 +7115,33 @@ class FilerWindow(QWidget):
             self._extract_to_dir(targets, dst.path)
             return
         paths = src.target_paths()
-        self._enqueue_transfer(move, paths, src, dst)
+        # 反対窓に同じ名前があれば、転送の前に「同名のファイルが存在しています」で決める
+        section = _section(self.app_settings)
+        try:
+            tolerance = float(section.get("time_tolerance_sec", core.DEFAULT_TIME_TOLERANCE))
+        except (TypeError, ValueError):
+            tolerance = core.DEFAULT_TIME_TOLERANCE
+        plan = filer_collision.plan_transfer(
+            paths, dst.path,
+            lambda info, suggestion: self.ask_collision(info, suggestion, dst.path),
+            tolerance)
+        if plan.cancelled:
+            self.log(f"{label}: 取り消しました")
+            return
+        if plan.skipped:
+            self.log(f"{label}: 同名のため {plan.skipped}件は{label}しませんでした")
+        if plan.plain:
+            self._enqueue_transfer(move, plan.plain, src, dst)
+        if plan.named:
+            self._enqueue_named_transfer(move, plan.named, dst, overwrite=plan.overwrite)
+
+    def ask_collision(self, info, suggestion, dest_dir):
+        """同名の確認窓。(記号, 新しい名前, 残りも同じか) か、取り消しなら None。
+        (テストではここを差し替える)"""
+        dialog = filer_collision.CollisionDialog(self, info, suggestion, dest_dir)
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return dialog.action, dialog.newname, dialog.apply_all
 
     def _copy_renamed(self, to_other: bool, rename: bool) -> None:
         """C の名前を変える複写4種(リネーム入力 / _cp 付与 × 反対窓 / ここ)。
@@ -7186,6 +7217,20 @@ class FilerWindow(QWidget):
         waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
         self.log(f"キューに追加: {op['label']} {len(paths)}件 → {dst.path}{waiting}")
 
+    def _enqueue_named_transfer(self, move, pairs, dst_pane, overwrite=False) -> None:
+        """同名の確認で決めた (元パス, 先フルパス) の組を、複写か移動でキューへ。
+        overwrite のときは Windows の上書き確認を出さない(確認窓で決めたため)。"""
+        label = "移動" if move else "複写"
+        op = {"move": move, "label": label, "pairs": list(pairs),
+              "paths": [s for s, _ in pairs],
+              "dest": os.path.dirname(pairs[0][1]), "dst_pane": dst_pane,
+              "from_stash": False, "overwrite": overwrite,
+              "focus": os.path.basename(pairs[0][1])}
+        self._op_queue.append(op)
+        self._pump_op_queue()
+        waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
+        self.log(f"キューに追加: {label} {len(pairs)}件 → {op['dest']}{waiting}")
+
     def _enqueue_named_copy(self, pairs, dst_pane) -> None:
         """名前を変える複写をキューへ。(元パス, 先フルパス) の組で実行する。"""
         op = {"move": False, "label": "複写", "pairs": list(pairs),
@@ -7216,9 +7261,12 @@ class FilerWindow(QWidget):
             com_ready = _thread_com_init()
             try:
                 if op.get("pairs"):
-                    result = filer_shell.copy_files_named(
+                    named = (filer_shell.move_files_named if op["move"]
+                             else filer_shell.copy_files_named)
+                    result = named(
                         [s for s, _ in op["pairs"]],
-                        [d for _, d in op["pairs"]], hwnd, flags)
+                        [d for _, d in op["pairs"]], hwnd,
+                        flags | (filer_shell.FOF_NOCONFIRMATION if op.get("overwrite") else 0))
                 else:
                     result = func(op["paths"], op["dest"], hwnd, flags)
             except Exception:  # noqa: BLE001  結果として戻し、窓は落とさない

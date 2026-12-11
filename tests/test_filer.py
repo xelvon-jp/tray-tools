@@ -13570,6 +13570,132 @@ def test_video_cv_thumb():
             pv.deleteLater()
 
 
+def test_collision_plan_and_dialog():
+    """同名の確認(あふｗ流): 計画の分け方と、窓のキー操作。"""
+    import filer_collision as fc
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    _qapp()
+    assert fc.underscore_name("a.jpg") == "a_.jpg" and fc.underscore_name("d", True) == "d_"
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = Path(tmp, "A"), Path(tmp, "B")
+        a.mkdir()
+        b.mkdir()
+        for d in (a, b):
+            (d / "x.jpg").write_bytes(b"1")
+        (a / "y.txt").write_bytes(b"1")
+        (a / "z.txt").write_bytes(b"1")
+        (b / "z.txt").write_bytes(b"22")
+        os.utime(a / "z.txt", (2_000_000_000, 2_000_000_000))   # 自分が新しい
+        os.utime(b / "z.txt", (1_000_000_000, 1_000_000_000))
+        asked = []
+
+        def ask(info, suggestion):
+            asked.append((info.name, info.same, info.can_newer, suggestion))
+            return ("U", None, True)          # 以後同一設定: 残りも U
+
+        plan = fc.plan_transfer([str(a / "x.jpg"), str(a / "y.txt"), str(a / "z.txt")],
+                                str(b), ask)
+        assert [x[0] for x in asked] == ["x.jpg"]            # 2件目以降は聞かない
+        assert plan.plain == [str(a / "y.txt")] and not plan.overwrite
+        assert plan.named == [(str(a / "x.jpg"), str(b / "x_.jpg")),
+                              (str(a / "z.txt"), str(b / "z_.txt"))]
+        # T(自分が新しければ上書き)を以後同一設定: 新しい z だけ上書き、x(同時刻)は飛ばす
+        plan = fc.plan_transfer([str(a / "x.jpg"), str(a / "z.txt")], str(b),
+                                lambda i, s: ("N", None, False) if i.name == "x.jpg"
+                                else ("T", None, False))
+        assert plan.skipped == 1 and plan.named == [(str(a / "z.txt"), str(b / "z.txt"))]
+        assert plan.overwrite
+        # 同じフォルダへの複写: 上書きは選べず、F を返しても U に直る。取り消しは全体の取り消し
+        seen = []
+        plan = fc.plan_transfer([str(a / "x.jpg")], str(a),
+                                lambda i, s: (seen.append((i.same, i.can_overwrite)),
+                                              ("F", None, False))[1])
+        assert seen == [(True, False)] and plan.named == [(str(a / "x.jpg"), str(a / "x_.jpg"))]
+        assert fc.plan_transfer([str(a / "x.jpg")], str(b), lambda i, s: None).cancelled
+        # R: 付けた名前で複写
+        plan = fc.plan_transfer([str(a / "x.jpg")], str(b), lambda i, s: ("R", "new.jpg", False))
+        assert plan.named == [(str(a / "x.jpg"), str(b / "new.jpg"))]
+
+        # 窓: 既定は R、T は自分が新しいときだけ選べる、F/T の文字キーで選択、Enter で確定
+        info = fc.describe(str(a / "z.txt"), str(b / "z.txt"), False, 2.0)
+        assert info.can_newer and info.time_note == "自分のほうが新しい"
+        dlg = fc.CollisionDialog(None, info, "z_cp.txt", str(b))
+        assert dlg.radios["R"].isChecked() and dlg.radios["T"].isEnabled()
+        dlg.show()
+        QTest.keyClick(dlg, Qt.Key_T)
+        assert dlg.radios["T"].isChecked()
+        QTest.keyClick(dlg, Qt.Key_Return, Qt.ShiftModifier)
+        assert (dlg.action, dlg.apply_all) == ("T", True)
+        same = fc.describe(str(a / "x.jpg"), str(a / "x.jpg"), False, 2.0)
+        dlg2 = fc.CollisionDialog(None, same, "x_cp.jpg", str(a))
+        assert not dlg2.radios["F"].isEnabled() and not dlg2.radios["T"].isEnabled()
+        dlg2.edit.setText("x.jpg")                          # 既にある名前では確定できない
+        dlg2._confirm(False)
+        assert dlg2.action is None and dlg2.error.text()
+        dlg2.edit.setText("ok.jpg")
+        dlg2._confirm(False)
+        assert (dlg2.action, dlg2.newname) == ("R", "ok.jpg")
+
+
+def test_window_transfer_collisions():
+    """C→O / M で反対窓に同名があるとき、確認窓の答えどおりに複写・移動する。
+    左右が同じフォルダの複写でも出る(移動は従来どおり断る)。"""
+    import filer
+
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        (right / "alpha.txt").write_bytes(b"old")
+        (right / "beta.md").write_bytes(b"old")
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right),
+                                         "editor": "x"}},
+                              str(settings_path))
+        w.extra_op_flags = _quiet_flags()
+        w.resize(1000, 600)
+        w.show()
+        w.start()
+        _wait(w)
+        L, R = w.left, w.right
+        try:
+            answers = {"alpha.txt": ("F", None, False), "beta.md": ("R", "beta2.md", False)}
+            w.ask_collision = lambda info, s, d: answers[info.name]
+            L.marks = {"alpha.txt", "beta.md", "gamma.txt"}
+            w._transfer(move=False)
+            _wait(w)
+            assert (right / "alpha.txt").read_bytes() == b"a" * 10     # 上書き
+            assert (right / "beta.md").read_bytes() == b"old"          # 元は触らない
+            assert (right / "beta2.md").read_bytes() == b"b" * 20      # 改名して複写
+            assert (right / "gamma.txt").exists()                       # 同名なしはそのまま
+            # 移動 + 末尾に _ : 元は消え、_ 付きで着く
+            (right / "gamma.txt").write_bytes(b"old")
+            answers["gamma.txt"] = ("U", None, False)
+            L.marks = {"gamma.txt"}
+            w._transfer(move=True)
+            _wait(w)
+            assert not (left / "gamma.txt").exists()
+            assert (right / "gamma_.txt").read_bytes() == b"c"
+            # 同じフォルダへの複写: 確認窓が出て、別名で複製できる(移動は断る)
+            R.load(str(left))
+            _wait(w)
+            seen = []
+            w.ask_collision = lambda info, s, d: (seen.append(info.same), ("U", None, False))[1]
+            L.marks = {"alpha.txt"}
+            w._transfer(move=False)
+            _wait(w)
+            assert seen == [True] and (left / "alpha_.txt").read_bytes() == b"a" * 10
+            L.marks = {"alpha.txt"}
+            w._transfer(move=True)
+            _wait(w)
+            assert seen == [True] and (left / "alpha.txt").exists()   # 聞かず、動かない
+        finally:
+            w.close()
+            w.deleteLater()
+
+
 def main() -> int:
     full = "--full" in sys.argv or os.environ.get("FILER_FULL") \
         or os.environ.get("GITHUB_ACTIONS")

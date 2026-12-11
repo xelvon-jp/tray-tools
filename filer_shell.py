@@ -135,6 +135,13 @@ def copy_files_named(sources, dests, hwnd: int = 0, extra_flags: int = 0):
                           dests=dests)
 
 
+def move_files_named(sources, dests, hwnd: int = 0, extra_flags: int = 0):
+    """名前を変えた移動。dests は sources と1対1の宛先フルパス。"""
+    return file_operation(FO_MOVE, sources, hwnd=hwnd,
+                          flags=FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | extra_flags,
+                          dests=dests)
+
+
 def move_files(sources, dest: str, hwnd: int = 0, extra_flags: int = 0):
     return file_operation(FO_MOVE, sources, dest, hwnd,
                           FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | extra_flags)

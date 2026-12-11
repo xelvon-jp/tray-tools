@@ -36,7 +36,22 @@
 Windows 側の確認結果は main に別のコミットで足す。
 
 ### Mac 側（ブランチ名・変更した差し替え口・Windows に影響しうる点）
-（まだありません）
+#### 2026-12-12 ブランチ `mac-port/filer`: 起動して2画面の一覧が出るところまで
+- 差し替え口: `filer_shell_mac.py` を新設。`filer_shell.py` と同じ名前・同じ戻り値の形で、
+  コピー/移動/削除(shutil、ごみ箱は NSFileManager)・ドライブ一覧(`/` と `/Volumes`)・
+  容量・ラベル・単一起動(flock)・前面化を持つ。
+- `filer.py` / `filer_renemo.py`: `import filer_shell` を「Mac なら `filer_shell_mac as filer_shell`」に。
+  `filer.py` は `acquire_single_instance` / `release_single_instance` / `_ensure_foreground` の
+  先頭に Mac のときだけの分岐を足した(Windows の経路は1行も変えていない)。
+- `filer_core.py`: `normalize_dir` / `is_root` / `drive_root` を Mac のパス(`/`)でも正しくした。
+  **Windows に影響しうる点**: `"\\"` を `os.sep` に置き換えた箇所がある。Windows では
+  `os.sep == "\\"` なので結果は同じはずだが、`test_normalize_and_parent` などで確認してほしい。
+- 改行コード: `filer.py` は実際には CRLF(`git ls-files --eol` で `i/crlf`)。全体の改行を
+  変えないよう、追加行も CRLF で入れた。
+- Mac 実機で未確認: 見た目・キー操作・コピー/移動/ごみ箱。画面なし(offscreen)で、
+  窓が開いて左右の一覧が読めるところまで確認した。
+- Mac では既存の `tests/test_filer.py` の多くが Windows 前提(`C:\\` のパス・WinDLL・comtypes)で
+  落ちる。Mac 用のテストの分け方は今後決める。
 
 ### Windows 側（pull してテストした結果）
 （まだありません）

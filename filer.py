@@ -102,7 +102,10 @@ import filer_sftp
 import filer_weblinks
 import filer_history_bar
 import filer_rating_bar
-import filer_shell
+if sys.platform == "darwin":  # Mac は差し替え版(docs/mac-port.md)
+    import filer_shell_mac as filer_shell
+else:
+    import filer_shell
 import filer_update
 import filer_zipupdate
 import settings as settings_module
@@ -4112,6 +4115,9 @@ class FilerWindow(QWidget):
     def _ensure_foreground(self) -> None:
         """前面化ロックで activateWindow が黙って失敗したときに、もう一度だけ取りに行く
         (picker._ensure_foreground と同じ。filer_launch が前面化の権利を譲ってある)。"""
+        if sys.platform == "darwin":
+            filer_shell.bring_app_to_front()
+            return
         try:
             # 専用の WinDLL から取る(picker の _ensure_foreground と署名が
             # 違うので、共有だと取り合いになる)
@@ -10040,6 +10046,8 @@ _mutex_handle = None
 def acquire_single_instance() -> bool:
     """先着なら True。既に開いていれば False(CLAUDE.md「単一起動の判定」)。"""
     global _mutex_handle
+    if sys.platform == "darwin":
+        return filer_shell.acquire_single_instance(filer_launch.MUTEX_NAME)
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -10062,6 +10070,9 @@ def acquire_single_instance() -> bool:
 def release_single_instance() -> None:
     """握っているミューテックスを手放す(再起動で後継に譲るため)。"""
     global _mutex_handle
+    if sys.platform == "darwin":
+        filer_shell.release_single_instance()
+        return
     if not _mutex_handle:
         return
     try:

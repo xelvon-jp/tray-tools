@@ -429,13 +429,13 @@ def normalize_dir(path: str) -> str:
     path = os.path.normpath(path)
     drive, rest = os.path.splitdrive(path)
     if rest in ("", "\\", "/"):
-        return drive + "\\"
+        return drive + os.sep   # Windows は "C:\\"(従来どおり)、Mac は "/"
     return path.rstrip("\\/")
 
 
 def is_root(path: str) -> bool:
     _drive, rest = os.path.splitdrive(normalize_dir(path))
-    return rest in ("", "\\")
+    return rest in ("", "\\", os.sep)
 
 
 def parent_of(path: str):
@@ -1214,8 +1214,18 @@ def drive_root(path: str):
         return None
     drive, _rest = os.path.splitdrive(os.path.normpath(path))
     if not drive:
+        if os.sep == "/" and str(path).startswith("/"):
+            return _posix_volume_root(path)
         return None
     return drive.rstrip("\\/") + "\\"
+
+
+def _posix_volume_root(path: str) -> str:
+    """Mac のドライブの根に当たるもの。/Volumes/名前 の下ならそこ、それ以外は "/"。"""
+    parts = os.path.normpath(path).split("/")
+    if len(parts) >= 3 and parts[1] == "Volumes" and parts[2]:
+        return f"/Volumes/{parts[2]}/"
+    return "/"
 
 
 def unc_label(root: str):

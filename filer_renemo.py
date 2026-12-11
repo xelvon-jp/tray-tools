@@ -58,9 +58,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import sys
+
 import filer_core as core
 import filer_rename as fr
-import filer_shell
+if sys.platform == "darwin":  # Mac は差し替え版(docs/mac-port.md)
+    import filer_shell_mac as filer_shell
+else:
+    import filer_shell
 import rect_edit
 
 EDITED_COLOR = "#fff3b0"     # 編集した行

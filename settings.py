@@ -96,6 +96,16 @@ DEFAULT_SETTINGS = {
         "web_presenter_strip_scripts": False,
         "web_presenter_recent": [],
     },
+    # Mac 解除サーバー(mac_unlock.py)。別プロジェクトの unlock_server.py を子プロセスで
+    # 預かる。viewer_dir が空(既定)のPCではメニューも出さず、何も起動しない。
+    #   viewer_dir … unlock_server.py があるフォルダ(PCごとに書く)
+    #   enabled    … true なら tray-tools 起動時にサーバーも起動する(メニューの「動かす」)
+    #   python     … 起動に使う Python。既定 "pythonw"(コンソール窓なし)
+    "mac_unlock": {
+        "viewer_dir": "",
+        "enabled": False,
+        "python": "pythonw",
+    },
     # 画面に重ねて使うプレゼン支援(presenter_overlay.py)。レーザーポインタ・
     # スポットライト・黒画面/白画面。presenter.html がブラウザの中だけの道具なのに対し、
     # こちらは画面の上に重ねるので対象を選ばない(ウェブでも PowerPoint でも PDF でも効く)。

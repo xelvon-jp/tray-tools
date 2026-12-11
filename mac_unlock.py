@@ -1,0 +1,199 @@
+# mac_unlock.py
+# 「Mac 解除サーバー」(別プロジェクトの unlock_server.py)を子プロセスとして預かる部品。
+#
+# unlock_server.py は iPhone の Safari から Mac のロックを解除するための小さな Web
+# サーバー(0.0.0.0:8790)。別のプロジェクト(mac_viewer)にあり、mac_ctl / settings /
+# version など tray-tools と名前がぶつかるモジュールを使う。だから import せず、
+# 必ず別プロセスで起動する(cwd をそのプロジェクトのフォルダにして)。
+#
+# このモジュールはトレイアイコンを持たない(アイコンを持つのは Feature だけ)。
+# メニューは feature_screen.py が組む。
+#
+# 設定(settings.json の mac_unlock 節。既定は viewer_dir 空 = 何もしない・メニューも出さない):
+#   viewer_dir … unlock_server.py があるフォルダ。空ならこのPCでは使わない
+#   enabled    … true なら tray-tools の起動時にサーバーを起動する
+#   python     … 起動に使う Python。既定 "pythonw"(コンソール窓を出さない)
+#
+# 【起動のしかた】
+# stdout/stderr は <viewer_dir>/logs/unlock_server.log への追記で渡す。サーバー側には
+# 「出力先が無いとき(pythonw)だけ同じファイルへ書く」処理があるが、tray-tools を
+# python(コンソール付き)で起動したときは出力先を親から継承してしまい、その処理が
+# 効かない。こちらで同じファイルを渡せば、どの起動のしかたでもログの場所が揃う。
+# (パスワードはサーバーがログに出さない作りなので、ここでも扱わない)
+import ipaddress
+import os
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+SERVER_SCRIPT = "unlock_server.py"
+LOG_RELPATH = Path("logs") / "unlock_server.log"
+DEFAULT_PORT = 8790
+
+_LAN_NETS = [ipaddress.ip_network(n) for n in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def should_show_menu(cfg) -> bool:
+    """このPCでメニューを出すか。viewer_dir が設定済みで、unlock_server.py が実在するときだけ。"""
+    try:
+        if not isinstance(cfg, dict):
+            return False
+        viewer_dir = str(cfg.get("viewer_dir") or "").strip()
+        if not viewer_dir:
+            return False
+        return (Path(viewer_dir) / SERVER_SCRIPT).is_file()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def classify_ips(addresses) -> list:
+    """アドレスの並びから、案内する順(家のLAN → Tailscale)に並べ直す。
+
+    それ以外(ループバック・リンクローカル・グローバル・IPv6・不正な文字列)は捨てる。
+    重複も捨てる。サーバー側の許可範囲(unlock_server.ALLOWED_NETS)に合わせてある。"""
+    lan, tail = [], []
+    seen = set()
+    for addr in addresses:
+        try:
+            ip = ipaddress.ip_address(str(addr).strip())
+        except ValueError:
+            continue
+        if ip.version != 4 or str(ip) in seen:
+            continue
+        if any(ip in n for n in _LAN_NETS):
+            lan.append(str(ip))
+        elif ip in _TAILSCALE_NET:
+            tail.append(str(ip))
+        else:
+            continue
+        seen.add(str(ip))
+    return lan + tail
+
+
+def local_ipv4_addresses() -> list:
+    """この PC の IPv4 アドレスを集める(分類前)。psutil があれば全NIC、無ければ名前解決から。"""
+    found = []
+    try:
+        import psutil  # type: ignore
+
+        for infos in psutil.net_if_addrs().values():
+            for info in infos:
+                if info.family == socket.AF_INET:
+                    found.append(info.address)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            found.append(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def server_urls(port: int = DEFAULT_PORT, addresses=None) -> list:
+    """iPhone で開く URL を、案内する順に返す。"""
+    if addresses is None:
+        addresses = local_ipv4_addresses()
+    return [f"http://{ip}:{port}/" for ip in classify_ips(addresses)]
+
+
+def port_in_use(port: int = DEFAULT_PORT) -> bool:
+    """このPC上でそのポートに接続できるか(=誰かが待ち受けているか)。"""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_python(python: str) -> str:
+    """"pythonw" などの名前を実行ファイルに解決する。PATH に無ければ今の Python の隣を探す。"""
+    python = (python or "pythonw").strip() or "pythonw"
+    found = shutil.which(python)
+    if found:
+        return found
+    sibling = Path(sys.executable).with_name(
+        "pythonw.exe" if python.lower().startswith("pythonw") else "python.exe"
+    )
+    return str(sibling) if sibling.exists() else python
+
+
+class MacUnlockServer:
+    """unlock_server.py を子プロセスとして1つだけ預かる。止めるのは自分が起動したものだけ。"""
+
+    def __init__(self, viewer_dir: str, python: str = "pythonw",
+                 port: int = DEFAULT_PORT, script: str = SERVER_SCRIPT):
+        self.viewer_dir = Path(viewer_dir)
+        self.python = python
+        self.port = port
+        self.script = script
+        self._proc = None
+
+    @property
+    def log_path(self) -> Path:
+        return self.viewer_dir / LOG_RELPATH
+
+    def is_running(self) -> bool:
+        """自分が起動した子がまだ生きているか。"""
+        return self._proc is not None and self._proc.poll() is None
+
+    def state(self) -> str:
+        """"running"(自分の子が動作中) / "stopped" / "port_busy"(自分の子ではないものが使用中)。"""
+        if self.is_running():
+            return "running"
+        if port_in_use(self.port):
+            return "port_busy"
+        return "stopped"
+
+    def start(self) -> tuple:
+        """(起動したか, 説明)。既に動かしている/ポートが他で使用中なら起動しない。"""
+        if self.is_running():
+            return False, "すでに動いています"
+        if port_in_use(self.port):
+            return False, f"ポート {self.port} を別のプロセスが使用中です(旧サーバーを止めてください)"
+        script = self.viewer_dir / self.script
+        if not script.is_file():
+            return False, f"{self.script} が見つかりません"
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            with open(self.log_path, "ab") as log:
+                self._proc = subprocess.Popen(
+                    [_resolve_python(self.python), str(script), "--port", str(self.port)],
+                    cwd=str(self.viewer_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    env=env,
+                    creationflags=flags,
+                )
+        except OSError as e:
+            self._proc = None
+            return False, f"起動できませんでした: {e}"
+        return True, "起動しました"
+
+    def stop(self, timeout: float = 3.0) -> bool:
+        """自分が起動した子だけを止める。止めたら True。"""
+        proc, self._proc = self._proc, None
+        if proc is None or proc.poll() is not None:
+            return False
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+        return True
+
+    def open_log(self) -> bool:
+        if not self.log_path.is_file():
+            return False
+        os.startfile(str(self.log_path))  # noqa: S606
+        return True

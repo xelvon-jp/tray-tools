@@ -51,6 +51,7 @@ import presenter_overlay
 import threading
 from datetime import datetime
 
+import mac_unlock
 import pushover
 import screen_mirror
 import taskbar_launcher
@@ -871,6 +872,29 @@ class ScreenFeature:
                 "🗑 登録を削除", self._delete_pushover
             )
             self._pushover_menu.aboutToShow.connect(self._refresh_pushover_menu)
+
+        # Mac 解除サーバー(別プロジェクトの unlock_server.py を子プロセスで預かる)。
+        # settings の mac_unlock.viewer_dir が設定済みで unlock_server.py が実在する
+        # PCにだけ出す。それ以外のPCではメニューも出さず、何も起動しない。
+        self._mac_unlock = None
+        self._mac_unlock_menu = None
+        self._mac_unlock_cfg = self.app_settings.get("mac_unlock", {}) or {}
+        if mac_unlock.should_show_menu(self._mac_unlock_cfg):
+            self._mac_unlock = mac_unlock.MacUnlockServer(
+                self._mac_unlock_cfg["viewer_dir"],
+                self._mac_unlock_cfg.get("python") or "pythonw",
+            )
+            self._mac_unlock_menu = config_menu.addMenu("🔓 Mac 解除サーバー")
+            self._mac_unlock_toggle = self._mac_unlock_menu.addAction("動かす")
+            self._mac_unlock_toggle.setCheckable(True)
+            self._mac_unlock_toggle.triggered.connect(self._toggle_mac_unlock)
+            self._mac_unlock_state_action = self._mac_unlock_menu.addAction("")
+            self._mac_unlock_state_action.setEnabled(False)
+            self._mac_unlock_menu.addAction("📋 住所をコピー", self._copy_mac_unlock_urls)
+            self._mac_unlock_menu.addAction("📄 ログを開く", self._open_mac_unlock_log)
+            self._mac_unlock_menu.aboutToShow.connect(self._refresh_mac_unlock_menu)
+            if self._mac_unlock_cfg.get("enabled"):
+                self._start_mac_unlock()
 
         config_menu.addSeparator()
         # 定型文のフォルダを開く口はここ。定型文そのものはトップに置いてあるが、
@@ -2720,6 +2744,61 @@ class ScreenFeature:
             else "📱 スマホ通知（Pushover：未登録）"
         )
 
+    # ---------------------------------------------------------------
+    # Mac 解除サーバー(mac_unlock.py)
+    # ---------------------------------------------------------------
+    def _start_mac_unlock(self) -> None:
+        ok, detail = self._mac_unlock.start()
+        if not ok:
+            print(f"[mac-unlock] {detail}", file=sys.stderr)
+            self._notify("Mac 解除サーバー", detail)
+
+    def _toggle_mac_unlock(self, checked: bool = False) -> None:
+        """「動かす」。設定(mac_unlock.enabled)へ保存し、いま起動/停止する。"""
+        if self._mac_unlock is None:
+            return
+        self._mac_unlock_cfg["enabled"] = bool(checked)
+        try:
+            update_settings_section("mac_unlock", {"enabled": bool(checked)})
+        except Exception as e:  # noqa: BLE001
+            print(f"[mac-unlock] 設定を保存できませんでした: {e}", file=sys.stderr)
+        if checked:
+            self._start_mac_unlock()
+        else:
+            self._mac_unlock.stop()
+        self._refresh_mac_unlock_menu()
+
+    def _refresh_mac_unlock_menu(self) -> None:
+        """開く直前に状態を反映する。動かす設定なのに子が死んでいたら起動し直す。"""
+        if self._mac_unlock is None:
+            return
+        enabled = bool(self._mac_unlock_cfg.get("enabled"))
+        if enabled and not self._mac_unlock.is_running():
+            ok, detail = self._mac_unlock.start()
+            if not ok:
+                print(f"[mac-unlock] {detail}", file=sys.stderr)
+        state = self._mac_unlock.state()
+        self._mac_unlock_toggle.setChecked(enabled)
+        self._mac_unlock_state_action.setText({
+            "running": "状態: 動作中",
+            "port_busy": f"状態: ポート {self._mac_unlock.port} 使用中(別プロセス)",
+        }.get(state, "状態: 停止中"))
+
+    def _copy_mac_unlock_urls(self) -> None:
+        urls = mac_unlock.server_urls(self._mac_unlock.port)
+        if not urls:
+            self._notify("Mac 解除サーバー", "家の LAN / Tailscale のアドレスが見つかりません")
+            return
+        QApplication.clipboard().setText("\n".join(urls))
+        self._notify("Mac 解除サーバー", f"住所をコピーしました({len(urls)} 件)")
+
+    def _open_mac_unlock_log(self) -> None:
+        try:
+            if not self._mac_unlock.open_log():
+                self._notify("Mac 解除サーバー", "ログはまだありません")
+        except OSError as e:
+            self._notify("Mac 解除サーバー", f"ログを開けませんでした: {e}")
+
     def _pushover_wanted(self) -> bool:
         """このPCでスマホ通知のメニューを出すか。
 
@@ -3913,6 +3992,12 @@ class ScreenFeature:
         # プロセスが1つ居座る。ここで店じまいを頼む(呼べずに落ちた場合の受け皿は
         # 待機役側にもある。capture_process._WarmHost._check_parent 参照)。
         self._prewarm_timer.stop()
+        # Mac 解除サーバーは自分が起動した子だけ止める(設定の enabled は変えない)。
+        if getattr(self, "_mac_unlock", None) is not None:
+            try:
+                self._mac_unlock.stop()
+            except Exception as e:  # noqa: BLE001
+                print(f"[mac-unlock] 終了処理に失敗: {e}", file=sys.stderr)
         try:
             capture_process.shutdown_warm()
         except OSError as e:

@@ -1,0 +1,197 @@
+# tests/test_filer_mac.py
+# あっふの Mac 版(filer_shell_mac と filer.py の Mac 分岐)を確かめる。Mac でだけ動き、
+# Windows では何もせず終わる(docs/mac-port.md)。
+#
+#   ~/.venvs/tray-tools-mac/bin/python tests/test_filer_mac.py
+#
+# 窓は offscreen。触るのは tempfile の一時フォルダだけ。ごみ箱へ送るのは一時フォルダ内の
+# 空に近いファイル1件。open / Finder / Terminal は本物を起こさず、差し替えて呼ばれ方だけ見る。
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+IS_MAC = sys.platform == "darwin"
+
+
+def test_file_operations():
+    import filer_shell_mac as sh
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = Path(tmp, "a"), Path(tmp, "b")
+        a.mkdir()
+        b.mkdir()
+        (a / "f1.txt").write_text("one", encoding="utf-8")
+        (a / "日本語 ファイル.txt").write_text("jp", encoding="utf-8")
+        (a / "sub").mkdir()
+        (a / "sub" / "g.txt").write_text("g", encoding="utf-8")
+        # コピー(フォルダごと・日本語名)
+        assert sh.copy_files([str(a / "f1.txt"), str(a / "sub"), str(a / "日本語 ファイル.txt")],
+                             str(b)) == (0, False)
+        assert (b / "sub" / "g.txt").read_text() == "g" and (b / "日本語 ファイル.txt").exists()
+        # 同名: 指定なしは失敗コード、上書き、「〜 のコピー」
+        (a / "f1.txt").write_text("two", encoding="utf-8")
+        assert sh.copy_files([str(a / "f1.txt")], str(b))[0] != 0
+        assert (b / "f1.txt").read_text() == "one"
+        assert sh.copy_files([str(a / "f1.txt")], str(b), extra_flags=sh.FOF_NOCONFIRMATION)[0] == 0
+        assert (b / "f1.txt").read_text() == "two"
+        assert sh.copy_files([str(a / "f1.txt")], str(b), extra_flags=sh.FOF_RENAMEONCOLLISION)[0] == 0
+        assert (b / "f1 のコピー.txt").exists()
+        # 名前を変えて複写・移動
+        assert sh.copy_files_named([str(a / "f1.txt")], [str(b / "named.txt")])[0] == 0
+        assert sh.move_files_named([str(b / "named.txt")], [str(b / "moved.txt")])[0] == 0
+        assert not (b / "named.txt").exists() and (b / "moved.txt").exists()
+        assert sh.move_files([str(b / "moved.txt")], str(a))[0] == 0 and (a / "moved.txt").exists()
+        # ごみ箱・完全削除・存在しない元
+        assert sh.delete_files([str(a / "moved.txt")])[0] == 0 and not (a / "moved.txt").exists()
+        assert sh.delete_files([str(b / "sub")], permanent=True)[0] == 0 and not (b / "sub").exists()
+        assert sh.copy_files([str(a / "nope")], str(b))[0] != 0
+
+
+def test_drives_and_info():
+    import filer_shell_mac as sh
+    drives = sh.list_drives()
+    assert drives and drives[0][0] == "/"
+    total, free = sh.disk_space("/")
+    assert total > free > 0
+    assert sh.drive_label("/")
+    assert sh.file_type_name("x.txt") and sh.file_type_name("d", True)
+
+
+def test_open_helpers_fail_as_oserror():
+    import filer_shell_mac as sh
+    for fn in (sh.open_path, sh.reveal_folder, sh.reveal_in_finder):
+        try:
+            fn("/nonexistent/zzz") if fn is not sh.reveal_in_finder else fn(["/nonexistent/zzz"])
+        except OSError:
+            continue
+        raise AssertionError(f"{fn.__name__} は OSError を出すはず")
+
+
+def test_everything_via_mdfind():
+    import filer_everything as fe
+    assert fe.find_es(None) == [fe.MDFIND]
+    q = fe.mdfind_query(["abc", "*-d e*", 'x"y'])
+    assert q == 'kMDItemFSName == "*abc*"cd && kMDItemFSName == "*d e*"cd && kMDItemFSName == "*x\\"y*"cd', q
+
+    class FakeProc:
+        returncode = 0
+
+        def __init__(self, args, **kw):
+            FakeProc.args = args
+
+        def communicate(self, timeout=None):
+            out = "\0".join(["/r/aria-spec-names.md", "/r/other/spec.txt", "/r/dir/"]).encode() + b"\0"
+            return out, b""
+
+    r = fe.run_search([fe.MDFIND], "-spec", root="/r", popen=FakeProc)
+    # 先頭が - の語は Spotlight に渡す前に落とし、結果は名前に語全体を含むものだけ
+    assert FakeProc.args[:4] == [fe.MDFIND, "-0", "-onlyin", "/r"], FakeProc.args
+    assert r.status == "done" and r.paths == ["/r/aria-spec-names.md"], (r.status, r.paths)
+    r = fe.run_search([fe.MDFIND], "spec", popen=FakeProc, limit=1)
+    assert r.status == "limit" and len(r.paths) == 1
+
+
+def test_walk_into_subfolders():
+    """Mac には st_file_attributes が無い。フォルダをたどる処理(文字列検索・フラット表示)が
+    サブフォルダの中へ潜れること(walk_attrs)。"""
+    import filer_core as core
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        (base / "sub" / "deep").mkdir(parents=True)
+        (base / "a.txt").write_text("Hello\n", encoding="utf-8")
+        (base / "sub" / "b.txt").write_text("hello\n", encoding="utf-8")
+        (base / "sub" / "deep" / "c.txt").write_text("HELLO\n", encoding="utf-8")
+        (base / "link").symlink_to(base / "sub")
+        entries, _matches, status = core.grep_files(str(base), "hello")
+        assert status == "done"
+        assert {e.name for e in entries} == {"a.txt", "sub/b.txt", "sub/deep/c.txt"}, entries
+        assert core.walk_attrs(os.stat(base / "sub")) & core.stat.FILE_ATTRIBUTE_DIRECTORY
+        assert not core.walk_attrs(os.stat(base / "a.txt")) & core.stat.FILE_ATTRIBUTE_DIRECTORY
+
+
+def test_winmerge_registry_is_empty_on_mac():
+    import filer_core as core
+    assert core.registry_winmerge_paths() == []
+
+
+def test_window_mac_branches():
+    import filer
+    import filer_shell_mac as sh
+    from PySide6.QtWidgets import QApplication, QMenu
+    from test_filer import _make_tree, _qapp, _wait
+    _qapp()
+    calls = []
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right)}},
+                              str(settings_path))
+        w.resize(1000, 600)
+        w.show()
+        w.start()
+        _wait(w)
+        saved = (sh.open_path, sh.reveal_folder, sh.open_terminal_at, sh.reveal_in_finder,
+                 sh.show_info, sh.quick_look, QMenu.popup)
+        try:
+            sh.open_path = lambda p: calls.append(("open", p))
+            sh.reveal_folder = lambda p: calls.append(("reveal_folder", p))
+            sh.open_terminal_at = lambda p: calls.append(("terminal", p))
+            sh.reveal_in_finder = lambda ps: calls.append(("finder", list(ps)))
+            sh.show_info = lambda ps: calls.append(("info", list(ps)))
+            sh.quick_look = lambda ps: calls.append(("ql", list(ps)))
+            menus = []
+            QMenu.popup = lambda self, *a, **k: menus.append(self)
+            # _os_startfile は Mac では open_path へ
+            filer._os_startfile("/x/y")
+            assert calls[-1] == ("open", "/x/y"), calls
+            # F9 / F10 / フォルダを開く
+            w._open_shell_at(str(left))
+            assert calls[-1] == ("terminal", str(left)), calls
+            w.cmd_open_explorer()
+            assert calls[-1][0] == "reveal_folder", calls
+            # F7: 小さなメニューが出て、項目が各口を呼ぶ
+            w.left.set_cursor(w.left._row_of("alpha.txt"))
+            w.cmd_context_menu()
+            assert len(menus) == 1, menus
+            labels = [a.text() for a in menus[0].actions()]
+            assert labels == ["開く", "Finder で表示", "情報を見る", "クイックルック"], labels
+            for action in menus[0].actions():
+                action.trigger()
+            assert [c[0] for c in calls[-4:]] == ["open", "finder", "info", "ql"], calls
+            # プロパティ
+            w.spawn_properties([str(left / "alpha.txt")])
+            assert calls[-1][0] == "info", calls
+        finally:
+            (sh.open_path, sh.reveal_folder, sh.open_terminal_at, sh.reveal_in_finder,
+             sh.show_info, sh.quick_look, QMenu.popup) = saved
+            w.close()
+            w.deleteLater()
+            QApplication.processEvents()
+
+
+def main() -> int:
+    if not IS_MAC:
+        print("（Mac 専用のテストです。Windows では何もしません）")
+        return 0
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    failed = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"ok    {name}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            import traceback
+            traceback.print_exc()
+            print(f"FAIL  {name}: {type(e).__name__}: {e}")
+    print(f"\n{len(tests) - failed}/{len(tests)} passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

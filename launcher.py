@@ -36,6 +36,17 @@ import settings as settings_module
 from picker import PickerWindow
 from toast import show_toast
 
+
+def _startfile(path) -> None:
+    """os.startfile の口。Mac は open コマンド(失敗は OSError)、Windows は os.startfile そのまま
+    (テストが os.startfile を差し替えても効くよう、呼ぶたびに引く。docs/mac-port.md)。"""
+    if sys.platform == "darwin":
+        result = subprocess.run(["open", str(path)], capture_output=True, timeout=10)
+        if result.returncode != 0:
+            raise OSError(result.stderr.decode("utf-8", "replace").strip() or "open に失敗しました")
+        return
+    os.startfile(path)  # noqa: S606
+
 DEFAULT_AFXW_PATH = r"C:\soft\afxw\AFXW.EXE"
 
 # 移動先の指定(settings.json の launcher.target)。
@@ -438,7 +449,7 @@ def jump(path: str, exe_path: str = None, target: str = TARGET_AFXW, hwnd: int =
     if is_url(path):
         # Web ページのブックマークは既定のブラウザで開く(フォルダの移動先へは送らない)
         try:
-            os.startfile(path)  # noqa: S606  本人が選んだブックマークを開くだけ
+            _startfile(path)  # noqa: S606  本人が選んだブックマークを開くだけ
             return True
         except OSError:
             return False
@@ -494,7 +505,7 @@ def _jump_explorer(path: str, hwnd: int = None) -> bool:
     if explorer_nav.is_explorer(hwnd) and explorer_nav.navigate(hwnd, path):
         return True
     try:
-        os.startfile(path)
+        _startfile(path)
         return True
     except OSError as e:
         # 削除済みのフォルダを登録したままだとここへ来る。Qtのスロット内で例外を投げ切ると

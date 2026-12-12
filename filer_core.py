@@ -638,7 +638,7 @@ def collect_flat(root: str, show_hidden: bool = True, show_system: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -776,7 +776,7 @@ def collect_name_search(root: str, match, show_hidden: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1004,7 +1004,7 @@ def grep_files(root: str, needle: str, case_sensitive: bool = False,
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = getattr(st, "st_file_attributes", 0)
+            attrs = walk_attrs(st)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1715,7 +1715,7 @@ def _tree_children(folder: str, show_hidden: bool, show_system: bool, scandir=os
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = getattr(st, "st_file_attributes", 0)
+            attrs = walk_attrs(st)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1857,6 +1857,18 @@ def round_to_cluster(size: int, cluster) -> int:
     if not cluster or cluster <= 0:
         return size
     return -(-size // cluster) * cluster
+
+
+def walk_attrs(st) -> int:
+    """フォルダをたどる処理(フラット表示・文字列検索・集計など)用のファイル属性。
+
+    Windows は st_file_attributes そのまま。Mac など無い環境では、フォルダだけ
+    FILE_ATTRIBUTE_DIRECTORY を立てる(無いと 0 になり、サブフォルダの中へ潜れない)。
+    シンボリックリンクは stat(follow_symlinks=False) でフォルダと見えないので、中へは潜らない。"""
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        return attrs
+    return stat.FILE_ATTRIBUTE_DIRECTORY if stat.S_ISDIR(st.st_mode) else 0
 
 
 def _is_link_stat(st) -> bool:
@@ -2816,7 +2828,10 @@ def find_winmerge(setting=None, environ=None, exists=os.path.isfile, registry=No
 
 def registry_winmerge_paths() -> list:
     """レジストリの App Paths に登録された WinMergeU.exe(HKLM, HKCU の順)。"""
-    import winreg
+    try:
+        import winreg
+    except ImportError:  # Mac など Windows 以外にはレジストリが無い
+        return []
 
     paths = []
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
@@ -3598,7 +3613,7 @@ def collect_photos(root: str, show_hidden: bool = True, show_system: bool = True
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:

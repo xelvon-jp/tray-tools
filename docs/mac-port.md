@@ -53,5 +53,40 @@ Windows 側の確認結果は main に別のコミットで足す。
 - Mac では既存の `tests/test_filer.py` の多くが Windows 前提(`C:\\` のパス・WinDLL・comtypes)で
   落ちる。Mac 用のテストの分け方は今後決める。
 
+#### 2026-12-13 ブランチ `mac-port/filer`: 「開く」まわりと F7 を Mac で動くように
+- `filer_shell_mac.py` に追加: `open_path`(os.startfile の代わり。`open` コマンド。失敗は OSError)、
+  `reveal_folder`(F10・フォルダを開く)、`open_terminal_at`(F9)、`reveal_in_finder`・`show_info`・
+  `quick_look`(F7 とプロパティの代わり)。
+- `filer.py`: `os.startfile(` 6 か所を `_os_startfile()` に置き換え。**Windows では `os.startfile` を
+  呼ぶたびに引いて渡すだけ**(テストが差し替えても効く)。Mac だけ `filer_shell.open_path`。
+  F9(`_open_shell_at`)・F10(`cmd_open_explorer`)・フォルダを開く受け皿(`explorer.exe`)・
+  F7(`spawn_context_menu`)・プロパティ(`spawn_properties`)の先頭に `sys.platform == "darwin"` の
+  分岐を足した(Windows の経路は変えていない)。改行は CRLF のまま。
+- F7 は Finder のメニューそのものを出せないので、QMenu で「開く／Finder で表示／情報を見る／クイックルック」だけ。
+- Mac 画面なし(offscreen)で確認: コピー・移動・同名(上書き/「〜のコピー」/失敗コード)・日本語名・
+  ごみ箱・完全削除・存在しない元・自分の中へのコピー(失敗コード)・ドライブ一覧・容量・ラベル。
+  `filer_shell` の名前は filer_shell.py と過不足なくそろっている(Mac 側に欠けなし)。
+- `filer_everything.py`: Mac では es.exe の代わりに Spotlight の `mdfind` で探す(Shift+F)。
+  Windows の経路は `sys.platform == "darwin"` の分岐の外で、変えていない。Spotlight は先頭が `-` の語を
+  照合できないので、その語は記号を落として探し、結果を名前に語全体を含むものだけに絞る。
+  Spotlight の索引に無い場所(一時フォルダ・索引から外したフォルダ)は見つからない。
+- `launcher.py`: `os.startfile` を `_startfile()` に(J の窓でブックマークを開く)。Windows は同じ呼び方。
+- `filer.py`: `DEFAULT_EDITOR` は Mac では `/usr/bin/open`(F4 は関連付けのアプリで開く)。
+- テスト: `tests/test_filer_mac.py` を新設(Mac でだけ動く。Windows では何もせず終わる)。
+  既存の `tests/test_filer.py` / `test_launcher.py` は Mac では動かさない
+  (Windows 前提で落ちる。test_launcher は `os.startfile` を差し替えるだけなので Mac では本物の open が走る)。
+- `filer_core.py`: **Mac の不具合を1件直した**。Mac には `st_file_attributes` が無く、フォルダをたどる処理
+  (文字列検索 G・フラット表示・集計など5か所)がサブフォルダへ潜れなかった。`walk_attrs(st)` を足し、
+  Windows は今までどおり `st_file_attributes`、無い環境ではフォルダだけ DIRECTORY を立てる。
+  `registry_winmerge_paths` は winreg が無ければ空を返す(Mac で比較を押しても落ちない)。
+- `filer.py`: 窓の1行目のパスの区切りを Mac は `/`(Windows は `\\` のまま)。字の既定は Mac は Menlo。
+  下のファンクションキーの表示は Mac では「Terminal」「Finder」。
+- Mac での `tests/test_filer.py`: 232 件中 151 件が通り、**66 件は Windows 前提で落ちる**(C:\\ のパス・
+  WinDLL・es.exe・COM)ので `MAC_SKIP` に入れて Mac では省く(Windows では何も省かない)。
+  3 件(test_edit_confirms_images・test_window_e_key_opens_eddy・test_window_zip_create)はタイムアウトで
+  原因未確認。入れ直した依存: Pillow・numpy・cryptography・py7zr・pyzipper(Mac の venv)。
+- 未移植で残る Windows 専用: `filer_contextmenu.py`(COM。「Box.com で開く」も)、WinMerge 探し(winreg)、
+  `command_launcher.py` の実行、DEFAULT_SHELL(powershell.exe。Mac の F9 は Terminal を開くので影響なし)。
+
 ### Windows 側（pull してテストした結果）
 （まだありません）

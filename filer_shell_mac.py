@@ -418,3 +418,140 @@ def bring_app_to_front() -> None:
             app.activateIgnoringOtherApps_(True)
     except Exception:  # noqa: BLE001  前面に出せなくても窓は使える
         pass
+
+
+# ---------------------------------------------------------------
+# 字の大きさを Windows と同じ見た目にする
+# ---------------------------------------------------------------
+# Qt は Windows では 1pt = 96/72 px、Mac では 1pt = 1px(72dpi)で描くので、同じ
+# setPointSize(10) でも Mac では 3/4 の大きさになる。あっふのコード・settings.json の
+# 字の大きさは「Windows の pt」のまま扱い、Qt に渡す/受け取るところだけ換算する。
+# Python から呼ぶ QFont の pt の口だけを差し替えるので、Qt 内部の値は換算後のもの。
+# (QT_FONT_DPI は Mac では効かなかった。2026-12-12 実測)
+WINDOWS_PT_SCALE = 96 / 72
+
+
+def scale_fonts_like_windows(factor: float = WINDOWS_PT_SCALE) -> None:
+    from PySide6.QtGui import QFont  # noqa: PLC0415
+
+    if getattr(QFont, "_traytools_pt_scale", None):
+        return
+    orig_set = QFont.setPointSizeF
+    orig_get = QFont.pointSizeF
+
+    def set_point_size_f(self, size):
+        orig_set(self, float(size) * factor)
+
+    def set_point_size(self, size):
+        orig_set(self, float(size) * factor)
+
+    def point_size_f(self):
+        value = orig_get(self)
+        return value / factor if value > 0 else value
+
+    def point_size(self):
+        value = orig_get(self)
+        return int(round(value / factor)) if value > 0 else -1
+
+    QFont.setPointSizeF = set_point_size_f
+    QFont.setPointSize = set_point_size
+    QFont.pointSizeF = point_size_f
+    QFont.pointSize = point_size
+    QFont._traytools_pt_scale = factor
+
+
+# ---------------------------------------------------------------
+# 窓の地と仕切りを Windows と同じ色にする
+# ---------------------------------------------------------------
+# あっふは左右の窓とメッセージ窓を QSplitter の 4px の隙間で区切り、窓の周りにも 4px の
+# 余白を取っている。Windows ではそこが窓の地の色(明るい灰色)で塗られて仕切り線に見えるが、
+# Mac(特にダークモード)では暗い灰色になり、一覧の濃紺と見分けが付かない。
+WINDOWS_FACE_COLOR = "#f0f0f0"
+
+
+def apply_windows_chrome(window, color: str = WINDOWS_FACE_COLOR) -> None:
+    from PySide6.QtGui import QColor, QPalette  # noqa: PLC0415
+    from PySide6.QtWidgets import QSplitter  # noqa: PLC0415
+
+    palette = window.palette()
+    palette.setColor(QPalette.Window, QColor(color))
+    window.setPalette(palette)
+    window.setAutoFillBackground(True)
+    for splitter in window.findChildren(QSplitter):
+        splitter.setStyleSheet(
+            splitter.styleSheet() + f" QSplitter::handle {{ background-color: {color}; }}")
+
+
+# ---------------------------------------------------------------
+# 「開く」まわり(Windows の os.startfile・explorer.exe・新しいコンソール窓の代わり)
+# ---------------------------------------------------------------
+def open_path(target: str) -> None:
+    """os.startfile(target) の Mac 版。関連付けのアプリ(フォルダなら Finder)で開く。URL も可。
+    開けなければ OSError(os.startfile と同じ。呼ぶ側は OSError だけ受ければよい)。"""
+    try:
+        result = subprocess.run(["open", str(target)], capture_output=True, timeout=10)
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from e
+    if result.returncode != 0:
+        message = result.stderr.decode("utf-8", "replace").strip() or f"open の終了コード {result.returncode}"
+        raise OSError(message)
+
+
+def reveal_folder(folder: str) -> None:
+    """F10 などの「エクスプローラで開く」。Mac では Finder でそのフォルダを開く。"""
+    open_path(folder)
+
+
+def open_terminal_at(folder: str) -> None:
+    """F9 の「作業フォルダでシェルを新しい窓で開く」。Mac では Terminal でそのフォルダを開く。"""
+    try:
+        result = subprocess.run(["open", "-a", "Terminal", str(folder)],
+                                capture_output=True, timeout=10)
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from e
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "Terminal を開けません")
+
+
+# ---------------------------------------------------------------
+# F7(右クリックメニュー)・プロパティの代わり
+# ---------------------------------------------------------------
+# Finder のメニューそのものは外から出せないので、よく使う項目だけを filer.py 側の QMenu で出す。
+def reveal_in_finder(paths) -> None:
+    """Finder でその項目を選んだ状態で見せる(open -R)。"""
+    paths = [str(p) for p in paths]
+    if not paths:
+        return
+    try:
+        result = subprocess.run(["open", "-R", *paths], capture_output=True, timeout=10)
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from e
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "Finder で表示できません")
+
+
+def show_info(paths) -> None:
+    """Finder の「情報を見る」窓(Windows のプロパティ相当)。"""
+    paths = [str(p) for p in paths]
+    if not paths:
+        return
+    lines = ['tell application "Finder"', "activate"]
+    for p in paths[:10]:
+        escaped = p.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'open information window of (POSIX file "{escaped}" as alias)')
+    lines.append("end tell")
+    try:
+        result = subprocess.run(["osascript", "-e", "\n".join(lines)], capture_output=True, timeout=15)
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from e
+    if result.returncode != 0:
+        raise OSError(result.stderr.decode("utf-8", "replace").strip() or "情報を見られません")
+
+
+def quick_look(paths) -> None:
+    """クイックルック(スペースキーで出る窓)。窓が閉じるまで待たないよう別プロセスで起こす。"""
+    paths = [str(p) for p in paths]
+    if not paths:
+        return
+    subprocess.Popen(["qlmanage", "-p", *paths], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True)

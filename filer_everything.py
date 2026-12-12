@@ -24,12 +24,14 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
 import filer_core as core
 
 ES_TOOL_NAME = "es"            # settings.json の filer.tools で場所を指定するときの名前
+MDFIND = "/usr/bin/mdfind"     # Mac の検索(Spotlight)。es.exe の代わり
 ES_LIMIT = 1000                # 結果の上限(超えたら打ち切って知らせる)
 ES_TIMEOUT = 10.0              # es.exe の応答を待つ秒数
 ERROR_NOT_RUNNING = 8          # es.exe の終了コード: Everything が起動していない(IPC が無い)
@@ -83,6 +85,8 @@ def find_es(resolver, environ=None, exists=os.path.isfile):
         spec = None
     if spec:
         return list(spec[0])
+    if sys.platform == "darwin":  # Mac は Spotlight(mdfind)が Everything の代わり(docs/mac-port.md)
+        return [MDFIND] if exists(MDFIND) else None
     for path in default_locations(environ):
         try:
             if exists(path):
@@ -181,6 +185,8 @@ def run_search(es_argv, query: str, root=None, limit: int = ES_LIMIT,
     words = split_query(query)
     if not words:
         return EsResult("error", message="検索語が空です")
+    if sys.platform == "darwin":
+        return _run_mdfind(es_argv, words, root, limit, timeout, cancel, popen)
     fd, out_path = tempfile.mkstemp(prefix="affx_es_", suffix=".txt", dir=temp_dir)
     os.close(fd)
     try:
@@ -262,3 +268,57 @@ def to_entries(paths, root=None, stat_func=os.stat):
         entries.append(core.Entry(name, is_dir, 0 if is_dir else st.st_size,
                                   st.st_mtime, attrs))
     return entries, missing
+
+
+# ---------------------------------------------------------------
+# Mac: Spotlight(mdfind)で探す
+# ---------------------------------------------------------------
+def mdfind_query(words) -> str:
+    """語を AND でつなぎ、名前に含む(大文字小文字・濃音などを区別しない)という Spotlight の問い合わせにする。"""
+    parts = []
+    for word in words:
+        # Spotlight は「先頭が - の語」を照合できない(*-spec* が 0 件になる)ので、先頭の記号は
+        # 落として探し、あとで名前に語全体を含むものだけに絞る(_run_mdfind)
+        text = word.strip("*").lstrip("-/").replace("\\", "\\\\").replace('"', '\\"')
+        parts.append(f'kMDItemFSName == "*{text}*"cd')
+    return " && ".join(parts)
+
+
+def _run_mdfind(argv, words, root, limit, timeout, cancel, popen) -> EsResult:
+    """run_search の Mac 版。結果は標準出力へ NUL 区切りで出させる(改行を含む名前でも崩れない)。
+    Spotlight の索引に無い場所(索引から外したフォルダなど)は見つからない。"""
+    args = list(argv) + ["-0"]
+    if root:
+        args += ["-onlyin", search_root(root)]
+    args.append(mdfind_query(words))
+    wanted = [w.strip("*").casefold() for w in words]
+    try:
+        proc = popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        return EsResult("error", message=f"mdfind を起動できません（{e}）")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.1)
+            break
+        except subprocess.TimeoutExpired:
+            stopped = None
+            if cancel is not None and cancel.is_set():
+                stopped = EsResult("cancel")
+            elif time.monotonic() > deadline:
+                stopped = EsResult("timeout", message=f"mdfind が {timeout:g}秒で応答しません")
+            if stopped is not None:
+                try:
+                    proc.kill()
+                    proc.communicate(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return stopped
+    if proc.returncode != 0:
+        detail = _decode_console(stderr)
+        return EsResult("error", message="mdfind が失敗しました" + (f"  {detail.splitlines()[0]}" if detail else ""))
+    paths = [p.rstrip("/") or "/" for p in stdout.decode("utf-8", errors="replace").split("\0") if p]
+    paths = [p for p in paths if all(w in os.path.basename(p).casefold() for w in wanted)]
+    if len(paths) > limit:
+        return EsResult("limit", paths[:limit])
+    return EsResult("done", paths)

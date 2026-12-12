@@ -204,9 +204,10 @@ DEFAULT_COLORS = {
 CURSOR_LINE_ACTIVE = 3
 CURSOR_LINE_INACTIVE = 1
 
-DEFAULT_FONT_FAMILIES = ["MS Gothic", "ＭＳ ゴシック", "Consolas"]
+DEFAULT_FONT_FAMILIES = (["Menlo", "Monaco"] if sys.platform == "darwin"  # Mac に MS ゴシックは無いので等幅の Menlo
+                         else ["MS Gothic", "ＭＳ ゴシック", "Consolas"])
 DEFAULT_FONT_SIZE = core.DEFAULT_FONT_SIZE
-DEFAULT_EDITOR = "notepad.exe"
+DEFAULT_EDITOR = "/usr/bin/open" if sys.platform == "darwin" else "notepad.exe"  # Mac は関連付けのアプリで開く
 # F9 で開くシェル。pwsh.exe(PowerShell 7)にしたければ settings の filer.shell で。
 DEFAULT_SHELL = "powershell.exe"
 DEFAULT_LIST_TIMEOUT = 5.0
@@ -249,8 +250,19 @@ _QT_TO_VK = {int(k): v for k, v in {
 }.items()}
 
 
+def _os_startfile(path) -> None:
+    """os.startfile の口。Mac は filer_shell.open_path(open コマンド)、Windows は os.startfile そのまま
+    (テストが os.startfile を差し替えても効くよう、呼ぶたびに引く。docs/mac-port.md)。"""
+    if sys.platform == "darwin":
+        filer_shell.open_path(path)
+        return
+    os.startfile(path)  # noqa: S606
+
+
 def _vk_of(event) -> int:
-    vk = event.nativeVirtualKey()
+    # Mac の nativeVirtualKey() は Mac 独自の番号(↓ が 125 など)で Windows の VK と合わないので使わず、
+    # offscreen と同じ「Qt のキーから VK を引く」経路で決める(docs/mac-port.md)。
+    vk = 0 if sys.platform == "darwin" else event.nativeVirtualKey()
     if vk:
         return vk
     key = int(event.key())
@@ -1214,7 +1226,8 @@ class Pane(QWidget):
         elif self.stash:
             text = f"一時置き場 {self.mask_text}"
         elif self.path:
-            text = self.path if self.path.endswith("\\") else self.path + "\\"
+            sep = "/" if sys.platform == "darwin" else "\\"
+            text = self.path if self.path.endswith(sep) else self.path + sep
             text += f" {self.mask_text}"
         else:
             text = "(読み込み中)"
@@ -4563,7 +4576,7 @@ class FilerWindow(QWidget):
 
     def _startfile(self, path: str, record: bool = True) -> None:
         try:
-            os.startfile(path)
+            _os_startfile(path)
             self.log(f"開く: {path}")
         except OSError as e:
             self.log(f"開けません: {path}  ({e})")
@@ -4867,7 +4880,33 @@ class FilerWindow(QWidget):
         return core.to_native_point(point.x(), point.y(), origin.x(), origin.y(),
                                     screen.devicePixelRatio())
 
+    def _mac_context_menu(self, paths) -> None:
+        """Mac の F7。Finder のメニューは外から出せないので、よく使う項目だけの小さなメニューを出す。"""
+        view = self.active.view
+        rect = view.visualRect(view.currentIndex())
+        local = rect.bottomLeft() if rect.isValid() else view.viewport().rect().center()
+        menu = QMenu(self)
+        actions = [
+            ("開く", lambda: [filer_shell.open_path(p) for p in paths]),
+            ("Finder で表示", lambda: filer_shell.reveal_in_finder(paths)),
+            ("情報を見る", lambda: filer_shell.show_info(paths)),
+            ("クイックルック", lambda: filer_shell.quick_look(paths)),
+        ]
+        for label, fn in actions:
+            menu.addAction(label).triggered.connect(
+                lambda _checked=False, fn=fn, label=label: self._mac_run(label, fn))
+        menu.popup(view.viewport().mapToGlobal(local))
+
+    def _mac_run(self, label: str, fn) -> None:
+        try:
+            fn()
+        except OSError as e:
+            self.log(f"{label}: できません  ({e})")
+
     def spawn_context_menu(self, paths, x: int, y: int) -> None:
+        if sys.platform == "darwin":
+            self._mac_context_menu(paths)
+            return
         args = core.context_menu_args(paths, x, y, self._hwnd())
         if args is None:
             # マークが多くて引数に載らない。一時 JSON で渡す(子が読んだら消す)。
@@ -4960,6 +4999,13 @@ class FilerWindow(QWidget):
     def _open_shell_at(self, folder) -> None:
         if not folder:
             return
+        if sys.platform == "darwin":
+            try:
+                filer_shell.open_terminal_at(folder)
+                self.log(f"Terminal: {folder}")
+            except OSError as e:
+                self.log(f"Terminal を起動できません  ({e})")
+            return
         try:
             subprocess.Popen([self.shell, "-NoExit"], cwd=folder,
                              creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
@@ -4971,6 +5017,13 @@ class FilerWindow(QWidget):
         """F10: いまのフォルダをエクスプローラで開く。"""
         folder = self._real_folder()
         if not folder:
+            return
+        if sys.platform == "darwin":
+            try:
+                filer_shell.reveal_folder(folder)
+                self.log(f"Finder: {folder}")
+            except OSError as e:
+                self.log(f"Finder を開けません  ({e})")
             return
         try:
             subprocess.Popen(["explorer.exe", os.path.normpath(folder)], close_fds=True)
@@ -5269,6 +5322,9 @@ class FilerWindow(QWidget):
             self.log(f"スライドショーを起動できません  ({e})")
 
     def spawn_properties(self, paths) -> None:
+        if sys.platform == "darwin":
+            self._mac_run("情報を見る", lambda: filer_shell.show_info(paths))
+            return
         """エクスプローラのプロパティ窓。COM が要るので F7 と同じ子プロセスに出させる
         (filer_contextmenu.py --verb properties)。ファイラ本体は COM を読み込まない。"""
         folders = {os.path.normcase(os.path.dirname(os.path.normpath(p))) for p in paths}
@@ -6101,7 +6157,7 @@ class FilerWindow(QWidget):
                 record(data)
                 return None
             if kind == "open":
-                os.startfile(data.get("target") or "")  # noqa: S606
+                _os_startfile(data.get("target") or "")  # noqa: S606
                 record(data)
                 return None
             if kind == "exec":
@@ -6114,7 +6170,7 @@ class FilerWindow(QWidget):
                     if command_launcher.run_exec(command, workdir):
                         record(data)
                 elif action == "open":
-                    os.startfile(payload)  # noqa: S606
+                    _os_startfile(payload)  # noqa: S606
                     record(data)
                 elif action == "jump":
                     self.jump_to(payload)
@@ -6131,12 +6187,12 @@ class FilerWindow(QWidget):
             if kind == "app" or kind == "file":
                 path = data.get("path") or ""
                 if path:
-                    os.startfile(path)  # noqa: S606
+                    _os_startfile(path)  # noqa: S606
                 return None
             if kind == "web":
                 url = data.get("url") or ""
                 if url:
-                    os.startfile(url)  # noqa: S606
+                    _os_startfile(url)  # noqa: S606
                 return None
             if kind == "builtin":
                 return builtin(data.get("id"))
@@ -6153,7 +6209,7 @@ class FilerWindow(QWidget):
                 return True
             if builtin_id == "config":
                 if self.settings_path:
-                    os.startfile(self.settings_path)  # noqa: S606
+                    _os_startfile(self.settings_path)  # noqa: S606
                 return None
             if builtin_id == "reload":
                 current = (settings_module.load_settings(self.settings_path)
@@ -6432,6 +6488,12 @@ class FilerWindow(QWidget):
                     "filer")
                 self.log("フォルダを開く: エクスプローラが開いていないので、新規窓で開きます")
         # explorer_new、および explorer / explorer_tab で届かなかったときの受け皿
+        if sys.platform == "darwin":
+            try:
+                filer_shell.reveal_folder(path)
+            except OSError as e:
+                self.log(f"フォルダを開けません: {path}  ({e})")
+            return
         try:
             subprocess.Popen(["explorer.exe", os.path.normpath(path)],
                              close_fds=True)
@@ -10181,6 +10243,9 @@ def main() -> int:
     # 起動時に先読みする方式は起動時にちらつくうえ、メモリも常駐するので採らなかった)。
     os.environ.setdefault("QT_WIDGETS_RHI", "1")
     app = QApplication(sys.argv)
+    if sys.platform == "darwin":
+        core.COMMAND_SHORT_NAMES.update({"open_shell": "Terminal", "open_explorer": "Finder"})
+        filer_shell.scale_fonts_like_windows()  # 字を Windows と同じ大きさに(docs/mac-port.md)
     # 窓とタスクバーのアイコン(本家 AfxW 風のドット明朝。affx_icon が持つ)。
     app.setWindowIcon(affx_icon.qicon())
     start_path = _startup_path(sys.argv[1:])
@@ -10198,6 +10263,8 @@ def main() -> int:
     try:
         app_settings = settings_module.load_settings()
         window = FilerWindow(app_settings, str(settings_module.SETTINGS_PATH))
+        if sys.platform == "darwin":
+            filer_shell.apply_windows_chrome(window)  # 仕切りを Windows と同じ色に(docs/mac-port.md)
         window.listen()
         if window._start_maximized:
             window.showMaximized()

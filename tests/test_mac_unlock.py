@@ -115,6 +115,26 @@ def test_adopt_after_restart():
                 second.stop()
 
 
+def test_viewer_available():
+    with tempfile.TemporaryDirectory() as td:
+        cfg = {"viewer_dir": td}
+        assert not mac_unlock.viewer_available(cfg)          # どちらも無い
+        (Path(td) / "unlock_server.py").write_text("", encoding="utf-8")
+        assert not mac_unlock.viewer_available(cfg)          # main.py が無い
+        (Path(td) / "main.py").write_text("", encoding="utf-8")
+        assert mac_unlock.viewer_available(cfg)
+    assert not mac_unlock.viewer_available({"viewer_dir": ""})
+    assert not mac_unlock.viewer_available({})
+
+
+def test_launch_viewer_refuses_without_script():
+    ok, _ = mac_unlock.launch_viewer("", "pythonw")
+    assert not ok
+    with tempfile.TemporaryDirectory() as td:
+        ok, _ = mac_unlock.launch_viewer(td, "pythonw")
+        assert not ok
+
+
 def test_start_refuses_when_port_busy():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))

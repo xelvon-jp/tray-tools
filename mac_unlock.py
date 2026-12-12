@@ -121,6 +121,62 @@ def _resolve_python(python: str) -> str:
     return str(sibling) if sibling.exists() else python
 
 
+VIEWER_SCRIPT = "main.py"
+
+
+def _script_pids(script_path) -> list:
+    """コマンドラインの引数に script_path があるプロセスの pid(psutil が無ければ空)。"""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    target = os.path.normcase(os.path.abspath(str(script_path)))
+    pids = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            args = proc.info.get("cmdline") or []
+        except (psutil.Error, OSError):
+            continue
+        for a in args[1:4]:
+            try:
+                if os.path.normcase(os.path.abspath(a)) == target:
+                    pids.append(proc.info["pid"])
+                    break
+            except (ValueError, OSError):
+                continue
+    return pids
+
+
+def viewer_available(cfg) -> bool:
+    """Mac Viewer のメニューを出すか。解除サーバーと同じ条件に加えて main.py が実在すること。"""
+    if not should_show_menu(cfg):
+        return False
+    return (Path(cfg["viewer_dir"].strip()) / VIEWER_SCRIPT).is_file()
+
+
+def launch_viewer(viewer_dir: str, python: str = "pythonw") -> tuple:
+    """(起動したか, 説明)。既に動いていれば起動しない。"""
+    script = Path(viewer_dir or "") / VIEWER_SCRIPT
+    if not viewer_dir or not script.is_file():
+        return False, f"{VIEWER_SCRIPT} が見つかりません"
+    if _script_pids(script):
+        return False, "Mac Viewer はもう開いています(タスクバーから選んでください)"
+    try:
+        subprocess.Popen(
+            [_resolve_python(python), str(script)],
+            cwd=str(script.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            close_fds=True,
+        )
+    except OSError as e:
+        return False, f"起動できませんでした: {e}"
+    return True, "起動しました"
+
+
 class MacUnlockServer:
     """unlock_server.py を1つだけ預かる。
 
@@ -148,24 +204,9 @@ class MacUnlockServer:
 
     def server_pids(self) -> list:
         """このサーバー(viewer_dir の unlock_server.py)を動かしているプロセスの pid。"""
-        try:
-            import psutil
-        except ImportError:
-            return [self._proc.pid] if self._proc is not None and self._proc.poll() is None else []
-        target = os.path.normcase(os.path.abspath(str(self.script_path)))
-        pids = []
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            try:
-                args = proc.info.get("cmdline") or []
-            except (psutil.Error, OSError):
-                continue
-            for a in args[1:4]:
-                try:
-                    if os.path.normcase(os.path.abspath(a)) == target:
-                        pids.append(proc.info["pid"])
-                        break
-                except (ValueError, OSError):
-                    continue
+        pids = _script_pids(self.script_path)
+        if not pids and self._proc is not None and self._proc.poll() is None:
+            pids = [self._proc.pid]      # psutil が無いときの受け皿
         return pids
 
     def is_running(self) -> bool:

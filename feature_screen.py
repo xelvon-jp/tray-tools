@@ -575,6 +575,10 @@ class ScreenFeature:
         # 明日の自分へメモ(昨日の自分から今日の自分への手紙)。就業前に書くのが
         # 本命なので、環境2・3(職場PC)でも出す(ブリッジ等の環境ガードには入れない)。
         self.menu.addAction("🌅 明日の自分へメモ", self.open_tomorrow_memo)
+        # Mac Viewer(別プロジェクト mac_viewer の main.py)。Mac 解除サーバーと同じく、
+        # settings の mac_unlock.viewer_dir を設定したPCにだけ出す(他のPCではメニューも出さない)。
+        if mac_unlock.viewer_available(self.app_settings.get("mac_unlock", {}) or {}):
+            self.menu.addAction("🖥 Mac Viewer", self.open_mac_viewer)
         # スクリプト実行パネル(script_runner.py)。ダウンロードフォルダに
         # 届いたスクリプトをチェックして F5 で実行し、結果をクリップボード
         # へ入れる。窓は常駐とは別のプロセス(script_runner_launch)。
@@ -2785,6 +2789,13 @@ class ScreenFeature:
             "running": "状態: 動作中",
             "port_busy": f"状態: ポート {self._mac_unlock.port} を別のプロセスが使用中",
         }.get(state, "状態: 停止中"))
+
+    def open_mac_viewer(self) -> None:
+        """Mac Viewer を開く。既に開いていれば二重に開かず知らせるだけ(前面化はしない)。"""
+        cfg = self.app_settings.get("mac_unlock", {}) or {}
+        ok, detail = mac_unlock.launch_viewer(cfg.get("viewer_dir", ""), cfg.get("python") or "pythonw")
+        if not ok:
+            self._notify("Mac Viewer", detail)
 
     def _copy_mac_unlock_urls(self) -> None:
         urls = mac_unlock.server_urls(self._mac_unlock.port)

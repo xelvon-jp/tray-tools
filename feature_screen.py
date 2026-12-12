@@ -2748,6 +2748,8 @@ class ScreenFeature:
     # Mac 解除サーバー(mac_unlock.py)
     # ---------------------------------------------------------------
     def _start_mac_unlock(self) -> None:
+        if self._mac_unlock.is_running():     # 前の tray-tools が起動したものを引き継ぐ
+            return
         ok, detail = self._mac_unlock.start()
         if not ok:
             print(f"[mac-unlock] {detail}", file=sys.stderr)
@@ -2781,7 +2783,7 @@ class ScreenFeature:
         self._mac_unlock_toggle.setChecked(enabled)
         self._mac_unlock_state_action.setText({
             "running": "状態: 動作中",
-            "port_busy": f"状態: ポート {self._mac_unlock.port} 使用中(別プロセス)",
+            "port_busy": f"状態: ポート {self._mac_unlock.port} を別のプロセスが使用中",
         }.get(state, "状態: 停止中"))
 
     def _copy_mac_unlock_urls(self) -> None:
@@ -3992,12 +3994,8 @@ class ScreenFeature:
         # プロセスが1つ居座る。ここで店じまいを頼む(呼べずに落ちた場合の受け皿は
         # 待機役側にもある。capture_process._WarmHost._check_parent 参照)。
         self._prewarm_timer.stop()
-        # Mac 解除サーバーは自分が起動した子だけ止める(設定の enabled は変えない)。
-        if getattr(self, "_mac_unlock", None) is not None:
-            try:
-                self._mac_unlock.stop()
-            except Exception as e:  # noqa: BLE001
-                print(f"[mac-unlock] 終了処理に失敗: {e}", file=sys.stderr)
+        # Mac 解除サーバーは止めない。止めると解除に使った画面共有の接続が切れて Mac が
+        # ロックし直す(12/12 実機)。次に起動した tray-tools が引き継ぐ(mac_unlock.py 参照)。
         try:
             capture_process.shutdown_warm()
         except OSError as e:

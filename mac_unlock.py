@@ -122,7 +122,13 @@ def _resolve_python(python: str) -> str:
 
 
 class MacUnlockServer:
-    """unlock_server.py を子プロセスとして1つだけ預かる。止めるのは自分が起動したものだけ。"""
+    """unlock_server.py を1つだけ預かる。
+
+    tray-tools を再起動・終了しても止めない(止めると解除に使った画面共有の接続が切れて、
+    Mac がロックし直すため)。起動した tray-tools は、動いているサーバーをプロセスの
+    コマンドライン(viewer_dir の unlock_server.py)で見つけて引き継ぐ。止めるのはメニューの
+    「動かす」をオフにしたときだけで、止める対象もこの unlock_server.py のプロセスに限る。
+    """
 
     def __init__(self, viewer_dir: str, python: str = "pythonw",
                  port: int = DEFAULT_PORT, script: str = SERVER_SCRIPT):
@@ -136,12 +142,40 @@ class MacUnlockServer:
     def log_path(self) -> Path:
         return self.viewer_dir / LOG_RELPATH
 
+    @property
+    def script_path(self) -> Path:
+        return self.viewer_dir / self.script
+
+    def server_pids(self) -> list:
+        """このサーバー(viewer_dir の unlock_server.py)を動かしているプロセスの pid。"""
+        try:
+            import psutil
+        except ImportError:
+            return [self._proc.pid] if self._proc is not None and self._proc.poll() is None else []
+        target = os.path.normcase(os.path.abspath(str(self.script_path)))
+        pids = []
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                args = proc.info.get("cmdline") or []
+            except (psutil.Error, OSError):
+                continue
+            for a in args[1:4]:
+                try:
+                    if os.path.normcase(os.path.abspath(a)) == target:
+                        pids.append(proc.info["pid"])
+                        break
+                except (ValueError, OSError):
+                    continue
+        return pids
+
     def is_running(self) -> bool:
-        """自分が起動した子がまだ生きているか。"""
-        return self._proc is not None and self._proc.poll() is None
+        """このサーバーが動いているか(自分が起動したものでも、前の tray-tools が起動したものでも)。"""
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        return bool(self.server_pids())
 
     def state(self) -> str:
-        """"running"(自分の子が動作中) / "stopped" / "port_busy"(自分の子ではないものが使用中)。"""
+        """"running" / "stopped" / "port_busy"(このサーバーではないものがポートを使用中)。"""
         if self.is_running():
             return "running"
         if port_in_use(self.port):
@@ -149,48 +183,65 @@ class MacUnlockServer:
         return "stopped"
 
     def start(self) -> tuple:
-        """(起動したか, 説明)。既に動かしている/ポートが他で使用中なら起動しない。"""
+        """(起動したか, 説明)。既に動いている/ポートが他で使用中なら起動しない。"""
         if self.is_running():
             return False, "すでに動いています"
         if port_in_use(self.port):
-            return False, f"ポート {self.port} を別のプロセスが使用中です(旧サーバーを止めてください)"
-        script = self.viewer_dir / self.script
-        if not script.is_file():
+            return False, f"ポート {self.port} を別のプロセスが使用中です"
+        if not self.script_path.is_file():
             return False, f"{self.script} が見つかりません"
-        try:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            with open(self.log_path, "ab") as log:
-                self._proc = subprocess.Popen(
-                    [_resolve_python(self.python), str(script), "--port", str(self.port)],
-                    cwd=str(self.viewer_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=log,
-                    env=env,
-                    creationflags=flags,
-                )
-        except OSError as e:
-            self._proc = None
-            return False, f"起動できませんでした: {e}"
-        return True, "起動しました"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        base = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        breakaway = 0x01000000     # CREATE_BREAKAWAY_FROM_JOB: 親がジョブに入っていても道連れにしない
+        last_error = None
+        for flags in (base | breakaway, base):          # ジョブが離脱を許さなければ付けずに起動
+            try:
+                with open(self.log_path, "ab") as log:
+                    self._proc = subprocess.Popen(
+                        [_resolve_python(self.python), str(self.script_path), "--port", str(self.port)],
+                        cwd=str(self.viewer_dir),
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                        env=env,
+                        creationflags=flags,
+                        close_fds=True,
+                    )
+                return True, "起動しました"
+            except OSError as e:
+                last_error = e
+                self._proc = None
+        return False, f"起動できませんでした: {last_error}"
 
     def stop(self, timeout: float = 3.0) -> bool:
-        """自分が起動した子だけを止める。止めたら True。"""
+        """このサーバーのプロセスだけを止める(引き継いだものも含む)。止めたら True。"""
+        stopped = False
         proc, self._proc = self._proc, None
-        if proc is None or proc.poll() is not None:
-            return False
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                pass
-        return True
+                proc.kill()
+            stopped = True
+        try:
+            import psutil
+        except ImportError:
+            return stopped
+        for pid in self.server_pids():
+            try:
+                p = psutil.Process(pid)
+                p.terminate()
+                try:
+                    p.wait(timeout=timeout)
+                except psutil.TimeoutExpired:
+                    p.kill()
+                stopped = True
+            except psutil.Error:
+                continue
+        return stopped
 
     def open_log(self) -> bool:
         if not self.log_path.is_file():

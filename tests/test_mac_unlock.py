@@ -92,6 +92,29 @@ def test_start_stop_with_dummy_server():
             srv.stop()
 
 
+def test_adopt_after_restart():
+    """tray-tools を再起動したつもりで、別のインスタンスが動いているサーバーを引き継いで止められる。"""
+    port = _free_port()
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "unlock_server.py").write_text(DUMMY, encoding="utf-8")
+        first = mac_unlock.MacUnlockServer(td, python=sys.executable, port=port)
+        second = None
+        try:
+            ok, _ = first.start()
+            assert ok and _wait(lambda: mac_unlock.port_in_use(port))
+            second = mac_unlock.MacUnlockServer(td, python=sys.executable, port=port)
+            assert second.is_running() and second.state() == "running"
+            ok2, _ = second.start()       # 引き継いだものがあるので起動しない
+            assert not ok2
+            assert second.stop() is True
+            assert _wait(lambda: not mac_unlock.port_in_use(port))
+            assert not first.is_running()
+        finally:
+            first.stop()
+            if second is not None:
+                second.stop()
+
+
 def test_start_refuses_when_port_busy():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))

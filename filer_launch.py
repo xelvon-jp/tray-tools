@@ -12,6 +12,7 @@
 # 起こし方は bg_remove_launch.spawn() と同じ(pythonw.exe + DETACHED_PROCESS)。本体を
 # 再起動しても開いているファイラが道連れにならない。
 import ctypes
+import os
 import subprocess
 import time
 from ctypes import wintypes
@@ -140,11 +141,11 @@ def spawn(path=None) -> int:
     argv = [pythonw_executable(), str(SCRIPT_PATH)]
     if path:
         argv.append(str(path))
-    proc = subprocess.Popen(
-        argv,
-        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-        close_fds=True,
-    )
+    if os.name == "nt":
+        detach = {"creationflags": DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP}
+    else:  # Mac の Popen は creationflags を受けない。親が終わっても生きるよう別セッションで起こす
+        detach = {"start_new_session": True}
+    proc = subprocess.Popen(argv, close_fds=True, **detach)
     return proc.pid
 
 

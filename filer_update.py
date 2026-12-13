@@ -220,7 +220,8 @@ def run_git(args, cwd=REPO_DIR, timeout=LOCAL_TIMEOUT):
     try:
         proc = subprocess.run(
             ["git"] + list(args), cwd=str(cwd), capture_output=True, timeout=timeout,
-            env=env, stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+            env=env, stdin=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)  # Mac の Popen は creationflags を受けない
     except FileNotFoundError as e:
         raise GitError("git が見つかりません（PATH に git がありません）") from e
     except subprocess.TimeoutExpired as e:

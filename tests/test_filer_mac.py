@@ -217,6 +217,32 @@ def test_real_ctrl_key_acts_as_ctrl():
             w.deleteLater()
 
 
+def test_update_restart_pieces_work_on_mac():
+    """Shift+F5(更新して再起動)の部品が Mac でも落ちない。以前は subprocess の creationflags が
+    Mac で ValueError になり、git の確認も後継の起動もできなかった。"""
+    import filer_launch
+    import filer_update
+    code, out, _err = filer_update.run_git(["rev-parse", "--short", "HEAD"])
+    assert code == 0 and out.strip(), (code, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        mark = Path(tmp, "ran.txt")
+        script = Path(tmp, "child.py")
+        script.write_text(f"open({str(mark)!r}, 'w').write('ok')", encoding="utf-8")
+        saved = filer_launch.SCRIPT_PATH
+        filer_launch.SCRIPT_PATH = script
+        try:
+            pid = filer_launch.spawn()
+        finally:
+            filer_launch.SCRIPT_PATH = saved
+        assert pid > 0
+        import time
+        for _ in range(50):
+            if mark.exists():
+                break
+            time.sleep(0.1)
+        assert mark.read_text() == "ok"
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

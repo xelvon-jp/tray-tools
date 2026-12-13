@@ -103,6 +103,10 @@ Windows 側の確認結果は main に別のコミットで足す。
   `filer.py` の `_event_mods()` が、Mac では Meta(実 Ctrl)を Ctrl に畳む(handle_key・サーチ中のキー・Fキー段の表示)。Cmd+○ も従来どおり効く。
   実機で実 Ctrl+G(頭文字ジャンプ)が動くことを確認。`tests/test_filer_mac.py` に1件。あっふ本体の窓だけ(EDDy・別窓は未対応)。
   macOS が先に取る組み合わせ(Ctrl+←/→/↑ の Mission Control、Ctrl+Space の入力ソース切替など)はアプリに届かないので効かない可能性あり(未確認)。
+- **Shift+F5(更新して再起動)が Mac で落ちていた**のを直した: `subprocess` の `creationflags` は Mac では ValueError になるため、
+  `filer_update.run_git`(git の確認・取り込み)と `filer_launch.spawn`(再起動の後継を起こす)が動かなかった。
+  Windows だけ creationflags を付け、Mac は `start_new_session=True` で起こす。`tests/test_filer_mac.py` に1件。
+  実機で Shift+F5 を押す確認はまだ(画面の確認窓と再起動の見た目)。
 
 ### Windows 側（pull してテストした結果）
 （まだありません）

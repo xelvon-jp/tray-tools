@@ -177,6 +177,10 @@ def set_ime_open(hwnd: int, opened: bool) -> bool:
 
     windll.imm32 の共有の関数オブジェクトに型を書き込むと、他のモジュールの呼び方と
     ぶつかりうるので、専用の WinDLL を作ってそちらに型を付ける。"""
+    if sys.platform == "darwin":  # Mac は入力ソースを ABC(英数)へ。戻すのは閉じるとき(docs/mac-port.md)
+        import filer_shell_mac  # noqa: PLC0415
+
+        return filer_shell_mac.ime_off() if not opened else filer_shell_mac.ime_restore()
     if sys.platform != "win32" or not hwnd:
         return False
     from ctypes import wintypes
@@ -724,6 +728,8 @@ class PickerWindow(QWidget):
 
     def closeEvent(self, event):
         super().closeEvent(event)
+        if self._ime_off and sys.platform == "darwin":
+            set_ime_open(0, True)   # 開くときに英数へ切ったので、前の入力方式へ戻す(Mac は全アプリ共通のため)
         # close() は複数の経路(Esc・決定後・呼び出し側)から呼ばれる。closed を受けた側が
         # また close() することもあるので、通知は1回だけに絞る。
         if not self._closed_emitted:

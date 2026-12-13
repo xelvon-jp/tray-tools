@@ -110,6 +110,10 @@ Windows 側の確認結果は main に別のコミットで足す。
 - **確認窓の ← → ↑ ↓ でボタンを移れるようにした**(Mac の Qt の確認窓は既定では矢印で移れず、マウスが要った。あっふはキーボード中心なので)。
   `filer.py` の `_ArrowButtonsFilter`(Mac だけ)を `confirm`・`ask_overwrite`・`ask_overlap` の QMessageBox に付ける。移った先が既定になり Enter で押せる。
   他の窓(入力窓・設定など)は未対応。macOS の「システム設定 > キーボード > キーボードナビゲーション」を入れると Tab でもボタンへ移れる。
+- **ピッカー(J など)を開くとき IME を切る**(Windows の `ime_off`)を Mac でも: `picker.set_ime_open` の darwin 分岐が
+  `filer_shell_mac.ime_off()`(TIS で入力ソースを ABC へ)を呼び、ピッカーを閉じるとき `ime_restore()` で元へ戻す。
+  Mac の入力ソースは Windows の窓ごとの IME と違い全アプリ共通なので、戻さないと閉じたあとも英数のままになる。
+  CLI からは切替・復帰とも動くことを確認。ピッカーを実機で開いた確認はまだ。`tests/test_filer_mac.py` に1件。
 
 ### Windows 側（pull してテストした結果）
 （まだありません）

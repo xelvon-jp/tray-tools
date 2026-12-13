@@ -283,6 +283,38 @@ def test_confirm_box_moves_buttons_with_arrow_keys():
             w.deleteLater()
 
 
+def test_picker_ime_off_and_restore():
+    """ピッカーを開くとき入力ソースを英数(ABC)にし、閉じたら元へ戻す(Windows の「IME を切る」に当たる)。"""
+    import ctypes
+    import filer_shell_mac as sh
+
+    lib = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    lib.TISCopyCurrentKeyboardInputSource.restype = ctypes.c_void_p
+    lib.TISGetInputSourceProperty.restype = ctypes.c_void_p
+    lib.TISGetInputSourceProperty.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFStringGetCStringPtr.restype = ctypes.c_char_p
+    cf.CFStringGetCStringPtr.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    key = ctypes.c_void_p.in_dll(lib, "kTISPropertyInputSourceID")
+
+    def current():
+        src = lib.TISCopyCurrentKeyboardInputSource()
+        try:
+            return cf.CFStringGetCStringPtr(lib.TISGetInputSourceProperty(src, key), 0x08000100)
+        finally:
+            cf.CFRelease(ctypes.c_void_p(src))
+
+    before = current()
+    try:
+        assert sh.ime_off() is True
+        assert current() == b"com.apple.keylayout.ABC", current()
+        assert sh.ime_off() is True            # 続けて呼んでも、戻し先を ABC で上書きしない
+    finally:
+        sh.ime_restore()
+    assert current() == before, (before, current())
+    assert sh.ime_restore() is False           # 覚えていなければ何もしない
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

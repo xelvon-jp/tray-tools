@@ -555,3 +555,56 @@ def quick_look(paths) -> None:
         return
     subprocess.Popen(["qlmanage", "-p", *paths], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, close_fds=True)
+
+
+# --- 入力方式(IME)。Windows の「IME を切る(無変換)」に当たるのは、Mac では ABC(英数)への切替 ---
+_ime_saved = None  # 切る前の入力ソース(TISInputSourceRef。戻すまで保持する)
+
+
+def _tis():
+    import ctypes  # noqa: PLC0415
+
+    lib = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+    lib.TISCopyCurrentKeyboardInputSource.restype = ctypes.c_void_p
+    lib.TISCopyCurrentASCIICapableKeyboardInputSource.restype = ctypes.c_void_p
+    lib.TISSelectInputSource.argtypes = [ctypes.c_void_p]
+    lib.TISSelectInputSource.restype = ctypes.c_int32
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    return lib, cf
+
+
+def ime_off() -> bool:
+    """入力ソースを英数(ABC)にする。切る前のものを覚えておき、ime_restore() で戻す。
+    Mac の入力ソースは Windows の窓ごとの IME と違い全アプリ共通なので、戻さないと
+    閉じたあとも英数のままになる。覚えるのは最初の1回だけ(連続で呼ばれても上書きしない)。"""
+    global _ime_saved
+    try:
+        lib, cf = _tis()
+        ascii_src = lib.TISCopyCurrentASCIICapableKeyboardInputSource()
+        if not ascii_src:
+            return False
+        try:
+            if _ime_saved is None:
+                _ime_saved = lib.TISCopyCurrentKeyboardInputSource()
+            return lib.TISSelectInputSource(ascii_src) == 0
+        finally:
+            cf.CFRelease(ascii_src)
+    except Exception:  # noqa: BLE001  入力方式を切れなくても使える
+        return False
+
+
+def ime_restore() -> bool:
+    """ime_off() の前の入力ソースへ戻す。覚えていなければ何もしない。"""
+    global _ime_saved
+    saved, _ime_saved = _ime_saved, None
+    if not saved:
+        return False
+    try:
+        lib, cf = _tis()
+        try:
+            return lib.TISSelectInputSource(saved) == 0
+        finally:
+            cf.CFRelease(saved)
+    except Exception:  # noqa: BLE001
+        return False

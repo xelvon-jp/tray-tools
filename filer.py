@@ -259,6 +259,16 @@ def _os_startfile(path) -> None:
     os.startfile(path)  # noqa: S606
 
 
+def _event_mods(event):
+    """キーイベントの修飾。Mac では実 Ctrl キー(Qt では Meta)も Ctrl として扱う
+    (Windows 配列のキーボードの Ctrl の位置・CapsLock を Ctrl にした使い方でも、
+    Windows 版と同じに動くように。Cmd は Qt の既定で Ctrl になっている。docs/mac-port.md)。"""
+    mods = event.modifiers()
+    if sys.platform == "darwin" and (mods & Qt.MetaModifier):
+        mods = (mods & ~Qt.MetaModifier) | Qt.ControlModifier
+    return mods
+
+
 def _vk_of(event) -> int:
     # Mac の nativeVirtualKey() は Mac 独自の番号(↓ が 125 など)で Windows の VK と合わないので使わず、
     # offscreen と同じ「Qt のキーから VK を引く」経路で決める(docs/mac-port.md)。
@@ -668,12 +678,12 @@ class FileView(QTableView):
         try:
             kind = event.type()
             if kind in (QEvent.KeyPress, QEvent.KeyRelease) and event.key() in (
-                    Qt.Key_Shift, Qt.Key_Control):
+                    Qt.Key_Shift, Qt.Key_Control) + ((Qt.Key_Meta,) if sys.platform == "darwin" else ()):
                 # Shift / Ctrl を押している間は、Fキー一覧をその修飾付きの割り当てに
                 # 切り替える(あふｗと同じ)。修飾キーそのものの押下・解放では
                 # modifiers() にそのキーが入っていたりいなかったりするので、自分で足し引きする。
                 flag = Qt.ShiftModifier if event.key() == Qt.Key_Shift else Qt.ControlModifier
-                mods = event.modifiers()
+                mods = _event_mods(event)
                 mods = (mods | flag) if kind == QEvent.KeyPress else (mods & ~flag)
                 self.pane.window_.update_fkey_bar(mods)
             if kind == QEvent.KeyPress:
@@ -4149,7 +4159,7 @@ class FilerWindow(QWidget):
     def handle_key(self, pane, event) -> None:
         if pane.side != self.active_side:
             self.activate(pane.side, focus=False)
-        mods = event.modifiers()
+        mods = _event_mods(event)
         if mods & Qt.MetaModifier:
             return  # Win キーとの組み合わせは使わない
         if event.key() == Qt.Key_Escape and self.active.flat_loading:
@@ -4274,7 +4284,7 @@ class FilerWindow(QWidget):
             self._isearch_move()
             return True
         text = event.text()
-        mods = event.modifiers()
+        mods = _event_mods(event)
         if text and text.isprintable() and not (mods & (Qt.ControlModifier | Qt.AltModifier)):
             pane.isearch_text += text
             self._isearch_move()

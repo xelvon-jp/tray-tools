@@ -185,6 +185,38 @@ def test_modifier_name_on_screen_is_cmd():
     assert "Cmd+Enter" in filer_preview.VIEWER_HINT and "Ctrl" not in filer_preview.VIEWER_HINT
 
 
+def test_real_ctrl_key_acts_as_ctrl():
+    """Mac の実 Ctrl(Qt では Meta)も Cmd と同じく Ctrl として効く(MD770 など Windows 配列・CapsLock=Ctrl の使い方用)。"""
+    import filer
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from test_filer import _make_tree, _qapp, _wait
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right)}},
+                              str(settings_path))
+        w.resize(1000, 600)
+        w.show()
+        w.start()
+        _wait(w)
+        try:
+            L = w.left
+            names = []
+            w.cmd_ext_menu = lambda: names.append("ext_menu")
+            for mod in (Qt.ControlModifier, Qt.MetaModifier):   # Cmd と 実 Ctrl のどちらも
+                L.set_cursor(L._row_of("alpha.txt"))
+                QTest.keyClick(L.view, Qt.Key_G, mod)           # Ctrl+G = 頭文字ジャンプ(gamma へ)
+                assert L.cursor_entry().name == "gamma.txt", (mod, L.cursor_entry().name)
+                QTest.keyClick(L.view, Qt.Key_Return, mod)      # Ctrl+Enter = 拡張子別メニュー
+            assert names == ["ext_menu", "ext_menu"], names
+        finally:
+            w.close()
+            w.deleteLater()
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

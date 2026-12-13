@@ -99,7 +99,10 @@ Windows 側の確認結果は main に別のコミットで足す。
   `filer_video.py`・`filer_renemo.py` の `_CTRL`。Windows は従来どおり Ctrl)。`tests/test_filer_mac.py` に1件足した。
 - 残る差(意図どおりなので直さない): F7 は Mac 用の4項目メニュー、F9/F10 は Terminal/Finder、字は Menlo、パス区切りは `/`。
 - 未確認: Cmd+Q(この環境から送れない)、Windows 画面との字の大きさ・行の高さの見比べ。
-- 迷う点: Mac の実 Ctrl も Ctrl として効かせるか(いまは無視)。Ctrl+Space などは macOS が先に取る組み合わせもある。
+- **実 Ctrl も Ctrl として効くようにした**(陽太さんの希望: MD770 など Windows 配列・CapsLock=Ctrl の使い方で Windows 版と同じ手触りに)。
+  `filer.py` の `_event_mods()` が、Mac では Meta(実 Ctrl)を Ctrl に畳む(handle_key・サーチ中のキー・Fキー段の表示)。Cmd+○ も従来どおり効く。
+  実機で実 Ctrl+G(頭文字ジャンプ)が動くことを確認。`tests/test_filer_mac.py` に1件。あっふ本体の窓だけ(EDDy・別窓は未対応)。
+  macOS が先に取る組み合わせ(Ctrl+←/→/↑ の Mission Control、Ctrl+Space の入力ソース切替など)はアプリに届かないので効かない可能性あり(未確認)。
 
 ### Windows 側（pull してテストした結果）
 （まだありません）

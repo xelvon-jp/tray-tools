@@ -36,7 +36,89 @@
 Windows 側の確認結果は main に別のコミットで足す。
 
 ### Mac 側（ブランチ名・変更した差し替え口・Windows に影響しうる点）
-（まだありません）
+#### 2026-12-12 ブランチ `mac-port/filer`: 起動して2画面の一覧が出るところまで
+- 差し替え口: `filer_shell_mac.py` を新設。`filer_shell.py` と同じ名前・同じ戻り値の形で、
+  コピー/移動/削除(shutil、ごみ箱は NSFileManager)・ドライブ一覧(`/` と `/Volumes`)・
+  容量・ラベル・単一起動(flock)・前面化を持つ。
+- `filer.py` / `filer_renemo.py`: `import filer_shell` を「Mac なら `filer_shell_mac as filer_shell`」に。
+  `filer.py` は `acquire_single_instance` / `release_single_instance` / `_ensure_foreground` の
+  先頭に Mac のときだけの分岐を足した(Windows の経路は1行も変えていない)。
+- `filer_core.py`: `normalize_dir` / `is_root` / `drive_root` を Mac のパス(`/`)でも正しくした。
+  **Windows に影響しうる点**: `"\\"` を `os.sep` に置き換えた箇所がある。Windows では
+  `os.sep == "\\"` なので結果は同じはずだが、`test_normalize_and_parent` などで確認してほしい。
+- 改行コード: `filer.py` は実際には CRLF(`git ls-files --eol` で `i/crlf`)。全体の改行を
+  変えないよう、追加行も CRLF で入れた。
+- Mac 実機で未確認: 見た目・キー操作・コピー/移動/ごみ箱。画面なし(offscreen)で、
+  窓が開いて左右の一覧が読めるところまで確認した。
+- Mac では既存の `tests/test_filer.py` の多くが Windows 前提(`C:\\` のパス・WinDLL・comtypes)で
+  落ちる。Mac 用のテストの分け方は今後決める。
+
+#### 2026-12-13 ブランチ `mac-port/filer`: 「開く」まわりと F7 を Mac で動くように
+- `filer_shell_mac.py` に追加: `open_path`(os.startfile の代わり。`open` コマンド。失敗は OSError)、
+  `reveal_folder`(F10・フォルダを開く)、`open_terminal_at`(F9)、`reveal_in_finder`・`show_info`・
+  `quick_look`(F7 とプロパティの代わり)。
+- `filer.py`: `os.startfile(` 6 か所を `_os_startfile()` に置き換え。**Windows では `os.startfile` を
+  呼ぶたびに引いて渡すだけ**(テストが差し替えても効く)。Mac だけ `filer_shell.open_path`。
+  F9(`_open_shell_at`)・F10(`cmd_open_explorer`)・フォルダを開く受け皿(`explorer.exe`)・
+  F7(`spawn_context_menu`)・プロパティ(`spawn_properties`)の先頭に `sys.platform == "darwin"` の
+  分岐を足した(Windows の経路は変えていない)。改行は CRLF のまま。
+- F7 は Finder のメニューそのものを出せないので、QMenu で「開く／Finder で表示／情報を見る／クイックルック」だけ。
+- Mac 画面なし(offscreen)で確認: コピー・移動・同名(上書き/「〜のコピー」/失敗コード)・日本語名・
+  ごみ箱・完全削除・存在しない元・自分の中へのコピー(失敗コード)・ドライブ一覧・容量・ラベル。
+  `filer_shell` の名前は filer_shell.py と過不足なくそろっている(Mac 側に欠けなし)。
+- `filer_everything.py`: Mac では es.exe の代わりに Spotlight の `mdfind` で探す(Shift+F)。
+  Windows の経路は `sys.platform == "darwin"` の分岐の外で、変えていない。Spotlight は先頭が `-` の語を
+  照合できないので、その語は記号を落として探し、結果を名前に語全体を含むものだけに絞る。
+  Spotlight の索引に無い場所(一時フォルダ・索引から外したフォルダ)は見つからない。
+- `launcher.py`: `os.startfile` を `_startfile()` に(J の窓でブックマークを開く)。Windows は同じ呼び方。
+- `filer.py`: `DEFAULT_EDITOR` は Mac では `/usr/bin/open`(F4 は関連付けのアプリで開く)。
+- テスト: `tests/test_filer_mac.py` を新設(Mac でだけ動く。Windows では何もせず終わる)。
+  既存の `tests/test_filer.py` / `test_launcher.py` は Mac では動かさない
+  (Windows 前提で落ちる。test_launcher は `os.startfile` を差し替えるだけなので Mac では本物の open が走る)。
+- `filer_core.py`: **Mac の不具合を1件直した**。Mac には `st_file_attributes` が無く、フォルダをたどる処理
+  (文字列検索 G・フラット表示・集計など5か所)がサブフォルダへ潜れなかった。`walk_attrs(st)` を足し、
+  Windows は今までどおり `st_file_attributes`、無い環境ではフォルダだけ DIRECTORY を立てる。
+  `registry_winmerge_paths` は winreg が無ければ空を返す(Mac で比較を押しても落ちない)。
+- `filer.py`: 窓の1行目のパスの区切りを Mac は `/`(Windows は `\\` のまま)。字の既定は Mac は Menlo。
+  下のファンクションキーの表示は Mac では「Terminal」「Finder」。
+- Mac での `tests/test_filer.py`: 232 件中 151 件が通り、**66 件は Windows 前提で落ちる**(C:\\ のパス・
+  WinDLL・es.exe・COM)ので `MAC_SKIP` に入れて Mac では省く(Windows では何も省かない)。
+  3 件(test_edit_confirms_images・test_window_e_key_opens_eddy・test_window_zip_create)はタイムアウトで
+  原因未確認。入れ直した依存: Pillow・numpy・cryptography・py7zr・pyzipper(Mac の venv)。
+- 未移植で残る Windows 専用: `filer_contextmenu.py`(COM。「Box.com で開く」も)、WinMerge 探し(winreg)、
+  `command_launcher.py` の実行、DEFAULT_SHELL(powershell.exe。Mac の F9 は Terminal を開くので影響なし)。
+
+#### 2026-12-13(続き) Mac 実機の画面で確かめた結果と、Windows 版との操作感の差
+- 実機(別枠の設定で別起動)で確認できた: Enter で .txt が内蔵ビュア・F7 の4項目メニュー・フラット表示(Option+B)・
+  zip 作成(P → メニュー → 名前の窓)・E で EDDy・3000件のフォルダが1秒以内に出る。
+- **Ctrl と Cmd**: Windows の Ctrl+○ は Mac では Cmd+○ で動く(Qt の既定の入れ替わり)。実機で Cmd+G の頭文字ジャンプが動き、
+  Mac の実 Ctrl(Qt では Meta)は handle_key の「Win キーとの組み合わせは使わない」で無視される(Ctrl+G は何も起きない)。
+- メニュー(P の圧縮メニューなど)は「文字キーで選ぶだけ・Enter で実行」という Windows と同じ設計で、Mac でも同じに動く
+  (最初「文字キーが効かない」と見たのは見誤り)。
+- 直した差: 画面に出る「Ctrl+Enter」などの案内を Mac では「Cmd+Enter」に(`filer_viewer.py`・`filer_preview.py`・
+  `filer_video.py`・`filer_renemo.py` の `_CTRL`。Windows は従来どおり Ctrl)。`tests/test_filer_mac.py` に1件足した。
+- 残る差(意図どおりなので直さない): F7 は Mac 用の4項目メニュー、F9/F10 は Terminal/Finder、字は Menlo、パス区切りは `/`。
+- 未確認: Cmd+Q(この環境から送れない)、Windows 画面との字の大きさ・行の高さの見比べ。
+- **実 Ctrl も Ctrl として効くようにした**(陽太さんの希望: MD770 など Windows 配列・CapsLock=Ctrl の使い方で Windows 版と同じ手触りに)。
+  `filer.py` の `_event_mods()` が、Mac では Meta(実 Ctrl)を Ctrl に畳む(handle_key・サーチ中のキー・Fキー段の表示)。Cmd+○ も従来どおり効く。
+  実機で実 Ctrl+G(頭文字ジャンプ)が動くことを確認。`tests/test_filer_mac.py` に1件。あっふ本体の窓だけ(EDDy・別窓は未対応)。
+  macOS が先に取る組み合わせ(Ctrl+←/→/↑ の Mission Control、Ctrl+Space の入力ソース切替など)はアプリに届かないので効かない可能性あり(未確認)。
+- **Shift+F5(更新して再起動)が Mac で落ちていた**のを直した: `subprocess` の `creationflags` は Mac では ValueError になるため、
+  `filer_update.run_git`(git の確認・取り込み)と `filer_launch.spawn`(再起動の後継を起こす)が動かなかった。
+  Windows だけ creationflags を付け、Mac は `start_new_session=True` で起こす。`tests/test_filer_mac.py` に1件。
+  実機で Shift+F5 を押す確認はまだ(画面の確認窓と再起動の見た目)。
+- **確認窓の ← → ↑ ↓ でボタンを移れるようにした**(Mac の Qt の確認窓は既定では矢印で移れず、マウスが要った。あっふはキーボード中心なので)。
+  `filer.py` の `_ArrowButtonsFilter`(Mac だけ)を `confirm`・`ask_overwrite`・`ask_overlap` の QMessageBox に付ける。移った先が既定になり Enter で押せる。
+  他の窓(入力窓・設定など)は未対応。macOS の「システム設定 > キーボード > キーボードナビゲーション」を入れると Tab でもボタンへ移れる。
+- **ピッカー(J など)を開くとき IME を切る**(Windows の `ime_off`)を Mac でも: `picker.set_ime_open` の darwin 分岐が
+  `filer_shell_mac.ime_off()`(TIS で入力ソースを ABC へ)を呼び、ピッカーを閉じるとき `ime_restore()` で元へ戻す。
+  Mac の入力ソースは Windows の窓ごとの IME と違い全アプリ共通なので、戻さないと閉じたあとも英数のままになる。
+  CLI からは切替・復帰とも動くことを確認。ピッカーを実機で開いた確認はまだ。`tests/test_filer_mac.py` に1件。
+- ダイアログの ← → でのボタン切り替えを、確認窓だけでなく全ダイアログ(QDialogButtonBox のボタンにフォーカスがあるとき)に広げた。アプリ全体に1つのフィルタを掛ける方式(Mac のみ)。入力欄の中のカーソル移動は邪魔しない。なお Mac は既定ではボタンに Tab が届かない(システム設定 > キーボード > キーボードナビゲーション)。届かない窓では Enter=OK、Esc=取消。
+- EDDy でも実 Control を Ctrl として扱う(`editor/text_edit.py` の `_fold_mac_control`)。ショートカットが合わなかったキーを Meta→Ctrl に読み替え、窓のアクションを探して実行する。実機で Ctrl+A の全選択を確認。他の窓(ビューア等)は未対応。
+- 実 Control の Ctrl 扱いを、ビューア・ダイアログなど全窓に広げた(`filer._MacCtrlFoldFilter`、アプリ全体に1つ。Mac のみ)。ショートカットに合わなかったキーの Meta を Ctrl に読み替え、窓の QAction に合えば実行、無ければ読み替えた押下として届ける。修飾キー単独は対象外。実機でビューアの Ctrl+Enter(メニュー)を確認。文字入力欄では Ctrl+A が「行頭」ではなく「全選択」になる(Windows と同じ)。
+- 一覧の行の高さを Windows に合わせた(Mac のみ)。Windows は MS ゴシックで「行の高さ = 字のピクセル換算」(10pt→13px、11pt→15px、14pt→19px)だが、Menlo は同じ大きさで約2px高い(10pt で 15px)ため、`min(字の高さ, pt×96/72)` に固定。実機で字の下が欠けないことを確認。全角幅(Windows は半角の2倍、Menlo は約1.67倍)はフォントの都合で未対応(日本語等幅フォントの追加が要る)。
+- 実機確認の結果: Shift+F5 の再起動ダイアログ(左右キー切替)、Cmd+H、Cmd+Q はいずれも問題なし。
 
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）

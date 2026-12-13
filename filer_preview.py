@@ -16,6 +16,7 @@
 # 読み込みは load_preview を読み取りスレッドで呼ぶ(ネットワーク越しでも窓は止まらない)。
 # QImage はスレッドをまたいで渡してよい(QPixmap にするのは UI スレッドで)。
 import os
+import sys
 
 from PySide6.QtCore import QEvent, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPixmap
@@ -281,7 +282,8 @@ def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None) -> d
 
 VIEWER_ACCENT = "#b45309"      # ビュア状態の帯と枠の色(琥珀。ふだんの紺とはっきり違う色)
 VIEWER_FRAME = 3                # ビュア状態の枠の太さ
-VIEWER_HINT = "   Enter/Esc: 閉じる   Ctrl+Enter: メニュー"
+_CTRL = "Cmd" if sys.platform == "darwin" else "Ctrl"  # 画面に出す修飾キーの名前(Mac は Cmd。docs/mac-port.md)
+VIEWER_HINT = f"   Enter/Esc: 閉じる   {_CTRL}+Enter: メニュー"
 
 
 class PreviewWidget(QWidget):
@@ -642,7 +644,7 @@ class PreviewWidget(QWidget):
 
         lines = list(self._video_lines)
         lines += filer_video.describe_meta(meta)
-        lines += ["", "Ctrl+Enter → 内蔵プレーヤで再生（↑↓ で前後の"
+        lines += ["", f"{_CTRL}+Enter → 内蔵プレーヤで再生（↑↓ で前後の"
                   + ("曲" if self._video_audio else "動画") + "）"]
         self.video_info.setText(chr(10).join(lines))
 

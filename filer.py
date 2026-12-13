@@ -43,6 +43,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QDesktopServices,
@@ -50,6 +51,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QKeyEvent,
     QKeySequence,
     QLinearGradient,
     QPainter,
@@ -102,7 +104,10 @@ import filer_sftp
 import filer_weblinks
 import filer_history_bar
 import filer_rating_bar
-import filer_shell
+if sys.platform == "darwin":  # Mac は差し替え版(docs/mac-port.md)
+    import filer_shell_mac as filer_shell
+else:
+    import filer_shell
 import filer_update
 import filer_zipupdate
 import settings as settings_module
@@ -201,9 +206,10 @@ DEFAULT_COLORS = {
 CURSOR_LINE_ACTIVE = 3
 CURSOR_LINE_INACTIVE = 1
 
-DEFAULT_FONT_FAMILIES = ["MS Gothic", "ＭＳ ゴシック", "Consolas"]
+DEFAULT_FONT_FAMILIES = (["Menlo", "Monaco"] if sys.platform == "darwin"  # Mac に MS ゴシックは無いので等幅の Menlo
+                         else ["MS Gothic", "ＭＳ ゴシック", "Consolas"])
 DEFAULT_FONT_SIZE = core.DEFAULT_FONT_SIZE
-DEFAULT_EDITOR = "notepad.exe"
+DEFAULT_EDITOR = "/usr/bin/open" if sys.platform == "darwin" else "notepad.exe"  # Mac は関連付けのアプリで開く
 # F9 で開くシェル。pwsh.exe(PowerShell 7)にしたければ settings の filer.shell で。
 DEFAULT_SHELL = "powershell.exe"
 DEFAULT_LIST_TIMEOUT = 5.0
@@ -246,8 +252,29 @@ _QT_TO_VK = {int(k): v for k, v in {
 }.items()}
 
 
+def _os_startfile(path) -> None:
+    """os.startfile の口。Mac は filer_shell.open_path(open コマンド)、Windows は os.startfile そのまま
+    (テストが os.startfile を差し替えても効くよう、呼ぶたびに引く。docs/mac-port.md)。"""
+    if sys.platform == "darwin":
+        filer_shell.open_path(path)
+        return
+    os.startfile(path)  # noqa: S606
+
+
+def _event_mods(event):
+    """キーイベントの修飾。Mac では実 Ctrl キー(Qt では Meta)も Ctrl として扱う
+    (Windows 配列のキーボードの Ctrl の位置・CapsLock を Ctrl にした使い方でも、
+    Windows 版と同じに動くように。Cmd は Qt の既定で Ctrl になっている。docs/mac-port.md)。"""
+    mods = event.modifiers()
+    if sys.platform == "darwin" and (mods & Qt.MetaModifier):
+        mods = (mods & ~Qt.MetaModifier) | Qt.ControlModifier
+    return mods
+
+
 def _vk_of(event) -> int:
-    vk = event.nativeVirtualKey()
+    # Mac の nativeVirtualKey() は Mac 独自の番号(↓ が 125 など)で Windows の VK と合わないので使わず、
+    # offscreen と同じ「Qt のキーから VK を引く」経路で決める(docs/mac-port.md)。
+    vk = 0 if sys.platform == "darwin" else event.nativeVirtualKey()
     if vk:
         return vk
     key = int(event.key())
@@ -653,12 +680,12 @@ class FileView(QTableView):
         try:
             kind = event.type()
             if kind in (QEvent.KeyPress, QEvent.KeyRelease) and event.key() in (
-                    Qt.Key_Shift, Qt.Key_Control):
+                    Qt.Key_Shift, Qt.Key_Control) + ((Qt.Key_Meta,) if sys.platform == "darwin" else ()):
                 # Shift / Ctrl を押している間は、Fキー一覧をその修飾付きの割り当てに
                 # 切り替える(あふｗと同じ)。修飾キーそのものの押下・解放では
                 # modifiers() にそのキーが入っていたりいなかったりするので、自分で足し引きする。
                 flag = Qt.ShiftModifier if event.key() == Qt.Key_Shift else Qt.ControlModifier
-                mods = event.modifiers()
+                mods = _event_mods(event)
                 mods = (mods | flag) if kind == QEvent.KeyPress else (mods & ~flag)
                 self.pane.window_.update_fkey_bar(mods)
             if kind == QEvent.KeyPress:
@@ -757,6 +784,96 @@ class FileView(QTableView):
                 self.pane.window_.schedule_preview()
         except Exception:  # noqa: BLE001
             _log_exception("currentChanged")
+
+
+class _ArrowButtonsFilter(QObject):
+    """Mac 用: ダイアログのボタンを左右(上下)キーで切り替える(Windows の感覚に合わせる)。
+
+    アプリ全体に1つ掛ける。フォーカスが QDialogButtonBox のボタンにあるときだけ働くので、
+    入力欄の中のカーソル移動は邪魔しない。"""
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.KeyPress or event.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            return False
+        step = {Qt.Key_Left: -1, Qt.Key_Up: -1, Qt.Key_Right: 1, Qt.Key_Down: 1}.get(event.key())
+        if step is None or not isinstance(obj, QPushButton):
+            return False
+        box = obj.parentWidget()
+        while box is not None and not isinstance(box, QDialogButtonBox):
+            box = box.parentWidget()
+        if box is None:
+            return False
+        buttons = sorted((b for b in box.buttons() if b.isVisible() and b.isEnabled()),
+                         key=lambda b: (b.mapTo(box, b.rect().topLeft()).y(),
+                                        b.mapTo(box, b.rect().topLeft()).x()))
+        if len(buttons) < 2:
+            return False
+        current = obj if obj in buttons else buttons[0]
+        target = buttons[(buttons.index(current) + step) % len(buttons)]
+        target.setDefault(True)
+        target.setFocus()
+        return True
+
+
+def _mac_arrow_buttons(box=None) -> None:
+    """Mac のとき、アプリ全体に左右キーのボタン切り替えを入れる(一度だけ)。
+    box を渡す呼び方は従来の互換(テストなどで QApplication 直後に呼ばれる)。"""
+    global _ARROW_FILTER
+    if sys.platform != "darwin":
+        return
+    app = QApplication.instance()
+    if app is None or _ARROW_FILTER is not None:
+        return
+    _ARROW_FILTER = _ArrowButtonsFilter(app)
+    app.installEventFilter(_ARROW_FILTER)
+
+
+_ARROW_FILTER = None
+
+
+class _MacCtrlFoldFilter(QObject):
+    """Mac 用: 実際の Control キー(Qt では Meta)を、どの窓でも Ctrl として扱う。
+
+    Qt は Mac で Ctrl と Cmd を入れ替えるので、実 Control は Meta で届き、Ctrl 前提の
+    キー処理(ビューア・EDDy・各ダイアログ)に合わない。ショートカットに合わなかった
+    キー押下だけがここに来るので、Meta を Ctrl に読み替え、窓の QAction に合うものが
+    あれば実行、無ければ読み替えた押下として改めて届ける(Cmd はこれまで通り Ctrl)。"""
+
+    _MODIFIER_KEYS = (Qt.Key_Meta, Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt)
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.KeyPress or not isinstance(obj, QWidget):
+            return False
+        mods = event.modifiers()
+        if (not (mods & Qt.MetaModifier) or (mods & Qt.ControlModifier)
+                or event.key() in self._MODIFIER_KEYS):
+            return False
+        folded = (mods & ~Qt.MetaModifier) | Qt.ControlModifier
+        sequence = QKeySequence(int(event.key()) | int(folded.value))
+        window = obj.window()
+        if window is not None:
+            for action in window.findChildren(QAction):
+                if action.isEnabled() and sequence in [action.shortcut(), *action.shortcuts()]:
+                    action.trigger()
+                    return True
+        QApplication.sendEvent(obj, QKeyEvent(event.type(), event.key(), folded, event.text()))
+        return True
+
+
+_CTRL_FOLD_FILTER = None
+
+
+def _mac_ctrl_fold() -> None:
+    """Mac のとき、アプリ全体で実 Control を Ctrl として扱う(一度だけ)。"""
+    global _CTRL_FOLD_FILTER
+    if sys.platform != "darwin":
+        return
+    app = QApplication.instance()
+    if app is None or _CTRL_FOLD_FILTER is not None:
+        return
+    _CTRL_FOLD_FILTER = _MacCtrlFoldFilter(app)
+    app.installEventFilter(_CTRL_FOLD_FILTER)
 
 
 class ListBridge(QObject):
@@ -1063,7 +1180,12 @@ class Pane(QWidget):
         # 字より数px高く、一覧が間延びして見える。最小の高さも外しておかないと縮まない。
         header = self.view.verticalHeader()
         header.setMinimumSectionSize(1)
-        header.setDefaultSectionSize(fm.height())
+        row_height = fm.height()
+        if sys.platform == "darwin":
+            # Windows の MS ゴシックは「字の高さ = ピクセル換算の字の大きさ」(10pt→13px)。
+            # Menlo は同じ大きさでも2px高いので、Windows の行の高さに合わせる。
+            row_height = min(row_height, max(1, round(self.pane_font.pointSizeF() * 96 / 72)))
+        header.setDefaultSectionSize(row_height)
         self._col_widths = {
             col: fm.horizontalAdvance(sample) + 8
             for col, sample in ((COL_EXT, ".MMMMM"), (COL_SIZE, "9,999,999,999 "),
@@ -1211,7 +1333,8 @@ class Pane(QWidget):
         elif self.stash:
             text = f"一時置き場 {self.mask_text}"
         elif self.path:
-            text = self.path if self.path.endswith("\\") else self.path + "\\"
+            sep = "/" if sys.platform == "darwin" else "\\"
+            text = self.path if self.path.endswith(sep) else self.path + sep
             text += f" {self.mask_text}"
         else:
             text = "(読み込み中)"
@@ -4112,6 +4235,9 @@ class FilerWindow(QWidget):
     def _ensure_foreground(self) -> None:
         """前面化ロックで activateWindow が黙って失敗したときに、もう一度だけ取りに行く
         (picker._ensure_foreground と同じ。filer_launch が前面化の権利を譲ってある)。"""
+        if sys.platform == "darwin":
+            filer_shell.bring_app_to_front()
+            return
         try:
             # 専用の WinDLL から取る(picker の _ensure_foreground と署名が
             # 違うので、共有だと取り合いになる)
@@ -4130,7 +4256,7 @@ class FilerWindow(QWidget):
     def handle_key(self, pane, event) -> None:
         if pane.side != self.active_side:
             self.activate(pane.side, focus=False)
-        mods = event.modifiers()
+        mods = _event_mods(event)
         if mods & Qt.MetaModifier:
             return  # Win キーとの組み合わせは使わない
         if event.key() == Qt.Key_Escape and self.active.flat_loading:
@@ -4255,7 +4381,7 @@ class FilerWindow(QWidget):
             self._isearch_move()
             return True
         text = event.text()
-        mods = event.modifiers()
+        mods = _event_mods(event)
         if text and text.isprintable() and not (mods & (Qt.ControlModifier | Qt.AltModifier)):
             pane.isearch_text += text
             self._isearch_move()
@@ -4557,7 +4683,7 @@ class FilerWindow(QWidget):
 
     def _startfile(self, path: str, record: bool = True) -> None:
         try:
-            os.startfile(path)
+            _os_startfile(path)
             self.log(f"開く: {path}")
         except OSError as e:
             self.log(f"開けません: {path}  ({e})")
@@ -4861,7 +4987,33 @@ class FilerWindow(QWidget):
         return core.to_native_point(point.x(), point.y(), origin.x(), origin.y(),
                                     screen.devicePixelRatio())
 
+    def _mac_context_menu(self, paths) -> None:
+        """Mac の F7。Finder のメニューは外から出せないので、よく使う項目だけの小さなメニューを出す。"""
+        view = self.active.view
+        rect = view.visualRect(view.currentIndex())
+        local = rect.bottomLeft() if rect.isValid() else view.viewport().rect().center()
+        menu = QMenu(self)
+        actions = [
+            ("開く", lambda: [filer_shell.open_path(p) for p in paths]),
+            ("Finder で表示", lambda: filer_shell.reveal_in_finder(paths)),
+            ("情報を見る", lambda: filer_shell.show_info(paths)),
+            ("クイックルック", lambda: filer_shell.quick_look(paths)),
+        ]
+        for label, fn in actions:
+            menu.addAction(label).triggered.connect(
+                lambda _checked=False, fn=fn, label=label: self._mac_run(label, fn))
+        menu.popup(view.viewport().mapToGlobal(local))
+
+    def _mac_run(self, label: str, fn) -> None:
+        try:
+            fn()
+        except OSError as e:
+            self.log(f"{label}: できません  ({e})")
+
     def spawn_context_menu(self, paths, x: int, y: int) -> None:
+        if sys.platform == "darwin":
+            self._mac_context_menu(paths)
+            return
         args = core.context_menu_args(paths, x, y, self._hwnd())
         if args is None:
             # マークが多くて引数に載らない。一時 JSON で渡す(子が読んだら消す)。
@@ -4954,6 +5106,13 @@ class FilerWindow(QWidget):
     def _open_shell_at(self, folder) -> None:
         if not folder:
             return
+        if sys.platform == "darwin":
+            try:
+                filer_shell.open_terminal_at(folder)
+                self.log(f"Terminal: {folder}")
+            except OSError as e:
+                self.log(f"Terminal を起動できません  ({e})")
+            return
         try:
             subprocess.Popen([self.shell, "-NoExit"], cwd=folder,
                              creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
@@ -4965,6 +5124,13 @@ class FilerWindow(QWidget):
         """F10: いまのフォルダをエクスプローラで開く。"""
         folder = self._real_folder()
         if not folder:
+            return
+        if sys.platform == "darwin":
+            try:
+                filer_shell.reveal_folder(folder)
+                self.log(f"Finder: {folder}")
+            except OSError as e:
+                self.log(f"Finder を開けません  ({e})")
             return
         try:
             subprocess.Popen(["explorer.exe", os.path.normpath(folder)], close_fds=True)
@@ -5263,6 +5429,9 @@ class FilerWindow(QWidget):
             self.log(f"スライドショーを起動できません  ({e})")
 
     def spawn_properties(self, paths) -> None:
+        if sys.platform == "darwin":
+            self._mac_run("情報を見る", lambda: filer_shell.show_info(paths))
+            return
         """エクスプローラのプロパティ窓。COM が要るので F7 と同じ子プロセスに出させる
         (filer_contextmenu.py --verb properties)。ファイラ本体は COM を読み込まない。"""
         folders = {os.path.normcase(os.path.dirname(os.path.normpath(p))) for p in paths}
@@ -6095,7 +6264,7 @@ class FilerWindow(QWidget):
                 record(data)
                 return None
             if kind == "open":
-                os.startfile(data.get("target") or "")  # noqa: S606
+                _os_startfile(data.get("target") or "")  # noqa: S606
                 record(data)
                 return None
             if kind == "exec":
@@ -6108,7 +6277,7 @@ class FilerWindow(QWidget):
                     if command_launcher.run_exec(command, workdir):
                         record(data)
                 elif action == "open":
-                    os.startfile(payload)  # noqa: S606
+                    _os_startfile(payload)  # noqa: S606
                     record(data)
                 elif action == "jump":
                     self.jump_to(payload)
@@ -6125,12 +6294,12 @@ class FilerWindow(QWidget):
             if kind == "app" or kind == "file":
                 path = data.get("path") or ""
                 if path:
-                    os.startfile(path)  # noqa: S606
+                    _os_startfile(path)  # noqa: S606
                 return None
             if kind == "web":
                 url = data.get("url") or ""
                 if url:
-                    os.startfile(url)  # noqa: S606
+                    _os_startfile(url)  # noqa: S606
                 return None
             if kind == "builtin":
                 return builtin(data.get("id"))
@@ -6147,7 +6316,7 @@ class FilerWindow(QWidget):
                 return True
             if builtin_id == "config":
                 if self.settings_path:
-                    os.startfile(self.settings_path)  # noqa: S606
+                    _os_startfile(self.settings_path)  # noqa: S606
                 return None
             if builtin_id == "reload":
                 current = (settings_module.load_settings(self.settings_path)
@@ -6426,6 +6595,12 @@ class FilerWindow(QWidget):
                     "filer")
                 self.log("フォルダを開く: エクスプローラが開いていないので、新規窓で開きます")
         # explorer_new、および explorer / explorer_tab で届かなかったときの受け皿
+        if sys.platform == "darwin":
+            try:
+                filer_shell.reveal_folder(path)
+            except OSError as e:
+                self.log(f"フォルダを開けません: {path}  ({e})")
+            return
         try:
             subprocess.Popen(["explorer.exe", os.path.normpath(path)],
                              close_fds=True)
@@ -9263,6 +9438,7 @@ class FilerWindow(QWidget):
         # 既定は上書き(展開では全部上書きしたい場面がほとんど。2026-11-04 Nagato)
         box.setDefaultButton(overwrite)
         box.setEscapeButton(cancel)
+        _mac_arrow_buttons(box)
         check = None
         if remaining > 0:
             label = f"残り {remaining}件にも同じ扱いをする"
@@ -9288,6 +9464,7 @@ class FilerWindow(QWidget):
         box = QMessageBox(QMessageBox.Question, title, text,
                           QMessageBox.Yes | QMessageBox.No, parent or self)
         box.setDefaultButton(default)
+        _mac_arrow_buttons(box)
         if parent is not None:
             # ピッカーは最前面(WindowStaysOnTopHint)の窓で、子ダイアログはその帯に
             # 入らず裏に隠れることがある。こちらも最前面にして上に出す
@@ -9320,6 +9497,7 @@ class FilerWindow(QWidget):
         cancel = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(clear)
         box.setEscapeButton(cancel)
+        _mac_arrow_buttons(box)
         box.exec()
         clicked = box.clickedButton()
         if clicked is clear:
@@ -10040,6 +10218,8 @@ _mutex_handle = None
 def acquire_single_instance() -> bool:
     """先着なら True。既に開いていれば False(CLAUDE.md「単一起動の判定」)。"""
     global _mutex_handle
+    if sys.platform == "darwin":
+        return filer_shell.acquire_single_instance(filer_launch.MUTEX_NAME)
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -10062,6 +10242,9 @@ def acquire_single_instance() -> bool:
 def release_single_instance() -> None:
     """握っているミューテックスを手放す(再起動で後継に譲るため)。"""
     global _mutex_handle
+    if sys.platform == "darwin":
+        filer_shell.release_single_instance()
+        return
     if not _mutex_handle:
         return
     try:
@@ -10170,6 +10353,11 @@ def main() -> int:
     # 起動時に先読みする方式は起動時にちらつくうえ、メモリも常駐するので採らなかった)。
     os.environ.setdefault("QT_WIDGETS_RHI", "1")
     app = QApplication(sys.argv)
+    if sys.platform == "darwin":
+        core.COMMAND_SHORT_NAMES.update({"open_shell": "Terminal", "open_explorer": "Finder"})
+        filer_shell.scale_fonts_like_windows()  # 字を Windows と同じ大きさに(docs/mac-port.md)
+        _mac_arrow_buttons()  # ダイアログのボタンを左右キーで切り替える(全ダイアログ共通)
+        _mac_ctrl_fold()      # 実 Control キーをどの窓でも Ctrl として扱う
     # 窓とタスクバーのアイコン(本家 AfxW 風のドット明朝。affx_icon が持つ)。
     app.setWindowIcon(affx_icon.qicon())
     start_path = _startup_path(sys.argv[1:])
@@ -10187,6 +10375,8 @@ def main() -> int:
     try:
         app_settings = settings_module.load_settings()
         window = FilerWindow(app_settings, str(settings_module.SETTINGS_PATH))
+        if sys.platform == "darwin":
+            filer_shell.apply_windows_chrome(window)  # 仕切りを Windows と同じ色に(docs/mac-port.md)
         window.listen()
         if window._start_maximized:
             window.showMaximized()

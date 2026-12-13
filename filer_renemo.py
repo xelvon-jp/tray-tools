@@ -58,9 +58,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import sys
+
 import filer_core as core
+
+_CTRL = "Cmd" if sys.platform == "darwin" else "Ctrl"  # 画面に出す修飾キーの名前(Mac は Cmd。docs/mac-port.md)
 import filer_rename as fr
-import filer_shell
+if sys.platform == "darwin":  # Mac は差し替え版(docs/mac-port.md)
+    import filer_shell_mac as filer_shell
+else:
+    import filer_shell
 import rect_edit
 
 EDITED_COLOR = "#fff3b0"     # 編集した行
@@ -375,7 +382,7 @@ class RenemoWindow(QDialog):
             action.triggered.connect(slot)
             self.addAction(action)
             return action
-        self.act_execute = act("実行", self.execute, "Ctrl+Return", button="▶ 実行 (Ctrl+Enter)")
+        self.act_execute = act("実行", self.execute, "Ctrl+Return", button=f"▶ 実行 ({_CTRL}+Enter)")
         # 拡張子・フルパスの切り替え。ツールバーではチェックボックス(_check_for)で見せる。
         self.act_ext = act("拡張子も編集", self.toggle_ext, checkable=True)
         self.act_fullpath = act("フルパス表示", self.toggle_fullpath, checkable=True)
@@ -384,12 +391,12 @@ class RenemoWindow(QDialog):
         self.act_half = act("全角→半角(&H)", lambda: self.convert_selection("half"))
         self.act_full = act("半角→全角(&F)", lambda: self.convert_selection("full"))
         self.act_replace = act("置換(&R)…", self.replace_dialog, "Ctrl+H",
-                               button="置換… (Ctrl+H)")
+                               button=f"置換… ({_CTRL}+H)")
         self.act_format = act("書式で付け直す(&M)…", self.format_dialog, "Ctrl+M",
-                              button="書式で付け直す… (Ctrl+M)")
+                              button=f"書式で付け直す… ({_CTRL}+M)")
         # 元に戻すは編集欄の Ctrl+Z と同じもの(キーは編集欄が受ける)
         self.act_undo = act("元に戻す(&Z)", lambda: self.editor.undo(),
-                            button="↶ 元に戻す (Ctrl+Z)")
+                            button=f"↶ 元に戻す ({_CTRL}+Z)")
         self.act_history = act("履歴(&I)…", self.history_dialog, button="履歴…")
 
     def _convert_menu(self, parent) -> QMenu:
@@ -817,7 +824,7 @@ class RenemoWindow(QDialog):
     def build_pairs(self):
         """(組, 誤り)。組は [(元のフルパス, 新しいフルパス)](元の並び)。"""
         if not self.sync_from_editor():
-            return None, "行数が合いません（行の追加・削除はできません。元に戻す: Ctrl+Z）"
+            return None, f"行数が合いません（行の追加・削除はできません。元に戻す: {_CTRL}+Z）"
         news = self.new_names()
         items = [(item["folder"], item["name"]) for item in self.items]
         self.problems = fr.validate_batch(items, news, self.existing_by_folder)

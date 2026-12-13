@@ -30,12 +30,16 @@
 #     しない)。記録側は「起きたこと」として控えるだけ。
 #   undo_redo_started / undo_redo_finished … Ctrl+Z / Ctrl+Y の
 #     前後。文書の変化を記録から外すために、窓側が印を立てる。
+import sys
+
 from PySide6.QtCore import QEvent, QMimeData, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QKeyEvent,
     QKeySequence,
     QPainter,
     QPalette,
@@ -1097,7 +1101,38 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                 return True
         return False
 
+    def _fold_mac_control(self, event) -> bool:
+        """Mac 用: 実際の Control キー(Qt では Meta)を Ctrl として扱う。
+
+        Qt は Mac で Ctrl と Cmd を入れ替えるので、実 Control は Meta で届き、
+        "Ctrl+S" 等のショートカットに合わない。ここは「どのショートカットも
+        受けなかったキー」が来る所なので、Meta を Ctrl に読み替えて、窓の
+        アクションを探して実行し、無ければ読み替えた押下として改めて処理する。"""
+        if sys.platform != "darwin":
+            return False
+        mods = event.modifiers()
+        if (not (mods & Qt.KeyboardModifier.MetaModifier)
+                or (mods & Qt.KeyboardModifier.ControlModifier)):
+            return False
+        folded = ((mods & ~Qt.KeyboardModifier.MetaModifier)
+                  | Qt.KeyboardModifier.ControlModifier)
+        sequence = QKeySequence(int(event.key()) | folded.value)
+        win = self.window()
+        candidates = list(self.actions())
+        if win is not None:
+            candidates += win.findChildren(QAction)
+        for action in candidates:
+            if not action.isEnabled():
+                continue
+            if sequence in [action.shortcut(), *action.shortcuts()]:
+                action.trigger()
+                return True
+        self.keyPressEvent(QKeyEvent(event.type(), event.key(), folded, event.text()))
+        return True
+
     def keyPressEvent(self, event):  # noqa: N802  Qt の上書き
+        if self._fold_mac_control(event):
+            return
         if (event.matches(QKeySequence.StandardKey.Undo)
                 or event.matches(QKeySequence.StandardKey.Redo)):
             # 元に戻す・やり直しの最中の文書変化は、記録の材料に

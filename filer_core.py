@@ -429,13 +429,13 @@ def normalize_dir(path: str) -> str:
     path = os.path.normpath(path)
     drive, rest = os.path.splitdrive(path)
     if rest in ("", "\\", "/"):
-        return drive + "\\"
+        return drive + os.sep   # Windows は "C:\\"(従来どおり)、Mac は "/"
     return path.rstrip("\\/")
 
 
 def is_root(path: str) -> bool:
     _drive, rest = os.path.splitdrive(normalize_dir(path))
-    return rest in ("", "\\")
+    return rest in ("", "\\", os.sep)
 
 
 def parent_of(path: str):
@@ -638,7 +638,7 @@ def collect_flat(root: str, show_hidden: bool = True, show_system: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -776,7 +776,7 @@ def collect_name_search(root: str, match, show_hidden: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1004,7 +1004,7 @@ def grep_files(root: str, needle: str, case_sensitive: bool = False,
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = getattr(st, "st_file_attributes", 0)
+            attrs = walk_attrs(st)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1214,8 +1214,18 @@ def drive_root(path: str):
         return None
     drive, _rest = os.path.splitdrive(os.path.normpath(path))
     if not drive:
+        if os.sep == "/" and str(path).startswith("/"):
+            return _posix_volume_root(path)
         return None
     return drive.rstrip("\\/") + "\\"
+
+
+def _posix_volume_root(path: str) -> str:
+    """Mac のドライブの根に当たるもの。/Volumes/名前 の下ならそこ、それ以外は "/"。"""
+    parts = os.path.normpath(path).split("/")
+    if len(parts) >= 3 and parts[1] == "Volumes" and parts[2]:
+        return f"/Volumes/{parts[2]}/"
+    return "/"
 
 
 def unc_label(root: str):
@@ -1705,7 +1715,7 @@ def _tree_children(folder: str, show_hidden: bool, show_system: bool, scandir=os
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = getattr(st, "st_file_attributes", 0)
+            attrs = walk_attrs(st)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1847,6 +1857,18 @@ def round_to_cluster(size: int, cluster) -> int:
     if not cluster or cluster <= 0:
         return size
     return -(-size // cluster) * cluster
+
+
+def walk_attrs(st) -> int:
+    """フォルダをたどる処理(フラット表示・文字列検索・集計など)用のファイル属性。
+
+    Windows は st_file_attributes そのまま。Mac など無い環境では、フォルダだけ
+    FILE_ATTRIBUTE_DIRECTORY を立てる(無いと 0 になり、サブフォルダの中へ潜れない)。
+    シンボリックリンクは stat(follow_symlinks=False) でフォルダと見えないので、中へは潜らない。"""
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is not None:
+        return attrs
+    return stat.FILE_ATTRIBUTE_DIRECTORY if stat.S_ISDIR(st.st_mode) else 0
 
 
 def _is_link_stat(st) -> bool:
@@ -2806,7 +2828,10 @@ def find_winmerge(setting=None, environ=None, exists=os.path.isfile, registry=No
 
 def registry_winmerge_paths() -> list:
     """レジストリの App Paths に登録された WinMergeU.exe(HKLM, HKCU の順)。"""
-    import winreg
+    try:
+        import winreg
+    except ImportError:  # Mac など Windows 以外にはレジストリが無い
+        return []
 
     paths = []
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
@@ -3588,7 +3613,7 @@ def collect_photos(root: str, show_hidden: bool = True, show_system: bool = True
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = getattr(st, "st_file_attributes", 0)
+                    attrs = walk_attrs(st)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:

@@ -43,6 +43,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QBrush,
     QColor,
     QDesktopServices,
@@ -50,6 +51,7 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QKeyEvent,
     QKeySequence,
     QLinearGradient,
     QPainter,
@@ -828,6 +830,50 @@ def _mac_arrow_buttons(box=None) -> None:
 
 
 _ARROW_FILTER = None
+
+
+class _MacCtrlFoldFilter(QObject):
+    """Mac 用: 実際の Control キー(Qt では Meta)を、どの窓でも Ctrl として扱う。
+
+    Qt は Mac で Ctrl と Cmd を入れ替えるので、実 Control は Meta で届き、Ctrl 前提の
+    キー処理(ビューア・EDDy・各ダイアログ)に合わない。ショートカットに合わなかった
+    キー押下だけがここに来るので、Meta を Ctrl に読み替え、窓の QAction に合うものが
+    あれば実行、無ければ読み替えた押下として改めて届ける(Cmd はこれまで通り Ctrl)。"""
+
+    _MODIFIER_KEYS = (Qt.Key_Meta, Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt)
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.KeyPress or not isinstance(obj, QWidget):
+            return False
+        mods = event.modifiers()
+        if (not (mods & Qt.MetaModifier) or (mods & Qt.ControlModifier)
+                or event.key() in self._MODIFIER_KEYS):
+            return False
+        folded = (mods & ~Qt.MetaModifier) | Qt.ControlModifier
+        sequence = QKeySequence(int(event.key()) | int(folded.value))
+        window = obj.window()
+        if window is not None:
+            for action in window.findChildren(QAction):
+                if action.isEnabled() and sequence in [action.shortcut(), *action.shortcuts()]:
+                    action.trigger()
+                    return True
+        QApplication.sendEvent(obj, QKeyEvent(event.type(), event.key(), folded, event.text()))
+        return True
+
+
+_CTRL_FOLD_FILTER = None
+
+
+def _mac_ctrl_fold() -> None:
+    """Mac のとき、アプリ全体で実 Control を Ctrl として扱う(一度だけ)。"""
+    global _CTRL_FOLD_FILTER
+    if sys.platform != "darwin":
+        return
+    app = QApplication.instance()
+    if app is None or _CTRL_FOLD_FILTER is not None:
+        return
+    _CTRL_FOLD_FILTER = _MacCtrlFoldFilter(app)
+    app.installEventFilter(_CTRL_FOLD_FILTER)
 
 
 class ListBridge(QObject):
@@ -10306,6 +10352,7 @@ def main() -> int:
         core.COMMAND_SHORT_NAMES.update({"open_shell": "Terminal", "open_explorer": "Finder"})
         filer_shell.scale_fonts_like_windows()  # 字を Windows と同じ大きさに(docs/mac-port.md)
         _mac_arrow_buttons()  # ダイアログのボタンを左右キーで切り替える(全ダイアログ共通)
+        _mac_ctrl_fold()      # 実 Control キーをどの窓でも Ctrl として扱う
     # 窓とタスクバーのアイコン(本家 AfxW 風のドット明朝。affx_icon が持つ)。
     app.setWindowIcon(affx_icon.qicon())
     start_path = _startup_path(sys.argv[1:])

@@ -341,6 +341,40 @@ def test_eddy_real_ctrl_acts_as_ctrl():
         tw.discard_close(window)
 
 
+def test_real_ctrl_works_in_viewer_and_dialogs():
+    """アプリ全体の読み替え: 実 Control(Meta)が、ビューアなど他の窓にも Ctrl で届く。"""
+    import filer
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QWidget
+    from test_filer import _qapp
+    _qapp()
+    filer._mac_ctrl_fold()
+
+    class Probe(QWidget):
+        got = []
+
+        def keyPressEvent(self, event):
+            self.got.append((event.key(), bool(event.modifiers() & Qt.ControlModifier),
+                             bool(event.modifiers() & Qt.MetaModifier)))
+
+    w = Probe()
+    w.show()
+    w.setFocus()
+    QApplication.processEvents()
+    try:
+        QTest.keyClick(w, Qt.Key_G, Qt.MetaModifier)
+        assert Probe.got[-1] == (Qt.Key_G, True, False), Probe.got
+        QTest.keyClick(w, Qt.Key_G, Qt.ControlModifier)     # Cmd は今まで通り
+        assert Probe.got[-1] == (Qt.Key_G, True, False), Probe.got
+        n = len(Probe.got)
+        QTest.keyClick(w, Qt.Key_Meta)                       # 修飾キー単独は読み替えない
+        assert len(Probe.got) == n + 1 and Probe.got[-1][0] == Qt.Key_Meta, Probe.got
+    finally:
+        w.close()
+
+
 def test_picker_ime_off_and_restore():
     """ピッカーを開くとき入力ソースを英数(ABC)にし、閉じたら元へ戻す(Windows の「IME を切る」に当たる)。"""
     import ctypes

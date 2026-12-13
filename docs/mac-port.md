@@ -107,6 +107,9 @@ Windows 側の確認結果は main に別のコミットで足す。
   `filer_update.run_git`(git の確認・取り込み)と `filer_launch.spawn`(再起動の後継を起こす)が動かなかった。
   Windows だけ creationflags を付け、Mac は `start_new_session=True` で起こす。`tests/test_filer_mac.py` に1件。
   実機で Shift+F5 を押す確認はまだ(画面の確認窓と再起動の見た目)。
+- **確認窓の ← → ↑ ↓ でボタンを移れるようにした**(Mac の Qt の確認窓は既定では矢印で移れず、マウスが要った。あっふはキーボード中心なので)。
+  `filer.py` の `_ArrowButtonsFilter`(Mac だけ)を `confirm`・`ask_overwrite`・`ask_overlap` の QMessageBox に付ける。移った先が既定になり Enter で押せる。
+  他の窓(入力窓・設定など)は未対応。macOS の「システム設定 > キーボード > キーボードナビゲーション」を入れると Tab でもボタンへ移れる。
 
 ### Windows 側（pull してテストした結果）
 （まだありません）

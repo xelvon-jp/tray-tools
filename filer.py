@@ -784,6 +784,43 @@ class FileView(QTableView):
             _log_exception("currentChanged")
 
 
+class _ArrowButtonsFilter(QObject):
+    """Mac の確認窓で ← → ↑ ↓ を押すと、ボタンを移れるようにする(Windows の確認窓は矢印で移れる。
+    Mac の Qt の確認窓は既定では移れない)。移った先が既定のボタンになり、Enter で押せる。"""
+
+    def __init__(self, box):
+        super().__init__(box)
+        self.box = box
+        for button in box.buttons():
+            button.installEventFilter(self)
+        box.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.KeyPress or event.modifiers() & (
+                Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
+            return False
+        step = {Qt.Key_Left: -1, Qt.Key_Up: -1, Qt.Key_Right: 1, Qt.Key_Down: 1}.get(event.key())
+        if step is None:
+            return False
+        buttons = sorted((b for b in self.box.buttons() if b.isVisible() and b.isEnabled()),
+                         key=lambda b: (b.mapTo(self.box, b.rect().topLeft()).y(),
+                                        b.mapTo(self.box, b.rect().topLeft()).x()))
+        if len(buttons) < 2:
+            return False
+        current = next((b for b in buttons if b.hasFocus()), None) or self.box.defaultButton() \
+            or buttons[0]
+        index = buttons.index(current) if current in buttons else 0
+        target = buttons[(index + step) % len(buttons)]
+        self.box.setDefaultButton(target)
+        target.setFocus()
+        return True
+
+
+def _mac_arrow_buttons(box) -> None:
+    if sys.platform == "darwin":
+        _ArrowButtonsFilter(box)
+
+
 class ListBridge(QObject):
     """読み取りスレッド → メインスレッドへ結果を渡す口(Qt はスレッドを跨いで触れない)。"""
 
@@ -9341,6 +9378,7 @@ class FilerWindow(QWidget):
         # 既定は上書き(展開では全部上書きしたい場面がほとんど。2026-11-04 Nagato)
         box.setDefaultButton(overwrite)
         box.setEscapeButton(cancel)
+        _mac_arrow_buttons(box)
         check = None
         if remaining > 0:
             label = f"残り {remaining}件にも同じ扱いをする"
@@ -9366,6 +9404,7 @@ class FilerWindow(QWidget):
         box = QMessageBox(QMessageBox.Question, title, text,
                           QMessageBox.Yes | QMessageBox.No, parent or self)
         box.setDefaultButton(default)
+        _mac_arrow_buttons(box)
         if parent is not None:
             # ピッカーは最前面(WindowStaysOnTopHint)の窓で、子ダイアログはその帯に
             # 入らず裏に隠れることがある。こちらも最前面にして上に出す
@@ -9398,6 +9437,7 @@ class FilerWindow(QWidget):
         cancel = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(clear)
         box.setEscapeButton(cancel)
+        _mac_arrow_buttons(box)
         box.exec()
         clicked = box.clickedButton()
         if clicked is clear:

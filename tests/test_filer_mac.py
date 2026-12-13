@@ -243,6 +243,46 @@ def test_update_restart_pieces_work_on_mac():
         assert mark.read_text() == "ok"
 
 
+def test_confirm_box_moves_buttons_with_arrow_keys():
+    """Mac の確認窓でも ← → でボタンを移せる(Windows と同じ)。移った先が既定になり Enter で押せる。"""
+    import filer
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from test_filer import _make_tree, _qapp, _wait
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right)}},
+                              str(settings_path))
+        w.resize(1000, 600)
+        w.show()
+        w.start()
+        _wait(w)
+        try:
+            def press(keys):
+                def go():
+                    box = QApplication.activeModalWidget()
+                    assert isinstance(box, QMessageBox), box
+                    for k in keys:
+                        QTest.keyClick(box.focusWidget() or box, k)
+                QTimer.singleShot(300, go)
+            # 既定は「はい」。→ で「いいえ」へ移って Enter → False
+            press([Qt.Key_Right, Qt.Key_Return])
+            assert w.confirm("t", "x", default_yes=True) is False
+            # 既定は「いいえ」。← で「はい」へ移って Enter → True
+            press([Qt.Key_Left, Qt.Key_Return])
+            assert w.confirm("t", "x", default_yes=False) is True
+            # 矢印を押さずに Enter なら既定のまま
+            press([Qt.Key_Return])
+            assert w.confirm("t", "x", default_yes=True) is True
+        finally:
+            w.close()
+            w.deleteLater()
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

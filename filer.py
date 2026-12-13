@@ -10360,6 +10360,8 @@ def main() -> int:
         _mac_ctrl_fold()      # 実 Control キーをどの窓でも Ctrl として扱う
     # 窓とタスクバーのアイコン(本家 AfxW 風のドット明朝。affx_icon が持つ)。
     app.setWindowIcon(affx_icon.qicon())
+    if sys.platform == "darwin":
+        filer_shell.set_dock_icon()  # Dock のロケット(Python)をあっふの絵に(setWindowIcon の後でないと上書きされる)
     start_path = _startup_path(sys.argv[1:])
     if not acquire_single_instance():
         # 先客が居る。前面に出してもらって引き返す。フォルダ指定があれば

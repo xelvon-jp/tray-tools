@@ -608,3 +608,51 @@ def ime_restore() -> bool:
             cf.CFRelease(saved)
     except Exception:  # noqa: BLE001
         return False
+
+
+# ---------------------------------------------------------------
+# Dock のアイコンをあっふの絵にする
+# ---------------------------------------------------------------
+# python で起動すると Dock には Python のロケットが出る。起動したあと、アプリのアイコンを
+# あっふの絵(affx_icon、Windows と同じドット明朝)に差し替える。Mac のアイコンらしく
+# 角を丸め、周りに余白を取る(1024 の枠に 824 の本体)。
+def dock_icon_png(size: int = 512) -> bytes:
+    """角丸のアイコンを PNG のバイト列で返す(Qt だけで描く。QApplication が要る)。"""
+    from PySide6.QtCore import QBuffer, QIODevice, QRectF, Qt  # noqa: PLC0415
+    from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath  # noqa: PLC0415
+
+    import affx_icon  # noqa: PLC0415
+
+    image = QImage(size, size, QImage.Format_ARGB32)
+    image.fill(Qt.transparent)
+    body = size * 824 / 1024
+    off = (size - body) / 2
+    radius = body * 0.225
+    painter = QPainter(image)
+    painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(off, off, body, body), radius, radius)
+    painter.setClipPath(path)
+    painter.fillRect(QRectF(off, off, body, body), QColor("white"))
+    painter.drawPixmap(int(off), int(off), affx_icon.render(int(body)))
+    painter.end()
+    buffer = QBuffer()
+    buffer.open(QIODevice.WriteOnly)
+    image.save(buffer, "PNG")
+    return bytes(buffer.data())
+
+
+def set_dock_icon() -> bool:
+    """Dock のアイコンをあっふの絵にする。できなければ False(Python のままでも使える)。"""
+    try:
+        from AppKit import NSApplication, NSImage  # noqa: PLC0415
+        from Foundation import NSData  # noqa: PLC0415
+
+        data = dock_icon_png()
+        image = NSImage.alloc().initWithData_(NSData.dataWithBytes_length_(data, len(data)))
+        if image is None:
+            return False
+        NSApplication.sharedApplication().setApplicationIconImage_(image)
+        return True
+    except Exception:  # noqa: BLE001
+        return False

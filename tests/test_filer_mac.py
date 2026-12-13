@@ -174,6 +174,17 @@ def test_window_mac_branches():
             QApplication.processEvents()
 
 
+def test_modifier_name_on_screen_is_cmd():
+    """Mac では Ctrl+○ が Cmd+○ で動くので、画面の案内も Cmd と出す(Windows は Ctrl のまま)。"""
+    import filer_preview
+    import filer_renemo
+    import filer_video
+    import filer_viewer
+    for mod in (filer_preview, filer_renemo, filer_video, filer_viewer):
+        assert mod._CTRL == "Cmd", mod
+    assert "Cmd+Enter" in filer_preview.VIEWER_HINT and "Ctrl" not in filer_preview.VIEWER_HINT
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

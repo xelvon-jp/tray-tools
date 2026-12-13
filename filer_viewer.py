@@ -13,6 +13,7 @@
 # 文字コードは BOM → UTF-8 として正しいか(先頭の数 MB) → cp932 の順に決める。
 # 手で切り替えるキーはあふｗと同じ(Shift+O/S/U/I/E/J)。
 import os
+import sys
 import threading
 import time
 from array import array
@@ -44,6 +45,8 @@ from text_encoding import (  # noqa: F401  (再 export が目的)
     find_in_line,
     newline_of,
 )
+
+_CTRL = "Cmd" if sys.platform == "darwin" else "Ctrl"  # 画面に出す修飾キーの名前(Mac は Cmd。docs/mac-port.md)
 
 DETECT_BYTES = 4 * 1024 * 1024   # UTF-8 として正しいかを見る長さ
 INDEX_CHUNK = 4 * 1024 * 1024    # 索引作りで一度に読む長さ
@@ -596,7 +599,7 @@ class TextViewer(QWidget):
         top = self.area.verticalScrollBar().value() + 1
         status = f"{label}  {lines}  {top:,}行目  TAB{self.tab_width}"
         if self.embedded:
-            status += "  Enter/Esc: 閉じる  E: 編集  Ctrl+Enter: メニュー  Tab: 一覧へ"
+            status += f"  Enter/Esc: 閉じる  E: 編集  {_CTRL}+Enter: メニュー  Tab: 一覧へ"
         if getattr(self, "rich", None) is not None:
             status += "  整形表示（R: ソース）" if self.render_mode else "  ソース表示（R: 整形）"
         if self.index.error:

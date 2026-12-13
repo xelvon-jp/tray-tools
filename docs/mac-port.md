@@ -88,5 +88,18 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 未移植で残る Windows 専用: `filer_contextmenu.py`(COM。「Box.com で開く」も)、WinMerge 探し(winreg)、
   `command_launcher.py` の実行、DEFAULT_SHELL(powershell.exe。Mac の F9 は Terminal を開くので影響なし)。
 
+#### 2026-12-13(続き) Mac 実機の画面で確かめた結果と、Windows 版との操作感の差
+- 実機(別枠の設定で別起動)で確認できた: Enter で .txt が内蔵ビュア・F7 の4項目メニュー・フラット表示(Option+B)・
+  zip 作成(P → メニュー → 名前の窓)・E で EDDy・3000件のフォルダが1秒以内に出る。
+- **Ctrl と Cmd**: Windows の Ctrl+○ は Mac では Cmd+○ で動く(Qt の既定の入れ替わり)。実機で Cmd+G の頭文字ジャンプが動き、
+  Mac の実 Ctrl(Qt では Meta)は handle_key の「Win キーとの組み合わせは使わない」で無視される(Ctrl+G は何も起きない)。
+- メニュー(P の圧縮メニューなど)は「文字キーで選ぶだけ・Enter で実行」という Windows と同じ設計で、Mac でも同じに動く
+  (最初「文字キーが効かない」と見たのは見誤り)。
+- 直した差: 画面に出る「Ctrl+Enter」などの案内を Mac では「Cmd+Enter」に(`filer_viewer.py`・`filer_preview.py`・
+  `filer_video.py`・`filer_renemo.py` の `_CTRL`。Windows は従来どおり Ctrl)。`tests/test_filer_mac.py` に1件足した。
+- 残る差(意図どおりなので直さない): F7 は Mac 用の4項目メニュー、F9/F10 は Terminal/Finder、字は Menlo、パス区切りは `/`。
+- 未確認: Cmd+Q(この環境から送れない)、Windows 画面との字の大きさ・行の高さの見比べ。
+- 迷う点: Mac の実 Ctrl も Ctrl として効かせるか(いまは無視)。Ctrl+Space などは macOS が先に取る組み合わせもある。
+
 ### Windows 側（pull してテストした結果）
 （まだありません）

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPen
@@ -26,6 +27,9 @@ SEEK_STEP_MS = 5000         # ←→ の移動量
 END_MARGIN_MS = 150         # 終わりのこの手前で止める
 HINT_SHOW_MS = 3000         # 再生を始めてから、操作の案内を出しておく時間
 ACCENT = "#ff3b30"          # 進み具合の線の色(YouTube ショートの赤)
+
+
+_CTRL = "Cmd" if sys.platform == "darwin" else "Ctrl"  # 画面に出す修飾キーの名前(Mac は Cmd。docs/mac-port.md)
 
 
 def format_time(ms: int) -> str:
@@ -480,7 +484,7 @@ class VideoPlayerView(QWidget):
             self._ended = True
             self.update()
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
-            self._error = "この動画は内蔵プレーヤで再生できません（Ctrl+Enter のメニューから別のアプリで開けます）"
+            self._error = f"この動画は内蔵プレーヤで再生できません（{_CTRL}+Enter のメニューから別のアプリで開けます）"
             self.update()
 
     def _on_error(self, _error, message: str = "") -> None:
@@ -583,7 +587,7 @@ class VideoPlayerView(QWidget):
             painter.setFont(small)
             painter.setPen(QColor(255, 255, 255, 190))
             hint = ("↑↓ 前後の" + ("曲" if self._audio else "動画")
-                    + "   ←→ 5秒   Space 一時停止   Esc 戻る   Ctrl+Enter メニュー")
+                    + f"   ←→ 5秒   Space 一時停止   Esc 戻る   {_CTRL}+Enter メニュー")
             painter.drawText(QRectF(10, 6, w - 20, 22), Qt.AlignLeft | Qt.AlignVCenter, hint)
         painter.end()
 

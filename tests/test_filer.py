@@ -2265,6 +2265,7 @@ def test_window_preview_text_viewer():
     """V / F3: テキストは反対窓に簡易テキストビュアで出る(全文。200 行で切れない)。
     ↑↓ で別のファイルへ移ると読み替わり、Tab / Enter でビュアへ入り、Esc で一覧へ戻る。"""
     import filer
+    import filer_preview
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent
     from PySide6.QtTest import QTest
@@ -2311,7 +2312,7 @@ def test_window_preview_text_viewer():
             assert pv.header.text().startswith("Preview")
             key(Qt.Key_Return)
             assert w.viewer_mode and pv.viewer_mode and w.preview_on
-            assert pv.header.text().startswith("◆ VIEWER") and "Ctrl+Enter" in pv.header.text()
+            assert pv.header.text().startswith("◆ VIEWER") and (filer_preview._CTRL + "+Enter") in pv.header.text()
             # ビュアの中: Esc / Enter は見終わった(done)、Tab は一覧へ(leave)、
             # E は編集(edit)、Ctrl+Enter はメニュー(menu)。閉じはしない
             menus = []

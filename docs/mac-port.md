@@ -54,4 +54,7 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 差分の読み合わせ: Windows では `_os_startfile()`／`launcher._startfile()` が `os.startfile` を呼ぶときに
   毎回引くので、テストの差し替えも効く。explorer.exe・F7/F9/F10 の Windows 側の処理は、darwin の分岐の後ろで
   変わっていない。`drive + os.sep` も Windows では今までどおり `C:\`。
-- 目視（あっふを起動しての確認）はまだ。
+- 目視（ブランチ版を起動して確認。陽太さん OK のうえで）: 一覧の表示（区切り ¥・MS ゴシック・下のキー表示 PowerShell/Explorer）、
+  Enter（フォルダへ入る・.. で上がる・.txt は内蔵ビュア）、F7（Windows の右クリックメニュー）、F9（PowerShell がそのフォルダで開く）、
+  F10（エクスプローラーがそのフォルダで開く）、G（文字列検索。サブフォルダの中まで見つかる）、Shift+F（N/E/P/Q のメニュー。
+  E は es.exe で見つかる）、どれも従来どおり。F4 は main でも割り当てが無く何も起きない（編集は E）。

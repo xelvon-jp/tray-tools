@@ -39,4 +39,19 @@ Windows 側の確認結果は main に別のコミットで足す。
 （まだありません）
 
 ### Windows 側（pull してテストした結果）
-（まだありません）
+#### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）
+- 結果: **このブランチで増えた失敗は 0 件**。落ちたものは全部 main（bd76420）でも同じように落ちる。
+- 流したもの: `tests/test_filer.py`（`--full` 相当で 232 件。重い窓テストも1件ずつ流した）、
+  `test_launcher.py`・`test_command_launcher.py`・`test_filer_box.py`・`test_filer_diff.py`・
+  `test_filer_weblinks.py`（全部通過）、`test_filer_mac.py`（Windows では何もしない。そのとおり）。
+- main でも同じに落ちる（以前からの失敗。移植の失敗と取り違えないこと）:
+  - `test_search_menu_shift_f`: Shift+F のメニューに「N 名前検索」が増えたのにテストが古いまま。
+  - `test_viewer_nav_callback_from_pane`・`test_window_archive`・`test_window_keys_and_operations`・
+    `test_window_transfer_com_init`、`test_window_frecency_jump`・`test_window_history_view`（一覧の読み込みが終わらない）。
+  - `test_window_title_shows_version`: 版の代わりにコミットの短い名前が出る（git worktree の切り離し状態で流したため。環境のせい）。
+  - 90 秒で終わらない: `test_window_e_key_opens_eddy`・`test_window_flat_view`・`test_window_zip_create`。
+  - 全部を1本で流すと `test_window_copy_tree`（クリップボード）で止まる。単体なら通る（順番の影響）。
+- 差分の読み合わせ: Windows では `_os_startfile()`／`launcher._startfile()` が `os.startfile` を呼ぶときに
+  毎回引くので、テストの差し替えも効く。explorer.exe・F7/F9/F10 の Windows 側の処理は、darwin の分岐の後ろで
+  変わっていない。`drive + os.sep` も Windows では今までどおり `C:\`。
+- 目視（あっふを起動しての確認）はまだ。

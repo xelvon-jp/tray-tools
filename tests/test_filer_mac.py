@@ -404,6 +404,19 @@ def test_row_height_matches_windows():
             w.deleteLater()
 
 
+def test_dock_icon_png_is_rounded():
+    """Dock のアイコン: PNG が作れ、四隅は透明(角丸・余白)で、中心は不透明。"""
+    import filer_shell_mac as sh
+    from PySide6.QtGui import QImage
+    from test_filer import _qapp
+    _qapp()
+    data = sh.dock_icon_png(256)
+    image = QImage.fromData(data, "PNG")
+    assert (image.width(), image.height()) == (256, 256)
+    assert image.pixelColor(0, 0).alpha() == 0 and image.pixelColor(255, 255).alpha() == 0
+    assert image.pixelColor(128, 128).alpha() == 255
+
+
 def test_picker_ime_off_and_restore():
     """ピッカーを開くとき入力ソースを英数(ABC)にし、閉じたら元へ戻す(Windows の「IME を切る」に当たる)。"""
     import ctypes

@@ -120,6 +120,10 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 一覧の行の高さを Windows に合わせた(Mac のみ)。Windows は MS ゴシックで「行の高さ = 字のピクセル換算」(10pt→13px、11pt→15px、14pt→19px)だが、Menlo は同じ大きさで約2px高い(10pt で 15px)ため、`min(字の高さ, pt×96/72)` に固定。実機で字の下が欠けないことを確認。全角幅(Windows は半角の2倍、Menlo は約1.67倍)はフォントの都合で未対応(日本語等幅フォントの追加が要る)。
 - 実機確認の結果: Shift+F5 の再起動ダイアログ(左右キー切替)、Cmd+H、Cmd+Q はいずれも問題なし。
 
+### 2026-12-13(続き2) ブランチ `mac-port/dock-icon`: Dock のアイコン
+- python で起動すると Dock に Python のロケットが出ていた。起動後に `filer_shell_mac.set_dock_icon()` で、あっふの絵(affx_icon)を角丸・余白付きに描いて差し替える(NSApplication.setApplicationIconImage_)。`app.setWindowIcon` の後で呼ぶ(前だと上書きされる)。実機で確認。
+- 起動用に `~/Applications/あっふ.app`(osacompile で作った小さなアプリ。リポジトリには入れていない)を Dock に置いている。作り方: `osacompile -o ~/Applications/あっふ.app -e 'do shell script "cd \"$HOME/claude/tray-tools\" && nohup \"$HOME/.venvs/tray-tools-mac/bin/python\" -u filer.py >/dev/null 2>&1 &"'`、アイコンは Contents/Resources/applet.icns を差し替えて codesign し直す。
+
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）
 - 結果: **このブランチで増えた失敗は 0 件**。落ちたものは全部 main（bd76420）でも同じように落ちる。

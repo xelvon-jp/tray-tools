@@ -785,40 +785,49 @@ class FileView(QTableView):
 
 
 class _ArrowButtonsFilter(QObject):
-    """Mac の確認窓で ← → ↑ ↓ を押すと、ボタンを移れるようにする(Windows の確認窓は矢印で移れる。
-    Mac の Qt の確認窓は既定では移れない)。移った先が既定のボタンになり、Enter で押せる。"""
+    """Mac 用: ダイアログのボタンを左右(上下)キーで切り替える(Windows の感覚に合わせる)。
 
-    def __init__(self, box):
-        super().__init__(box)
-        self.box = box
-        for button in box.buttons():
-            button.installEventFilter(self)
-        box.installEventFilter(self)
+    アプリ全体に1つ掛ける。フォーカスが QDialogButtonBox のボタンにあるときだけ働くので、
+    入力欄の中のカーソル移動は邪魔しない。"""
 
     def eventFilter(self, obj, event):
         if event.type() != QEvent.KeyPress or event.modifiers() & (
                 Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier):
             return False
         step = {Qt.Key_Left: -1, Qt.Key_Up: -1, Qt.Key_Right: 1, Qt.Key_Down: 1}.get(event.key())
-        if step is None:
+        if step is None or not isinstance(obj, QPushButton):
             return False
-        buttons = sorted((b for b in self.box.buttons() if b.isVisible() and b.isEnabled()),
-                         key=lambda b: (b.mapTo(self.box, b.rect().topLeft()).y(),
-                                        b.mapTo(self.box, b.rect().topLeft()).x()))
+        box = obj.parentWidget()
+        while box is not None and not isinstance(box, QDialogButtonBox):
+            box = box.parentWidget()
+        if box is None:
+            return False
+        buttons = sorted((b for b in box.buttons() if b.isVisible() and b.isEnabled()),
+                         key=lambda b: (b.mapTo(box, b.rect().topLeft()).y(),
+                                        b.mapTo(box, b.rect().topLeft()).x()))
         if len(buttons) < 2:
             return False
-        current = next((b for b in buttons if b.hasFocus()), None) or self.box.defaultButton() \
-            or buttons[0]
-        index = buttons.index(current) if current in buttons else 0
-        target = buttons[(index + step) % len(buttons)]
-        self.box.setDefaultButton(target)
+        current = obj if obj in buttons else buttons[0]
+        target = buttons[(buttons.index(current) + step) % len(buttons)]
+        target.setDefault(True)
         target.setFocus()
         return True
 
 
-def _mac_arrow_buttons(box) -> None:
-    if sys.platform == "darwin":
-        _ArrowButtonsFilter(box)
+def _mac_arrow_buttons(box=None) -> None:
+    """Mac のとき、アプリ全体に左右キーのボタン切り替えを入れる(一度だけ)。
+    box を渡す呼び方は従来の互換(テストなどで QApplication 直後に呼ばれる)。"""
+    global _ARROW_FILTER
+    if sys.platform != "darwin":
+        return
+    app = QApplication.instance()
+    if app is None or _ARROW_FILTER is not None:
+        return
+    _ARROW_FILTER = _ArrowButtonsFilter(app)
+    app.installEventFilter(_ARROW_FILTER)
+
+
+_ARROW_FILTER = None
 
 
 class ListBridge(QObject):
@@ -10296,6 +10305,7 @@ def main() -> int:
     if sys.platform == "darwin":
         core.COMMAND_SHORT_NAMES.update({"open_shell": "Terminal", "open_explorer": "Finder"})
         filer_shell.scale_fonts_like_windows()  # 字を Windows と同じ大きさに(docs/mac-port.md)
+        _mac_arrow_buttons()  # ダイアログのボタンを左右キーで切り替える(全ダイアログ共通)
     # 窓とタスクバーのアイコン(本家 AfxW 風のドット明朝。affx_icon が持つ)。
     app.setWindowIcon(affx_icon.qicon())
     start_path = _startup_path(sys.argv[1:])

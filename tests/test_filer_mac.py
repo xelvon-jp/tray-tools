@@ -283,6 +283,64 @@ def test_confirm_box_moves_buttons_with_arrow_keys():
             w.deleteLater()
 
 
+def test_input_dialog_moves_buttons_with_arrow_keys():
+    """入力窓(QInputDialog)でも、ボタンにフォーカスがあるとき ← → で切り替わる。
+    文字を打つ欄の中では ← → はカーソル移動のまま。"""
+    import filer
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QInputDialog, QLineEdit
+    from test_filer import _qapp
+    _qapp()
+    filer._mac_arrow_buttons()
+    dialog = QInputDialog()
+    dialog.setTextValue("abc")
+    dialog.show()
+    QApplication.processEvents()
+    edit = dialog.findChild(QLineEdit)
+    box = dialog.findChild(QDialogButtonBox)
+    ok, cancel = box.button(QDialogButtonBox.Ok), box.button(QDialogButtonBox.Cancel)
+    try:
+        edit.setFocus()
+        edit.setCursorPosition(1)
+        QTest.keyClick(edit, Qt.Key_Right)
+        assert edit.cursorPosition() == 2, edit.cursorPosition()   # 欄の中は邪魔しない
+        ok.setFocus()
+        QTest.keyClick(ok, Qt.Key_Right)
+        assert cancel.hasFocus() and cancel.isDefault()
+        QTest.keyClick(cancel, Qt.Key_Left)
+        assert ok.hasFocus()
+    finally:
+        dialog.close()
+
+
+def test_eddy_real_ctrl_acts_as_ctrl():
+    """EDDy でも実際の Control キー(Qt では Meta)が Ctrl として働く。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QAction, QKeySequence
+    from PySide6.QtTest import QTest
+    import test_editor_window as tw
+    from test_filer import _qapp
+    tw.APP = _qapp()                      # すでにあるアプリを使う(二つは作れない)
+    window = tw.make_window()
+    try:
+        edit = window._edit
+        edit.setPlainText("one two")
+        edit.setFocus()
+        # Ctrl+A(全選択)
+        QTest.keyClick(edit, Qt.Key_A, Qt.MetaModifier)
+        assert edit.textCursor().selectedText() == "one two", edit.textCursor().selectedText()
+        # 窓のアクション(ショートカットが Ctrl+〜 のもの)を、Meta でも起こせる
+        target = next(a for a in window.findChildren(QAction)
+                      if a.isEnabled() and a.shortcut() == QKeySequence("Ctrl+F"))
+        hits = []
+        target.triggered.connect(lambda *a: hits.append(1))
+        QTest.keyClick(edit, Qt.Key_F, Qt.MetaModifier)
+        assert hits, "Meta+F でアクションが動かない"
+    finally:
+        tw.discard_close(window)
+
+
 def test_picker_ime_off_and_restore():
     """ピッカーを開くとき入力ソースを英数(ABC)にし、閉じたら元へ戻す(Windows の「IME を切る」に当たる)。"""
     import ctypes

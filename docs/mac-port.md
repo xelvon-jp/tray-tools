@@ -142,3 +142,12 @@ Windows 側の確認結果は main に別のコミットで足す。
   E は es.exe で見つかる）、どれも従来どおり。F4 は main でも割り当てが無く何も起きない（編集は E）。
 - 目視の追加（試験が 90 秒で止まった 3 件を画面で確認）: E（内蔵エディタ EDDy で開く）、Alt+B（フラット表示の入り切り。サブフォルダのファイルまで一覧に出る）、
   P → Z（マークした f1.txt が相手ペインに f1.zip として作られ、中身も正しい）、どれも従来どおり。
+
+#### 2026-12-13 続き 追加コミットの Windows 回帰確認と main への取り込み（PC のアカリ）
+- 確認した範囲: b5416a1・bf3246e・455c4a1・2fe0ac0・b94cb3b・6733316・2ea59f1・43b8bec（凍結時の先頭）。
+  どれも Windows に影響する失敗は無し。test_editor_window は main もブランチも 183/186 で落ちる2件も同じ。
+  test_unified_picker 36/36、test_editor_keymap・test_editor_macros・test_filer_box も通った。
+  test_filer.py は全件ではなく、更新・EDDy 連携・確認窓・ピッカー・ビュア・renemo・フォント関連を選んで流した（落ちたのは main でも落ちる既知のもののみ）。
+- Windows 側のフォント実測（Mac の行の高さ調整の基準）: MS Gothic 10pt は 13px（M 7.0・あ 14.0）、11pt は 15px、14pt は 19px。
+- 取り込み: mac-port/filer（43b8bec）を main に `merge --no-ff`。Mac 側は取り込み後に陽太さんの指示で main へ切り替える。
+

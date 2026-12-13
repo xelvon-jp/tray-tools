@@ -375,6 +375,35 @@ def test_real_ctrl_works_in_viewer_and_dialogs():
         w.close()
 
 
+def test_row_height_matches_windows():
+    """一覧の行の高さは Windows(MS ゴシック: 10pt→13px, 11pt→15px, 14pt→19px)と同じ。"""
+    import filer
+    import filer_shell_mac
+    from test_filer import _make_tree, _qapp, _wait
+    _qapp()
+    filer_shell_mac.scale_fonts_like_windows()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right)}},
+                              str(settings_path))
+        w.show()
+        w.start()
+        _wait(w)
+        try:
+            pane = w.active
+            for pt, px in ((10, 13), (11, 15), (14, 19)):
+                font = pane.pane_font
+                font.setPointSize(pt)
+                pane.apply_font(font)
+                assert pane.view.verticalHeader().defaultSectionSize() == px, \
+                    (pt, pane.view.verticalHeader().defaultSectionSize())
+        finally:
+            w.close()
+            w.deleteLater()
+
+
 def test_picker_ime_off_and_restore():
     """ピッカーを開くとき入力ソースを英数(ABC)にし、閉じたら元へ戻す(Windows の「IME を切る」に当たる)。"""
     import ctypes

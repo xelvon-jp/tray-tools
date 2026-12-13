@@ -1180,7 +1180,12 @@ class Pane(QWidget):
         # 字より数px高く、一覧が間延びして見える。最小の高さも外しておかないと縮まない。
         header = self.view.verticalHeader()
         header.setMinimumSectionSize(1)
-        header.setDefaultSectionSize(fm.height())
+        row_height = fm.height()
+        if sys.platform == "darwin":
+            # Windows の MS ゴシックは「字の高さ = ピクセル換算の字の大きさ」(10pt→13px)。
+            # Menlo は同じ大きさでも2px高いので、Windows の行の高さに合わせる。
+            row_height = min(row_height, max(1, round(self.pane_font.pointSizeF() * 96 / 72)))
+        header.setDefaultSectionSize(row_height)
         self._col_widths = {
             col: fm.horizontalAdvance(sample) + 8
             for col, sample in ((COL_EXT, ".MMMMM"), (COL_SIZE, "9,999,999,999 "),

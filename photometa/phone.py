@@ -107,6 +107,13 @@ def lan_ip() -> str:
         return "127.0.0.1"
 
 
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def _size_text(n: int) -> str:
     if n < 1024:
         return f"{n} bytes"
@@ -499,7 +506,8 @@ class ShareServer:
 
     # --- 応答の中身 ---
     def _index_html(self) -> bytes:
-        media = [{"i": i, "name": os.path.basename(p), "type": share_type(p)}
+        media = [{"i": i, "name": os.path.basename(p), "type": share_type(p),
+                  "size": _file_size(p)}
                  for i, p in enumerate(self.files) if share_type(p)]
         hint = "画像は長押しすると「写真に追加」できます。"
         parts = [
@@ -515,6 +523,13 @@ class ShareServer:
             "background:#3b6cff;color:#fff;touch-action:manipulation}"
             "#share button.part{background:#2a2f5a;font-size:16px}"
             "#share button:disabled{opacity:.6}#share-msg{color:#ffd27a}"
+            ".share-group{display:flex;align-items:center;gap:12px;min-height:48px;"
+            "padding:6px 8px;margin:4px 0;border-radius:10px;background:#1e2145;"
+            "font-size:16px;touch-action:manipulation}"
+            ".share-group input{width:28px;height:28px;flex:none;margin:0}"
+            "#share button.link{display:inline-block;width:auto;background:none;"
+            "color:#8ab4ff;text-decoration:underline;padding:10px 12px;margin:0 8px 0 0;"
+            "font-size:16px}"
             "</style></head><body>",
             f"<h1>{html.escape(self.app_name)} から受け取る</h1>",
             f"<p>{len(self.files)}件のファイルです。"
@@ -689,8 +704,9 @@ class ShareServer:
 # 押してから全ファイルを fetch するとそうなりうるので、断られたら「準備できました。
 # もう一度押してください」にして、2回目はすぐ共有する(読み込んだ分は持っておく)。
 # 件数が多いと iOS が失敗したり Safari のメモリが足りなくなったりするので、
-# SHARE_CHUNK 件ずつのボタンも出す(SHARE_ALL_MAX を超えたら分けたボタンだけ)。
-# 共有し終えた分は手放す(メモリを空ける)。
+# SHARE_CHUNK 件ずつの区間にチェックボックスを付け、チェックした区間をまとめて共有する
+# (何件まで共有できるかを自分で試せる)。SHARE_ALL_MAX 以下なら「全部」のボタンも出す。
+# チェックを変えたら不要になった読み込み済みの分は手放す。共有し終えた分も手放す。
 _SHARE_JS = r"""
 (function () {
   "use strict";
@@ -709,7 +725,18 @@ _SHARE_JS = r"""
   var buttons = document.getElementById("share-buttons");
   var msg = document.getElementById("share-msg");
   var cache = {};  // 番号 → File(読み込み済み)
+  var sharers = [];  // 準備済みの分を持つボタン(チェック変更で手放させる)
   function say(text) { msg.textContent = text; }
+
+  function mb(bytes) { return (bytes / 1048576).toFixed(1); }
+  function total(items) {
+    var n = 0;
+    items.forEach(function (m) { n += m.size || 0; });
+    return n;
+  }
+  function describe(items) {
+    return items.length + "件・約" + mb(total(items)) + " MB";
+  }
 
   function fetchAll(items, progress) {
     var done = 0;
@@ -728,70 +755,152 @@ _SHARE_JS = r"""
     }));
   }
 
-  function makeButton(items, label, cls) {
+  // getItems() は共有する分(元の並び)、getLabel() はボタンの文字。
+  function makeButton(getItems, getLabel, cls) {
     var b = document.createElement("button");
     b.type = "button";
-    b.textContent = label;
     if (cls) { b.className = cls; }
-    var ready = null;
-    function share(files) {
+    var ready = null;  // {key, files}: 読み込み済みで共有を待つ分
+    var busy = false;
+    function key(items) { return items.map(function (m) { return m.i; }).join(","); }
+    function refresh() { if (!busy) { b.textContent = getLabel(); } }
+    function release() { ready = null; }
+    sharers.push({release: release, refresh: refresh});
+
+    function share(items, files) {
+      var tried = "（" + describe(items) + " を共有しようとしました）";
       var data = {files: files};
       if (!navigator.canShare(data)) {
-        say("この件数・種類はまとめて共有できません。分けて試してください。");
+        say("この件数・種類はまとめて共有できません。分けて試してください。" + tried);
         return;
       }
       navigator.share(data).then(function () {
-        say(label + "：共有しました。");
+        say("共有しました（" + describe(items) + "）。");
         ready = null;
-        b.textContent = label;
         items.forEach(function (m) { delete cache[m.i]; });
+        refresh();
       }).catch(function (e) {
         var name = (e && e.name) || "Error";
-        if (name === "AbortError") { return; }  // 共有シートを閉じただけ
-        if (name === "NotAllowedError") {
-          b.textContent = "準備できました。もう一度押すと共有します";
-          say("うまくいかないときは、分けて共有してください。");
+        if (name === "AbortError") {  // 共有シートを閉じただけ
+          say("共有をキャンセルしました" + tried);
           return;
         }
-        say("共有できませんでした（" + name + "）。分けて試してください。");
+        if (name === "NotAllowedError") {
+          b.textContent = "準備できました。もう一度押すと共有します";
+          say("うまくいかないときは、分けて共有してください。" + tried);
+          return;
+        }
+        say("共有できませんでした（" + name + "）。分けて試してください。" + tried);
       });
     }
     b.addEventListener("click", function () {
-      if (b.disabled) { return; }
-      if (ready) { share(ready); return; }
+      if (b.disabled || busy) { return; }
+      var items = getItems();
+      if (!items.length) { return; }
+      if (ready && ready.key === key(items)) { share(items, ready.files); return; }
+      busy = true;
       b.disabled = true;
       say("");
       fetchAll(items, function (n) {
         b.textContent = "準備中… " + n + "/" + items.length;
       }).then(function (files) {
-        ready = files;
+        busy = false;
+        ready = {key: key(items), files: files};
         b.disabled = false;
-        b.textContent = label;
-        share(files);
+        b.textContent = getLabel();
+        share(items, files);
       }).catch(function (e) {
+        busy = false;
         b.disabled = false;
-        b.textContent = label;
-        say("読み込めませんでした（" + e.message + "）。");
+        b.textContent = getLabel();
+        say("読み込めませんでした（" + e.message + "）。（" + describe(items) +
+            " を共有しようとしました）");
       });
     });
-    return b;
+    b.textContent = getLabel();
+    return {el: b, refresh: refresh};
+  }
+
+  // チェックのたびに、選ばれなかった分の読み込み済みデータを手放す(メモリを抱えない)。
+  function evict(keep) {
+    var changed = false;
+    Object.keys(cache).forEach(function (k) {
+      if (!keep[k]) { delete cache[k]; changed = true; }
+    });
+    if (changed) { sharers.forEach(function (s) { s.release(); }); }
   }
 
   if (MEDIA.length <= ALL_MAX) {
     buttons.appendChild(makeButton(
-      MEDIA, "まとめて写真に保存（共有）全" + MEDIA.length + "件", ""));
+      function () { return MEDIA; },
+      function () { return "まとめて写真に保存（共有）全" + MEDIA.length + "件"; },
+      "").el);
   }
+
   if (MEDIA.length > CHUNK) {
-    var note = document.createElement("p");
-    note.textContent = MEDIA.length <= ALL_MAX
-        ? "うまくいかないときは、分けて共有してください:"
-        : "件数が多いので、" + CHUNK + "件ずつ共有してください:";
-    buttons.appendChild(note);
+    var groups = [];
     for (var start = 0; start < MEDIA.length; start += CHUNK) {
-      var part = MEDIA.slice(start, start + CHUNK);
-      buttons.appendChild(makeButton(
-        part, (start + 1) + "〜" + (start + part.length) + "件を共有", "part"));
+      groups.push(MEDIA.slice(start, start + CHUNK));
     }
+    var note = document.createElement("p");
+    note.textContent = "うまくいかないときは、" + CHUNK +
+        "件ごとの区間にチェックして、チェックした分をまとめて共有してください" +
+        "（複数チェックすると " + CHUNK + "・" + (CHUNK * 2) + "・" + (CHUNK * 3) +
+        "…件と試せます）:";
+    buttons.appendChild(note);
+
+    var tools = document.createElement("p");
+    tools.className = "share-tools";
+    var allOn = document.createElement("button");
+    allOn.type = "button"; allOn.className = "link"; allOn.textContent = "全部チェック";
+    var allOff = document.createElement("button");
+    allOff.type = "button"; allOff.className = "link"; allOff.textContent = "全部外す";
+    tools.appendChild(allOn); tools.appendChild(allOff);
+    buttons.appendChild(tools);
+
+    var list = document.createElement("div");
+    list.className = "share-groups";
+    var boxes = groups.map(function (g, gi) {
+      var row = document.createElement("label");
+      row.className = "share-group";
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      var text = document.createElement("span");
+      text.textContent = (gi * CHUNK + 1) + "〜" + (gi * CHUNK + g.length) + "件（約" +
+          mb(total(g)) + " MB）";
+      row.appendChild(cb); row.appendChild(text);
+      list.appendChild(row);
+      return cb;
+    });
+    buttons.appendChild(list);
+
+    function selected() {
+      var items = [];
+      boxes.forEach(function (cb, gi) { if (cb.checked) { items = items.concat(groups[gi]); } });
+      return items;
+    }
+    var go = makeButton(selected, function () {
+      var items = selected();
+      return items.length
+          ? "チェックした分をまとめて共有（" + describe(items) + "）"
+          : "チェックした分をまとめて共有（区間を選んでください）";
+    }, "part");
+    function onChange() {
+      var keep = {};
+      selected().forEach(function (m) { keep[m.i] = true; });
+      evict(keep);
+      go.el.disabled = !selected().length;
+      go.refresh();
+    }
+    boxes.forEach(function (cb) { cb.addEventListener("change", onChange); });
+    allOn.addEventListener("click", function () {
+      boxes.forEach(function (cb) { cb.checked = true; }); onChange();
+    });
+    allOff.addEventListener("click", function () {
+      boxes.forEach(function (cb) { cb.checked = false; }); onChange();
+    });
+    buttons.appendChild(go.el);
+    onChange();
   }
   document.getElementById("hint").textContent =
       "共有シートの「画像を保存」で写真に入ります（ほかのアプリにも送れます）。";

@@ -1293,6 +1293,9 @@ def test_phone_https_share():
             assert "navigator.share" in page and "navigator.canShare" in page
             assert "まとめて写真に保存（共有）" in page
             assert "var CHUNK = 10" in page
+            assert "チェックした分をまとめて共有" in page and "全部チェック" in page
+            assert 'cb.type = "checkbox"' in page and "share-group" in page
+            assert '"size": 203' in page and "を共有しようとしました" in page
             assert '"name": "photo.jpg"' in page and "メモ.txt" in page
             assert '"image/jpeg"' in page and '"i": 1' not in page   # txt は共有に入れない
             r = urllib.request.urlopen(server.url + "f/0", context=context)
@@ -1412,7 +1415,9 @@ def test_phone_share_page_split():
         assert page.count('"type": "image/png"') == 25
         assert '"type": "video/quicktime"' in page          # 動画も共有に入る
         assert "var CHUNK = 10, ALL_MAX = 30" in page
-        assert "件を共有" in page and "MEDIA.slice(start, start + CHUNK)" in page
+        assert "MEDIA.slice(start, start + CHUNK)" in page and 'cb.type = "checkbox"' in page
+        assert "チェックした分をまとめて共有" in page and "全部外す" in page
+        assert page.count('"size": 8') == 25 and '"size": 10}' in page   # 区間の合計MB表示用
         assert "NotAllowedError" in page and "AbortError" in page
         assert "window.isSecureContext" in page
         assert "長押しすると「写真に追加」" in page          # 使えないときの案内

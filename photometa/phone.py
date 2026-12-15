@@ -509,7 +509,9 @@ class ShareServer:
         media = [{"i": i, "name": os.path.basename(p), "type": share_type(p),
                   "size": _file_size(p)}
                  for i, p in enumerate(self.files) if share_type(p)]
-        hint = "画像は長押しすると「写真に追加」できます。"
+        hint = ("画像は長押しすると「写真に追加」できます。"
+                "大きな動画などは、各ファイルの「ダウンロード」を長押しして"
+                "「リンク先のファイルをダウンロードする」を選ぶと受け取れます。")
         parts = [
             "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
@@ -814,7 +816,8 @@ _SHARE_JS = r"""
         b.disabled = false;
         b.textContent = getLabel();
         say("読み込めませんでした（" + e.message + "）。（" + describe(items) +
-            " を共有しようとしました）");
+            " を共有しようとしました）大きなファイルは、各ファイルの「ダウンロード」を長押しして"
+            + "「リンク先のファイルをダウンロードする」を選んでください。");
       });
     });
     b.textContent = getLabel();

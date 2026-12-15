@@ -155,3 +155,9 @@ Windows 側の確認結果は main に別のコミットで足す。
 - Windows 側のフォント実測（Mac の行の高さ調整の基準）: MS Gothic 10pt は 13px（M 7.0・あ 14.0）、11pt は 15px、14pt は 19px。
 - 取り込み: mac-port/filer（43b8bec）を main に `merge --no-ff`。Mac 側は取り込み後に陽太さんの指示で main へ切り替える。
 
+
+## PC から Mac のフォルダを見る（SMB, 2026-12-13）
+- Mac: システム設定→一般→共有→ファイル共有で Windows ファイル共有をオンにし、yotanagato にチェック（パスワードは本人が入力）。共有名 `yotanagato`＝ホーム全体、yotanagato だけ読み/書き、ゲスト不可。反映は `sudo sharing -e yotanagato -g 000`。
+- PC: `net use \\yotaMacBook-Air.local\yotanagato * /user:yotanagato /persistent:yes`（パスワードは本人が入力）。名前は mDNS で解決でき、IP（DHCP）が変わっても同じパスで開ける。
+- あっふ側の改造は不要。一覧・Enter・Alt+C コピー（50MB を 1.5 秒、ハッシュ一致）を確認。小ファイル100個の作成は約2.2秒。
+- Mac では Documents/Desktop/Downloads は SMB 越しに見えない（macOS のプライバシー保護）。必要なら Mac 側で「フルディスクアクセス」の対象に smbd を許可。

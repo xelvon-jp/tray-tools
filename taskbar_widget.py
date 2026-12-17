@@ -48,6 +48,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+import taskbar_clock
 import taskbar_launcher
 import window_tools
 from capture_grab import device_bounds_to_logical, grab_region
@@ -85,6 +86,11 @@ REBUILD_DELAY_MS = 1000
 
 # タスクバーは常に最前面なので、その上に居続けるには押し上げ続けるしかない。
 TOPMOST_INTERVAL_MS = 500
+
+# 時計の位置と「時計が見えているか」を見直す間隔(ms)。時計の位置は専用スレッドが1秒ごとに
+# 読み直した結果(taskbar_clock.ClockLocator)を使うので、ここは読むだけで軽い。
+# 全画面アプリが前面に来たときに素早く引っ込めたいので、位置の読み直しより短くしてある。
+CLOCK_WATCH_INTERVAL_MS = 300
 # 分単位の表示でも毎秒描き直す。秒がずれた時計は見た目ですぐ分かるので気持ち悪く、
 # 59x31 の再描画1回の負荷は無視できる。
 CLOCK_INTERVAL_MS = 1000
@@ -474,10 +480,8 @@ class TaskbarWidget(QWidget):
 
         self._config = app_settings.setdefault("taskbar_widget", {})
         self._hover = False
-        # 全画面のアプリに譲ってZオーダーの後ろへ回っている最中か。
-        self._behind = False
         # この画面を自前の全画面窓(画面ミラー)が覆っているか。set_app_covered で立てる。
-        # _hidden_by_fullscreen とは別に持つ理由は、あちらのコメントを参照。
+        # 自プロセスの窓は時計の覆い判定で飛ばすので、外から教えてもらう必要がある。
         self._app_covered = False
         # メニューを出している間だけ True。カーソルがメニューへ移ると leaveEvent が
         # 飛んでくるが、その間もアイコンを出したままにするために使う。
@@ -490,6 +494,12 @@ class TaskbarWidget(QWidget):
         self._volume_timer.setSingleShot(True)
         self._volume_timer.timeout.connect(self._apply_volume)
         self._format_warned = False
+        # 色を測るのは最初に出すときだけ。時計の上から外れて戻るたびに撮ると、毎回
+        # 自分を隠して撮り直す羽目になる(測り直しはメニューの「背景色を取り直す」)。
+        self._colors_ready = False
+        # 直近に見つけた時計の矩形(Qt論理座標)と、判定に使う物理px版。見つからなければ None。
+        self._clock = None
+        self._clock_device = None
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -526,6 +536,13 @@ class TaskbarWidget(QWidget):
         self._topmost_timer.setInterval(TOPMOST_INTERVAL_MS)
         self._topmost_timer.timeout.connect(self._on_topmost_tick)
 
+        # 時計に付いて回る・時計が見えていないときは隠す、を見張る。表示中かどうかに
+        # 関わらず動かす(隠れている間に時計が戻ってくるのを拾うため)。start() で動き出し、
+        # stop() と close() で止まる。
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setInterval(CLOCK_WATCH_INTERVAL_MS)
+        self._watch_timer.timeout.connect(self._sync_with_clock)
+
         # アイコンを出している間だけ動かす(enterEvent で開始・leaveEvent で停止)。
         self._audio_timer = QTimer(self)
         self._audio_timer.setInterval(AUDIO_POLL_INTERVAL_MS)
@@ -535,17 +552,26 @@ class TaskbarWidget(QWidget):
     # 表示・非表示
     # ---------------------------------------------------------------
     def start(self) -> bool:
-        """位置を決めて表示する。出せる場所が無ければ False を返す(表示しない)。"""
-        rect = self._resolve_geometry()
-        if rect is None:
-            return False
-        self.setGeometry(rect)
-        self._apply_colors(measure=self._config.get("background_color") in (None, ""))
-        self.show()
-        return True
+        """時計を探して、見つかって見えていれば表示する。出せなければ False を返す。
+
+        False でも見張りは動き続ける(あとから時計が見つかれば出る)。時計を読めない
+        ときに代わりの位置へ出すことはしない: 位置の当てずっぽうが「ずれて見える」
+        原因だったので、読めないなら出さない。"""
+        # 最初の1回は結果が出るまで待つ。待たないと、起動直後は必ず「見つからない」になる。
+        taskbar_clock.get_locator().latest(wait=True)
+        shown = self._sync_with_clock()
+        self._watch_timer.start()
+        return shown
 
     def stop(self) -> None:
+        self._watch_timer.stop()
         self.hide()
+
+    def closeEvent(self, event):
+        # close() だけでは C++ 側の実体が残り、タイマーが回り続けて隠したはずの窓を
+        # 出し直してしまう。
+        self._watch_timer.stop()
+        super().closeEvent(event)
 
     def refresh_background(self) -> None:
         """背景色をいま画面にある色で測り直す(壁紙を変えたとき用)。
@@ -617,62 +643,92 @@ class TaskbarWidget(QWidget):
         書き換えられても本体の色が変わらないようにしておく。"""
         return QColor(self._background), QColor(self._text_color)
 
+    def _find_clock(self):
+        """この画面のタスクバーの時計を (Qt論理座標の矩形, 物理pxの矩形) で返す。無ければ None。
+
+        時計の位置は ClockLocator が UIA で読んだもの。基準にするタスクバー(生成時に
+        受け取った矩形)の中に中心がある時計だけを採る。タスクバーが無くて画面の下端の
+        帯で代用している画面には時計が無いので、ここで None になり、何も出さない。"""
+        for device in taskbar_clock.get_locator().latest():
+            logical = device_bounds_to_logical(device)
+            if not logical.isEmpty() and self._taskbar.contains(logical.center()):
+                return logical, device
+        return None
+
     def _saved_offset(self):
-        """設定に入っているこの画面ぶんの (右端からの余白, 上端からの余白)。無ければ None。
+        """設定に入っているこの画面ぶんの、時計に重ねた位置からのずれ (dx, dy)。無ければ (0, 0)。
 
-        位置は画面ごとに独立して持つ(キーは _screen_key)。知らない画面名しか入って
-        いない settings.json(別のPCから持ってきたもの)は「この画面の分は無い」となって
-        既定位置に落ちるだけで、壊れない。
+        位置は画面ごとに独立して持つ(キーは _screen_key)。基準は時計の中心なので、
+        タスクバーの高さや拡大率が変わっても、時計に対する位置関係が保たれる。
+        設定は手で書き換えられるので、形が違えば黙って (0, 0) へ落とす。
+        なお以前の positions(タスクバーの端からの余白)は使わない。基準が違うため、
+        そのまま読むと時計からずれる。"""
+        offsets = self._config.get("clock_offsets")
+        if not isinstance(offsets, dict):
+            return (0, 0)
+        entry = offsets.get(self.screen_name)
+        if not isinstance(entry, dict):
+            return (0, 0)
+        return (_as_int(entry.get("dx"), 0), _as_int(entry.get("dy"), 0))
 
-        設定は手で書き換えられるので、形が違えば黙って既定へ落とす(書き損じでウィジェットが
-        1つも出ないほうが困る)。"""
-        positions = self._config.get("positions")
-        if not isinstance(positions, dict):
-            return None
-        entry = positions.get(self.screen_name)
-        if not isinstance(entry, dict) or "right" not in entry or "top" not in entry:
-            return None
-        return (
-            _as_int(entry.get("right"), DEFAULT_RIGHT_MARGIN),
-            _as_int(entry.get("top"), DEFAULT_TOP_MARGIN),
-        )
-
-    def _resolve_geometry(self):
-        """表示すべき矩形(Qt論理座標)。出せる場所が無ければ None。
-
-        生成時に渡された基準の矩形と、この画面ぶんの余白だけで決まる。基準を後から
-        乗り換えないので、画面をまたいでドラッグしても位置が飛ばない。
-
-        保存済みの余白はそのまま使う。作業領域(availableGeometry)へのクランプも、
-        タスクバーの中へ引き戻す補正もしない。この窓の居場所であるタスクバーの上は
-        そもそも作業領域から除外されているうえ、補正を入れると「ある高さより下には
-        置けない」ことになる(実際そうなっていた)。
-
-        唯一の例外は、保存した位置がどの画面にも掛からなくなったとき(モニタを外した等)。
-        そのまま出すと二度と掴めないので、そのときだけ既定位置へ戻す。"""
-        if self._taskbar.isEmpty():
-            return None
-
+    def _centered_rect(self, clock: QRect) -> QRect:
+        """時計の中心にウィジェットの中心を合わせた矩形(ずれを足す前)。"""
         height = max(int(self._config.get("height") or 0), MIN_SIZE)
         # 幅は書式で変わる(日付＋曜日と秒付きの時刻では倍近く違う)ので、設定に無ければ
         # 実際に描く文字を測って決める。固定値だと書式を変えたときに端が切れる。
         configured = self._config.get("width")
         width = max(int(configured), MIN_SIZE) if configured else self._measure_width(height)
-
-        offset = self._saved_offset()
-        if offset is None:
-            return QRect(_default_top_left(self._taskbar, width, height), QSize(width, height))
-
-        right_margin, top_margin = offset
-        rect = QRect(
-            self._taskbar.right() + 1 - right_margin - width,
-            self._taskbar.top() + top_margin,
+        return QRect(
+            clock.x() + (clock.width() - width) // 2,
+            clock.y() + (clock.height() - height) // 2,
             width,
             height,
         )
-        if not _is_reachable(rect):
-            return QRect(_default_top_left(self._taskbar, width, height), QSize(width, height))
+
+    def _resolve_geometry(self):
+        """表示すべき矩形(Qt論理座標)。時計が見つからなければ None(出さない)。
+
+        時計の中心に合わせて置き、保存してあるずれ(Ctrl+ドラッグで決めたもの)を足す。
+        基準は読み直すたびに最新の時計の位置なので、拡大率・タスクバーの高さ・解像度が
+        変わっても追従する。"""
+        found = self._find_clock()
+        self._clock, self._clock_device = found if found else (None, None)
+        if self._clock is None or self._taskbar.isEmpty():
+            return None
+        rect = self._centered_rect(self._clock)
+        dx, dy = self._saved_offset()
+        rect.translate(dx, dy)
         return rect
+
+    def _sync_with_clock(self) -> bool:
+        """時計の位置に合わせて出す・動かす・隠す。表示されている状態になれば True。
+
+        隠す条件は、時計を読めない・時計が他の窓(全画面のアプリなど)に覆われている・
+        画面ミラーが覆っている、のどれか。いずれも hide() で隠す(以前は後ろへ回していたが、
+        見張りのタイマーが別にあるので、隠しても戻れる)。"""
+        try:
+            rect = self._resolve_geometry()
+            hidden = (
+                rect is None
+                or self._app_covered
+                or taskbar_clock.clock_is_covered(self._clock_device)
+            )
+            if hidden:
+                if self.isVisible():
+                    self.hide()
+                return False
+            if self._drag_offset is None and rect != self.geometry():
+                self.setGeometry(rect)
+            if not self.isVisible():
+                if not self._colors_ready:
+                    self._apply_colors(
+                        measure=self._config.get("background_color") in (None, ""))
+                    self._colors_ready = True
+                self.show()
+            return True
+        except Exception:
+            _guard("時計への追従", notify=False)
+            return False
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -707,19 +763,6 @@ class TaskbarWidget(QWidget):
             # winId() はネイティブハンドルを必要なら作ってから返す。
             # ctypes へ渡すので int にしておく(HWNDは c_void_p で受ける側の約束)。
             hwnd = int(self.winId())
-            if self._app_covered or self._hidden_by_fullscreen():
-                # 動画の全画面表示などの上に出続けると邪魔でしかない。hide() ではなく
-                # Zオーダーを下げる。隠すと hideEvent でこのタイマーごと止まり、全画面が
-                # 終わったことに気づけなくなる(下げるだけならタイマーは回り続ける)。
-                #
-                # 下げるのは後ろへ回る1回だけ。毎周期やると、全画面の間ずっと他の窓の
-                # Zオーダーを触り続けることになる。
-                if not self._behind:
-                    self._behind = True
-                    window_tools.send_to_back(hwnd)
-                    self._launcher.close_panel()
-                return
-            self._behind = False
             window_tools.push_topmost(hwnd)
         except Exception:
             _guard("最前面への押し上げ", notify=False)
@@ -727,46 +770,19 @@ class TaskbarWidget(QWidget):
     def set_app_covered(self, covered: bool) -> None:
         """自分の画面を、このアプリ自身の全画面窓(画面ミラー)が覆っているかを受け取る。
 
-        _hidden_by_fullscreen では検出できないので外から教えてもらう。あちらは
-        GetForegroundWindow を見るが、ミラー窓は WS_EX_NOACTIVATE(WindowDoesNotAcceptFocus)
-        ＋WA_ShowWithoutActivating で作ってあり、発表の邪魔をしないために「決して前面に
-        ならない」窓だからである。前面になるのは発表者が操作している手元のアプリのままで、
-        その矩形はミラー先の画面を覆わない。結果ここが常に False を返し、ウィジェットは
-        500msごとに push_topmost を続け、同じく500msごとに raise_ するミラー窓と最前面を
-        奪い合って、共有側のモニタでチカチカしていた。
-
-        引っ込め方は全画面アプリのときと同じ(hide せずZオーダーだけ下げる)。hide すると
-        hideEvent でこのタイマーごと止まり、ミラーが終わったことに気付けなくなる。"""
+        ミラー窓は WS_EX_NOACTIVATE(WindowDoesNotAcceptFocus)＋WA_ShowWithoutActivating で
+        作ってあり、前面にならない。そのため時計の覆い判定では自プロセスの窓として
+        飛ばされ、検出できない。外から教えてもらい、覆われている間は隠す
+        (最前面を奪い合って共有側のモニタでチカチカするのを避けるため)。"""
         try:
             covered = bool(covered)
             if covered == self._app_covered:
                 return
             self._app_covered = covered
-            if not covered:
-                # 戻すときは次の周期を待たずに押し上げ直す。ミラーを終えた瞬間に
-                # ウィジェットが消えたままだと、壊れたようにしか見えない。
-                self._behind = False
-            if self.isVisible():
-                self._on_topmost_tick()
+            if self._watch_timer.isActive():
+                self._sync_with_clock()
         except Exception:
             _guard("全画面窓への譲り合いの切り替え", notify=False)
-
-    def _hidden_by_fullscreen(self) -> bool:
-        """自分が乗っている画面を、前面のウィンドウが丸ごと覆っているか。
-
-        判定に使うのは自分の画面だけ。2枚目で動画を全画面にしているときに、1枚目の
-        ウィジェットまで引っ込む必要はない。
-
-        ここで拾えるのは「前面(GetForegroundWindow)になる」窓だけ。前面にならない窓に
-        覆われる場合は set_app_covered で外から教えてもらう。"""
-        screen = _screen_for(self.geometry(), _screens())
-        if screen is None:
-            return False
-        bounds = window_tools.foreground_bounds()
-        if bounds is None:
-            return False
-        # Win32が返すのは物理px。画面の矩形はQtの論理座標なので、換算してから比べる。
-        return device_bounds_to_logical(bounds).contains(screen.geometry())
 
     def _on_audio_tick(self):
         try:
@@ -1042,29 +1058,23 @@ class TaskbarWidget(QWidget):
             _guard("位置の保存")
 
     def _save_position(self) -> None:
-        """いまの位置を「基準の矩形の端からの距離」に直し、この画面ぶんだけ保存する。
+        """いまの位置を「時計の中心に重ねた位置からのずれ」に直し、この画面ぶんだけ保存する。
 
-        保存するのは自分の分だけで、他のウィジェットには一切触らない。画面ごとに独立した
-        位置を持つのが狙いなので、1つ動かしたら全部動く、では画面ごとの調整ができない。
-
-        基準は常に生成時の矩形(self._taskbar)。「いま乗っているタスクバー」を探し直すと、
-        画面をまたいだ瞬間に基準が乗り換わって1画面ぶんずれ、次の再配置でワープする。
-
-        タスクバーから離れた位置でも、そのぶん大きい(あるいは負の)余白として素直に
-        保存される。クランプも丸めもしない。"""
+        保存するのは自分の分だけで、他のウィジェットには一切触らない(画面ごとに独立)。
+        基準は時計の中心。タスクバーの端を基準にしていた頃は、拡大率やタスクバーの高さが
+        変わるとずれたため。クランプも丸めもしない。時計が見つからないときは保存しない
+        (基準が無い)。"""
+        if self._clock is None:
+            return
+        base = self._centered_rect(self._clock)
         rect = self.geometry()
-        positions = self._config.get("positions")
-        positions = dict(positions) if isinstance(positions, dict) else {}
-        positions[self.screen_name] = {
-            # 右端どうし・上端どうしの距離。QRect.right() は最後のピクセルを指すので、
-            # 排他的な右端(right() + 1 / x + width)どうしで引く。
-            "right": self._taskbar.right() + 1 - (rect.x() + rect.width()),
-            "top": rect.y() - self._taskbar.top(),
-        }
+        offsets = self._config.get("clock_offsets")
+        offsets = dict(offsets) if isinstance(offsets, dict) else {}
+        offsets[self.screen_name] = {"dx": rect.x() - base.x(), "dy": rect.y() - base.y()}
         # save_config は settings.json を読み直して taskbar_widget の指定キーだけを
-        # 書き戻す。positions は丸ごと1つのキーなので、他のPCの画面名が入っていても
+        # 書き戻す。clock_offsets は丸ごと1つのキーなので、他のPCの画面名が入っていても
         # このプロセスが読み込んだ内容ごと保たれる(_config には読み込み済みの値がある)。
-        save_config(self.app_settings, self.settings_path, positions=positions)
+        save_config(self.app_settings, self.settings_path, clock_offsets=offsets)
 
     def _popup(self, menu) -> None:
         """通知領域と同じメニューをカーソル位置に出す。

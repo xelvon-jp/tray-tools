@@ -256,6 +256,41 @@ def test_reorder_dialog_moves():
     dialog.deleteLater()
 
 
+def test_place_keeps_volume_bar_on_the_right_near_screen_edge():
+    """画面の右端に近い本体でも、音量バーは項目の列の右に並ぶ(左へ回らない)。
+
+    セカンダリは時計の右の余白が小さく、本体が右に寄る。バーが画面に入らず左隣へ
+    回って、メイン画面と並びが逆になっていた。パネルごと左へずらして右隣に収める。"""
+    from PySide6.QtCore import QRect
+
+    _qapp()
+    screen = QRect(0, -1080, 2560, 1080)
+    saved = launcher._screen_bounds
+    launcher._screen_bounds = lambda _rect: screen
+    try:
+        class Widget:
+            def __init__(self, rect):
+                self._rect = rect
+
+            def geometry(self):
+                return self._rect
+
+        panel = launcher.LauncherPanel.__new__(launcher.LauncherPanel)
+        width, height = 42, 400
+        reserved = launcher.VOLUME_GAP + launcher.VOLUME_WIDTH
+        for anchor in (QRect(2478, 1400, 63, 31), QRect(2486, -40, 63, 31)):
+            panel._widget = Widget(anchor)
+            rect = launcher.LauncherPanel._place(panel, width, height)
+            assert rect.right() + 1 + reserved <= screen.right() + 1, (anchor, rect)
+            assert rect.bottom() + 1 <= anchor.top() or rect.top() == screen.top()
+        # 余裕のある位置では、これまでどおり本体の左半分の真上にそろえる
+        panel._widget = Widget(QRect(1000, -40, 63, 31))
+        rect = launcher.LauncherPanel._place(panel, width, height)
+        assert rect.x() == 1000 + 63 // 4 - width // 2, rect
+    finally:
+        launcher._screen_bounds = saved
+
+
 def main() -> int:
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

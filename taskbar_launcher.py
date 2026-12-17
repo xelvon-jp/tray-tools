@@ -1277,7 +1277,13 @@ class LauncherPanel(QWidget):
         bounds = _screen_bounds(anchor)
         if not bounds.isEmpty():
             # QRect.right()/bottom() は最後のピクセルを指すので、排他的な端は +1。
-            x = min(max(x, bounds.left()), bounds.right() + 1 - width)
+            # 右隣の音量バーが入る幅も見込んで押し戻す。見込まないと、画面の右端に近い
+            # 本体(時計の右の余白が小さいセカンダリなど)では、バーが画面に入らず
+            # 左隣へ回って、画面ごとに並びが逆になる。パネルごと左へずらして、いつも
+            # 「項目の列の右にバー」の並びにそろえる。
+            reserved = VOLUME_GAP + VOLUME_WIDTH
+            x = min(max(x, bounds.left()), bounds.right() + 1 - width - reserved)
+            x = max(x, bounds.left())  # 画面が狭くて両方入らないときは、パネルを優先
             y = min(max(y, bounds.top()), bounds.bottom() + 1 - height)
         return QRect(x, y, width, height)
 
@@ -1318,7 +1324,7 @@ class LauncherPanel(QWidget):
                 panel_rect.height(),
             )
             bounds = _screen_bounds(panel_rect)
-            if not bounds.isEmpty() and rect.right() >= bounds.right():
+            if not bounds.isEmpty() and rect.right() > bounds.right():
                 # 右に入らないときは左隣へ回す。それも無理なら出さない。
                 rect.moveLeft(panel_rect.left() - VOLUME_GAP - VOLUME_WIDTH)
                 if rect.left() < bounds.left():

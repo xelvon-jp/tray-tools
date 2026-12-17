@@ -169,3 +169,8 @@ Windows 側の確認結果は main に別のコミットで足す。
 - PC: `net use \\yotaMacBook-Air.local\yotanagato * /user:yotanagato /persistent:yes`（パスワードは本人が入力）。名前は mDNS で解決でき、IP（DHCP）が変わっても同じパスで開ける。
 - あっふ側の改造は不要。一覧・Enter・Alt+C コピー（50MB を 1.5 秒、ハッシュ一致）を確認。小ファイル100個の作成は約2.2秒。
 - Mac では Documents/Desktop/Downloads は SMB 越しに見えない（macOS のプライバシー保護）。必要なら Mac 側で「フルディスクアクセス」の対象に smbd を許可。
+
+## Windows 側 回帰確認と取り込み: mac-port/menubar（2026-12-18）
+- 差分は filer.py に 15 行（`_mac_own_menubar`: darwin のときだけ空の QMenuBar を窓に付ける）、tests/test_filer_mac.py に1件、docs。Windows の経路は `sys.platform != "darwin"` で即 return。
+- Windows で確認: py_compile・import、test_window_layout_and_font / preview_text_viewer / update_restart / picker_guard_accept_empty / ask_overwrite_defaults が ok、test_unified_picker 36/36、test_editor_keymap 17/17。
+- 取り込み: mac-port/menubar（df3aa5a）を main に `merge --no-ff`。Mac の実機では Ctrl+R の頭文字ジャンプを陽太さん本人が確認済み。EDDy を開いたときのメニューと他の Cmd 系ショートカットの確認は未了（アリス側で実施予定）。

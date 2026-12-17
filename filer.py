@@ -75,6 +75,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
+    QMenuBar,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -830,6 +831,19 @@ def _mac_arrow_buttons(box=None) -> None:
 
 
 _ARROW_FILTER = None
+
+
+def _mac_own_menubar(window) -> None:
+    """Mac のとき、この窓に自前の空のメニューバーを持たせる(Windows では何もしない)。
+
+    Qt は Mac で、メニューバーを持たない窓の前面でも、ほかの窓(EDDy)のメニューバーを
+    全体のメニューとして出す。メニューのキーは Qt のキー処理より先に macOS が拾うので、
+    Cmd+R(EDDy の「検索 → 置換」)が頭文字ジャンプ(Ctrl+R)に届かなかった。窓に空の
+    メニューバーを付けると、あっふの窓の前面では EDDy のメニューが出ず、キーは handle_key へ
+    届く。EDDy の窓の前面では、これまでどおり EDDy 自身のメニューバーが出る。"""
+    if sys.platform != "darwin":
+        return
+    window._mac_menubar = QMenuBar(window)
 
 
 class _MacCtrlFoldFilter(QObject):
@@ -3386,6 +3400,7 @@ class FilerWindow(QWidget):
         self._tracked_threads = []
 
         self.setWindowTitle(filer_update.window_title("", self.version))
+        _mac_own_menubar(self)
         # アプリ既定(main で設定)に加え窓自体にも付ける。タスクバーが
         # 実行ファイル側の汎用アイコンを拾う環境でも窓のアイコンが勝つ。
         self.setWindowIcon(affx_icon.qicon())

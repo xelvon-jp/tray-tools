@@ -124,6 +124,14 @@ Windows 側の確認結果は main に別のコミットで足す。
 - python で起動すると Dock に Python のロケットが出ていた。起動後に `filer_shell_mac.set_dock_icon()` で、あっふの絵(affx_icon)を角丸・余白付きに描いて差し替える(NSApplication.setApplicationIconImage_)。`app.setWindowIcon` の後で呼ぶ(前だと上書きされる)。実機で確認。
 - 起動用に `~/Applications/あっふ.app`(osacompile で作った小さなアプリ。リポジトリには入れていない)を Dock に置いている。作り方: `osacompile -o ~/Applications/あっふ.app -e 'do shell script "cd \"$HOME/claude/tray-tools\" && nohup \"$HOME/.venvs/tray-tools-mac/bin/python\" -u filer.py >/dev/null 2>&1 &"'`、アイコンは Contents/Resources/applet.icns を差し替えて codesign し直す。
 
+### 2026-12-17 ブランチ `mac-port/menubar`: Cmd+R が頭文字ジャンプにならない(EDDy のメニューが先にキーを拾う)
+- 症状: Mac のあっふで Ctrl+R(PC から Command+R で届く)を押すと、上のメニュー「検索」が点滅し、R で始まるファイルへ飛ばない。
+- 原因: FilerWindow は QWidget でメニューバーを持たない。Mac の Qt は、その場合に EDDy(editor/window.py の QMainWindow)のメニューバーを全体のメニューとして出す。「検索 → 置換(&R)…」が Ctrl+R(Mac では Cmd+R。editor/keymap.py の "replace")で、メニューのキーは Qt のキー処理より先に macOS が拾う。そのため handle_key の頭文字ジャンプ(core.initial_jump_char)に届かなかった。System Events で、あっふ(最前面)のメニューバーが「ファイル・編集・検索・表示・マクロ・AI」になっていること、「置換…」の AXMenuItemCmdChar が R であることを確認した。
+- 変更: `filer._mac_own_menubar(window)` を足し、`FilerWindow.__init__` から呼ぶ。Mac のときだけ、窓に空の `QMenuBar` を持たせる(Windows は何もしない)。EDDy の窓の前面では、これまでどおり EDDy 自身のメニューバーが出る。
+- テスト: `tests/test_filer_mac.py::test_filer_window_has_own_empty_menubar`(空のメニューバーが1つあること、Windows 扱いでは付かないこと)。Mac の 18 件は全部通った。
+- Windows への影響: `sys.platform != "darwin"` で何もせずに戻る。import に `QMenuBar` を足した。
+- 未確認: Mac 実機で Cmd+R が頭文字ジャンプになるか、EDDy を開いたときのメニュー、他の Cmd 系ショートカット。Windows での回帰確認(アカリ)。
+
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）
 - 結果: **このブランチで増えた失敗は 0 件**。落ちたものは全部 main（bd76420）でも同じように落ちる。

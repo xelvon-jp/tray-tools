@@ -449,6 +449,34 @@ def test_picker_ime_off_and_restore():
     assert sh.ime_restore() is False           # 覚えていなければ何もしない
 
 
+def test_filer_window_has_own_empty_menubar():
+    """あっふの窓に自前の空のメニューバーがあり(EDDy のメニューが前面で出ない)、
+    Cmd+R が頭文字ジャンプの経路(handle_key)へ届く。Windows の窓にはメニューバーを付けない。"""
+    from PySide6.QtWidgets import QApplication, QMenuBar
+    import filer
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "readme.txt").write_text("r", encoding="utf-8")
+        Path(tmp, "other.txt").write_text("o", encoding="utf-8")
+        win = filer.FilerWindow({})
+        try:
+            bars = win.findChildren(QMenuBar)
+            assert len(bars) == 1 and bars[0] is win._mac_menubar
+            assert bars[0].actions() == []        # 空: Cmd+R などを横取りする項目が無い
+        finally:
+            win.close()
+    # Mac 以外では何もしない(Windows の窓は変えない)
+    saved = filer.sys.platform
+    try:
+        filer.sys.platform = "win32"
+        class Dummy: pass
+        d = Dummy()
+        filer._mac_own_menubar(d)
+        assert not hasattr(d, "_mac_menubar")
+    finally:
+        filer.sys.platform = saved
+
+
 def main() -> int:
     if not IS_MAC:
         print("（Mac 専用のテストです。Windows では何もしません）")

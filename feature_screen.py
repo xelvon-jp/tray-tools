@@ -918,7 +918,7 @@ class ScreenFeature:
             "settings.json の ripple.app_dir に mac_viewer のフォルダを書いて再起動")
         self._ripple_howto_action.setEnabled(False)
         self._ripple_menu.aboutToShow.connect(self._refresh_ripple_menu)
-        self._ripple_timer = QTimer(self)
+        self._ripple_timer = QTimer()
         self._ripple_timer.setInterval(2000)
         self._ripple_timer.timeout.connect(self._poll_ripple)
         self._ripple_timer.start()

@@ -52,6 +52,7 @@ import threading
 from datetime import datetime
 
 import mac_unlock
+import ripple
 import pushover
 import screen_mirror
 import taskbar_launcher
@@ -899,6 +900,30 @@ class ScreenFeature:
             self._mac_unlock_menu.aboutToShow.connect(self._refresh_mac_unlock_menu)
             if self._mac_unlock_cfg.get("enabled"):
                 self._start_mac_unlock()
+
+        # Ripple(別プロジェクト mac_viewer の端専用モードを子プロセスで預かる。ripple.py 参照)。
+        # アイコンは増やさず、設定メニューの中に置く。app_dir が未設定のPCでは
+        # 「場所が未設定」と出して何も起動しない。
+        self._ripple_cfg = self.app_settings.get("ripple", {}) or {}
+        self._ripple = ripple.RippleManager(
+            self._ripple_cfg, (self.app_settings.get("mac_unlock", {}) or {}).get("python", ""))
+        self._ripple_menu = config_menu.addMenu("🌊 Ripple")
+        self._ripple_state_action = self._ripple_menu.addAction("")
+        self._ripple_state_action.setEnabled(False)
+        self._ripple_toggle = self._ripple_menu.addAction("オン／オフ")
+        self._ripple_toggle.setCheckable(True)
+        self._ripple_toggle.triggered.connect(self._toggle_ripple)
+        self._ripple_adjust_action = self._ripple_menu.addAction("つながる範囲を調整", self._adjust_ripple)
+        self._ripple_howto_action = self._ripple_menu.addAction(
+            "settings.json の ripple.app_dir に mac_viewer のフォルダを書いて再起動")
+        self._ripple_howto_action.setEnabled(False)
+        self._ripple_menu.aboutToShow.connect(self._refresh_ripple_menu)
+        self._ripple_timer = QTimer(self)
+        self._ripple_timer.setInterval(2000)
+        self._ripple_timer.timeout.connect(self._poll_ripple)
+        self._ripple_timer.start()
+        self._ripple.start()
+        self._flush_ripple_notices()
 
         config_menu.addSeparator()
         # 定型文のフォルダを開く口はここ。定型文そのものはトップに置いてあるが、
@@ -2790,6 +2815,46 @@ class ScreenFeature:
             "port_busy": f"状態: ポート {self._mac_unlock.port} を別のプロセスが使用中",
         }.get(state, "状態: 停止中"))
 
+    # ---------------------------------------------------------------
+    # Ripple(ripple.py)
+    # ---------------------------------------------------------------
+    def _flush_ripple_notices(self) -> None:
+        for text in self._ripple.take_notices():
+            print(f"[ripple] {text}", file=sys.stderr)
+            self._notify("Ripple", text)
+
+    def _poll_ripple(self) -> None:
+        self._ripple.poll()
+        self._flush_ripple_notices()
+
+    def _toggle_ripple(self, checked: bool = False) -> None:
+        """「オン／オフ」。設定(ripple.enabled)へ保存し、いま起動 / 正常終了を頼む。"""
+        if not self._ripple.available:
+            self._refresh_ripple_menu()
+            return
+        self._ripple_cfg["enabled"] = bool(checked)
+        try:
+            update_settings_section("ripple", {"enabled": bool(checked)})
+        except Exception as e:  # noqa: BLE001
+            print(f"[ripple] 設定を保存できませんでした: {e}", file=sys.stderr)
+        self._ripple.set_enabled(bool(checked))
+        self._flush_ripple_notices()
+        self._refresh_ripple_menu()
+
+    def _adjust_ripple(self) -> None:
+        if not self._ripple.adjust():
+            self._notify("Ripple", "動いていないので、つながる範囲を調整できません")
+
+    def _refresh_ripple_menu(self) -> None:
+        """開く直前に状態を反映する。"""
+        r = self._ripple
+        usable = r.available
+        self._ripple_state_action.setText(r.status_text())
+        self._ripple_toggle.setEnabled(usable)
+        self._ripple_toggle.setChecked(r.enabled)
+        self._ripple_adjust_action.setEnabled(usable and r.state in (ripple.RUNNING, ripple.EXTERNAL))
+        self._ripple_howto_action.setVisible(r.state == ripple.UNCONFIGURED)
+
     def open_mac_viewer(self) -> None:
         """Mac Viewer を開く。既に開いていれば二重に開かず知らせるだけ(前面化はしない)。"""
         cfg = self.app_settings.get("mac_unlock", {}) or {}
@@ -4005,6 +4070,11 @@ class ScreenFeature:
         # プロセスが1つ居座る。ここで店じまいを頼む(呼べずに落ちた場合の受け皿は
         # 待機役側にもある。capture_process._WarmHost._check_parent 参照)。
         self._prewarm_timer.stop()
+        # Ripple は正常終了を頼んで待つ(強制終了だと Mac 側にキーが押されたまま残る)。
+        # 5 秒待っても終わらないときだけ強制終了し、ログに警告を残す。手動で動かしている
+        # Ripple(別に起動中のもの)には触らない。
+        self._ripple_timer.stop()
+        self._ripple.shutdown()
         # Mac 解除サーバーは止めない。止めると解除に使った画面共有の接続が切れて Mac が
         # ロックし直す(12/12 実機)。次に起動した tray-tools が引き継ぐ(mac_unlock.py 参照)。
         try:

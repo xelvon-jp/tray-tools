@@ -106,6 +106,17 @@ DEFAULT_SETTINGS = {
         "enabled": False,
         "python": "pythonw",
     },
+    # Ripple(ripple.py)。別プロジェクト mac_viewer の端専用モード(edge_only.pyw)を子プロセスで
+    # 預かる。画面の端へマウスを押しつけると Mac を操作できる機能。app_dir が空(既定)のPCでは
+    # 起動せず、メニューに「場所が未設定」と出す。
+    #   app_dir … mac_viewer のフォルダ(edge_only.pyw と main.py がある場所。PCごとに書く)
+    #   enabled … 既定 true。tray-tools 起動時に Ripple を起動する(メニューのオン/オフと連動して保存)
+    #   python  … 起動に使う pythonw。空なら mac_unlock.python、それも空なら "pythonw"
+    "ripple": {
+        "app_dir": "",
+        "enabled": True,
+        "python": "",
+    },
     # 画面に重ねて使うプレゼン支援(presenter_overlay.py)。レーザーポインタ・
     # スポットライト・黒画面/白画面。presenter.html がブラウザの中だけの道具なのに対し、
     # こちらは画面の上に重ねるので対象を選ばない(ウェブでも PowerPoint でも PDF でも効く)。

@@ -666,6 +666,11 @@ def _dispatch(command: str, args: list, window) -> None:
         # 本体のホットキー(既定 Ctrl+Alt+S)から届く。右クリックメニューの
         # 「キャプチャ＆保存」と同じ実処理。
         window.capture_and_save()
+    elif command == "fifo_progress":
+        # 本体の Rapture FIFO が貼るたびに送ってくる「貼った分の印」(帯とサムネ列に出す)。
+        window.apply_fifo_progress(args[0] if args else None)
+    elif command == "fifo_ended":
+        window.clear_fifo_marks()
     elif command == "ping":
         pass  # 生存確認だけ。届いた時点で目的は果たしている
     else:
@@ -705,6 +710,8 @@ def _listen(window):
     if not server.listen(name):
         print(f"[rapture] 待ち受けを開けません: {name} ({server.errorString()})", file=sys.stderr)
     server.newConnection.connect(lambda: _handle_connection(server, window))
+    # 付箋の待ち受け名を付箋に教える(Rapture FIFO の一覧のファイル名と、進み具合の宛先になる)。
+    window.set_pipe_name(name)
     return server
 
 
@@ -923,7 +930,9 @@ class _WarmHost:
         # list_sticky_pipes() に出ないので、これをやらないと Ctrl+Alt+S が届かない。
         # 表示の直前に張るのは spawn 側と同じ理由(本体から見た「付箋が使えるようになった
         # 時刻」を表示と揃えたい)。
-        self._listen_as(pipe_basename(int(time.time() * 1000), os.getpid()))
+        sticky_name = pipe_basename(int(time.time() * 1000), os.getpid())
+        self._listen_as(sticky_name)
+        window.set_pipe_name(sticky_name)   # 張り替えの後で渡す(一覧の宛先が付箋の名前になるため)
         _log_sticky_timing(window, "warm", payload.get("session_stem"), {
             "t0": payload.get("t0_ms"), "start": received, "loaded_from": received,
             "loaded": loaded, "shown": rapture_timing.now_ms(),

@@ -48,6 +48,7 @@ import launcher
 import mouse_jiggler
 import muse_bridge_status
 import presenter_overlay
+import rapture_fifo
 import threading
 from datetime import datetime
 
@@ -284,6 +285,20 @@ class ScreenFeature:
                 app_settings, settings_path, self._notify)
         except Exception as e:  # noqa: BLE001
             print(f"[tray-tools] クリップボード履歴を起動できません: {e}", file=sys.stderr)
+        # Rapture FIFO(撮った連番を Ctrl+V で順に貼る)。クリップボード FIFO とは同時に
+        # オンにならない(V キーを止めるフックが2本並ぶと順序が不定になる)ので、始めるときに
+        # もう一方を止める。作れなくても他の機能は動かす。
+        self.rapture_fifo = None
+        try:
+            self.rapture_fifo = rapture_fifo.RaptureFifoController(
+                app_settings, self._notify,
+                mark_own_change=(self.clip_history.mark_own_change
+                                 if self.clip_history is not None else None),
+                before_start=self._stop_clipboard_fifo_for_rapture)
+            # 古い連番の一覧の掃除と、再起動で消えた FIFO の印を付箋から消す。起動が落ち着いてから。
+            QTimer.singleShot(5000, self.rapture_fifo.startup_housekeeping)
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray-tools] Rapture FIFO を起動できません: {e}", file=sys.stderr)
         self.calendar_popup = None
         self.text_editor = None
         self.tomorrow_memo_window = None
@@ -540,6 +555,11 @@ class ScreenFeature:
             self.toggle_clipboard_fifo,
         )
         self._clip_fifo_toggle_action.setCheckable(True)
+        # 撮った連番(Rapture の付箋)を Ctrl+V で撮った順に貼る。ホットキーは割り当てない
+        # (付箋の右クリックメニューからも入れられる)。
+        self._rapture_fifo_toggle_action = self._clip_fifo_menu.addAction(
+            "撮った連番を順に貼る（いちばん新しい付箋）", self.toggle_rapture_fifo)
+        self._rapture_fifo_toggle_action.setCheckable(True)
         self._clip_fifo_menu.addSeparator()
         self._clip_fifo_menu.addAction(
             self._with_hotkey("先頭へ戻す", hotkey_config.get("clipboard_fifo_rewind")),
@@ -1354,25 +1374,59 @@ class ScreenFeature:
             return
         self.clip_history.show_window()
 
+    def _stop_clipboard_fifo_for_rapture(self):
+        """Rapture FIFO を始める前に、クリップボード FIFO がオンなら止める(同時にオンにしない)。"""
+        if self.clip_history is not None and self.clip_history.fifo_active:
+            self.clip_history.stop_fifo()
+            self._notify("FIFO貼り付け", "Rapture FIFO を始めるため、クリップボードの FIFO をオフにしました")
+
+    def _rapture_fifo_active(self) -> bool:
+        return bool(self.rapture_fifo is not None and self.rapture_fifo.active)
+
+    def toggle_rapture_fifo(self):
+        """トレイ: いちばん新しい付箋の連番を順に貼る(FIFO)を入れる/切る。"""
+        if self.rapture_fifo is None:
+            self._notify("Rapture FIFO", "起動時に初期化できなかったため使えません")
+            return
+        self.rapture_fifo.toggle_latest()
+
+    def rapture_fifo_command(self, args) -> str:
+        """本体の口 "rapture_fifo"(付箋から)。引数の検証は RaptureFifoController がする。"""
+        if self.rapture_fifo is None:
+            return "ERR Rapture FIFO が使えません"
+        return self.rapture_fifo.handle_command(args)
+
     def toggle_clipboard_fifo(self):
         if self.clip_history is None:
             return
+        if not self.clip_history.fifo_active and self._rapture_fifo_active():
+            # 同時にオンにしない。後からオンにした方だけを残す。
+            self.rapture_fifo.stop()
+            self._notify("FIFO貼り付け", "クリップボードの FIFO を始めるため、Rapture FIFO をオフにしました")
         self.clip_history.toggle_fifo()
         if self.clip_history.fifo_active:
             self._notify("FIFO貼り付け", "オン：コピーしたものが順に積まれ、Ctrl+V で先頭から1つずつ貼れます")
         else:
             self._notify("FIFO貼り付け", "オフ")
 
+    # 先頭へ戻す・1つ飛ばす・空にする は、いまオンになっている方の FIFO に効く。
     def clipboard_fifo_rewind(self):
-        if self.clip_history is not None:
+        if self._rapture_fifo_active():
+            self.rapture_fifo.rewind()
+        elif self.clip_history is not None:
             self.clip_history.fifo_rewind()
 
     def clipboard_fifo_skip(self):
-        if self.clip_history is not None:
+        if self._rapture_fifo_active():
+            self.rapture_fifo.skip()
+        elif self.clip_history is not None:
             self.clip_history.fifo_skip()
 
     def clipboard_fifo_reset(self):
-        if self.clip_history is not None:
+        if self._rapture_fifo_active():
+            # 一覧は付箋が持つので空にする対象が無い。Rapture では「やめる」と同じ扱い。
+            self.rapture_fifo.stop()
+        elif self.clip_history is not None:
             self.clip_history.fifo_reset()
 
     def _refresh_clipboard_fifo_menu(self):
@@ -1382,6 +1436,11 @@ class ScreenFeature:
         hotkey = self.app_settings.get("hotkeys", {}).get("clipboard_fifo")
         self._clip_fifo_toggle_action.setText(
             self._with_hotkey("FIFO貼り付けをオフ" if active else "FIFO貼り付けをオン", hotkey))
+        rapture_on = self._rapture_fifo_active()
+        self._rapture_fifo_toggle_action.setChecked(rapture_on)
+        self._rapture_fifo_toggle_action.setText(
+            "撮った連番を順に貼るのをやめる" if rapture_on
+            else "撮った連番を順に貼る（いちばん新しい付箋）")
 
     # ---------------------------------------------------------------
     # テキストエディタ(editor/。秀丸の代替の内蔵エディタ)
@@ -4163,6 +4222,15 @@ class ScreenFeature:
                 blockers.append(f"FIFO貼り付けのキュー {self.clip_history.fifo.total}件")
         except Exception:  # noqa: BLE001
             blockers.append("FIFO貼り付けのキュー(状態を読めず)")
+        try:
+            # Rapture FIFO の貼る位置もメモリだけにある(一覧は付箋側のファイルに残るが、
+            # どこまで貼ったかは再起動で消える)。
+            if self.rapture_fifo is not None:
+                text = self.rapture_fifo.blocker_text()
+                if text:
+                    blockers.append(text)
+        except Exception:  # noqa: BLE001
+            blockers.append("Rapture FIFO(状態を読めず)")
         if self.sleep_seconds_left() is not None:
             # 予約は再起動で消える。寝るつもりだったのに寝ないのは、
             # 気づきにくいぶん厄介。

@@ -478,6 +478,15 @@ def _build_command_handlers(features) -> dict:
         # 通るので、そちらでは表に出ていなかった。状態監視バーの右クリックが初めて
         # ここを通って発覚した。他のコマンドと同じく引数で渡す。
         "agent-loop": lambda args, reply: _agent_loop_command(screen, args, reply),
+        # 付箋(別プロセス)から Rapture FIFO(撮った連番を Ctrl+V で順に貼る)の入切・進め方を頼む。
+        #
+        #   start <一覧のパス> [コマ id] [menu|explicit] / seek <一覧のパス> <コマ id> / stop / refresh [一覧のパス]
+        #
+        # 「常駐でなければできないこと」に当たるので載せている: Ctrl+V の横取り(V キーを止める
+        # keyboard のフック)は、COM と GC の衝突で落ちるため付箋(別プロセス)では使えない。
+        # 外から叩ける口なので、読むファイルは専用フォルダ(%LOCALAPPDATA%\traytools\rapture_sessions)
+        # 直下の *.json に限る(rapture_fifo_core.is_manifest_path)。MCP には載せない(入力を送る操作)。
+        "rapture_fifo": lambda args, reply: reply(screen.rapture_fifo_command(args)),
     }
 
 

@@ -5,6 +5,7 @@
 # (rapture-py/capture_window.py から移設。不具合1〜5を修正)
 import os
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -30,6 +31,7 @@ from PySide6.QtGui import (
     QPainter,
     QPen,
     QPixmap,
+    QPolygon,
     qGray,
 )
 from PySide6.QtWidgets import (
@@ -57,6 +59,8 @@ from capture_grab import (
 import bg_remove_launch
 import google_lens
 import ocr_win
+import rapture_fifo_core
+import rapture_ipc
 import rapture_session
 import sticky_measure
 from toast import dismiss, show_toast
@@ -94,6 +98,9 @@ STRIP_CELL_COLOR = QColor(160, 160, 160, 120)
 STRIP_CURRENT_COLOR = QColor(255, 255, 255, 255)
 STRIP_MISSING_COLOR = QColor(200, 70, 70, 200)
 STRIP_LATEST_COLOR = QColor(90, 180, 255, 255)
+# Rapture FIFO の印: 貼り終えたコマ=緑、次に貼るコマ=青の▲。
+FIFO_PASTED_COLOR = QColor(60, 190, 120, 230)
+FIFO_NEXT_COLOR = QColor(90, 180, 255, 255)
 THUMB_ROW_BG_COLOR = QColor(0, 0, 0, 175)
 THUMB_FRAME_COLOR = QColor(255, 255, 255, 255)
 THUMB_CURRENT_COLOR = QColor(90, 180, 255, 255)
@@ -352,6 +359,10 @@ class CaptureWindow(QWidget):
         self._scrubbing = False           # 帯を左ボタンで押さえてなぞっている最中
         self._unsaved_view = False        # 再キャプで撮り直しただけの(保存していない)絵を見ている
         self._pending_full = None         # サムネだけ出していて、フル画像の読み込み待ちのコマ
+        # Rapture FIFO(撮った順に Ctrl+V で貼る)。付箋は一覧(マニフェスト)を書く側で、貼る役は本体。
+        self._pipe_name = None            # この付箋の待ち受け名(capture_process が張ったあとで渡す)
+        self._manifest_path = None        # 書いたマニフェストのパス
+        self._fifo_marks = None           # None=この付箋は FIFO の対象でない / {"pasted": {id}, "next": id|None}
         self.actions_history = []
         if first_path and self.session_index > 0:
             frame = self.session.add(
@@ -632,6 +643,7 @@ class CaptureWindow(QWidget):
             self._show_frame(self.session.current_id)
         else:
             self._apply_zoom(self.zoom_factor)
+        self._write_manifest()
         where = "ごみ箱へ送りました" if mode == "trash" else "セッションから外しました"
         show_toast(f"Rapture\n{Path(frame.path).name} を除外しました\n({where}。Ctrl+Z で戻せます)")
 
@@ -703,9 +715,88 @@ class CaptureWindow(QWidget):
         self._image_cache.discard(frame_id)
         self._refresh_last_saved()
         self._show_frame(frame_id)
+        self._write_manifest()
         suffix = "" if new_path is None or str(new_path) == str(frame.path) else "(別の名前で戻しました)"
         show_toast(f"Rapture\n{Path(frame.path).name} を戻しました{suffix}")
         return True
+
+    # --- Rapture FIFO(撮った順に Ctrl+V で貼る)。貼るのは本体。付箋は一覧を書いて、印を受け取るだけ ---
+    def set_pipe_name(self, name: str):
+        """付箋としての待ち受け名を受け取る(待ち受けを張ったあとに capture_process が呼ぶ)。
+        マニフェストのファイル名と、本体が進み具合を返す宛先がこの名前で決まる。"""
+        self._pipe_name = name
+        # 表示を遅らせないよう、一覧の書き出しは表示のあと(次のイベントループ)に回す。
+        QTimer.singleShot(0, self._write_manifest_safely)
+
+    def _write_manifest_safely(self):
+        try:
+            self._write_manifest()
+        except RuntimeError:
+            pass   # 書く前に付箋が閉じられた(C++ 側の実体が無い)
+
+    def _session_id(self):
+        return rapture_fifo_core.session_id_for(self.session_stem, self._pipe_name)
+
+    def _write_manifest(self, closed: bool = False):
+        """連番の一覧(マニフェスト)を書く。撮った・除外した・戻した・閉じたときに呼ぶ。
+        書けなくても付箋の動作は止めない(FIFO が古い一覧を使うだけ)。FIFO の対象のときは
+        本体へ「書き直した」と知らせる。"""
+        if not self._pipe_name or not self.session.frames:
+            return
+        try:
+            path = rapture_fifo_core.manifest_path_for(self._session_id())
+            data = rapture_fifo_core.build_manifest(
+                self.session, self._pipe_name,
+                (self.capture_settings or {}).get("save_folder", ""), closed=closed)
+            rapture_fifo_core.write_manifest_atomic(path, data)
+            self._manifest_path = str(path)
+        except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切らない
+            print(f"[rapture] 連番の一覧を書けません: {e}", file=sys.stderr)
+            return
+        if self._fifo_marks is not None:
+            rapture_ipc.send_to_main("rapture_fifo", ["refresh", self._manifest_path])
+
+    def apply_fifo_progress(self, payload):
+        """本体から届いた「貼った分の印」。別の連番の印は無視する。"""
+        if not isinstance(payload, dict):
+            return
+        if payload.get("session_id") not in (None, self._session_id()):
+            return
+        pasted = {i for i in (payload.get("pasted") or []) if isinstance(i, int)}
+        nxt = payload.get("next")
+        self._fifo_marks = {"pasted": pasted, "next": nxt if isinstance(nxt, int) else None}
+        self.update()
+
+    def clear_fifo_marks(self):
+        self._fifo_marks = None
+        self.update()
+
+    def _fifo_toggle(self, start_frame_id=None):
+        """メニューから: この連番を順に貼る(FIFO)を入れる/切る。start_frame_id を渡すと、
+        入っていなければそのコマから始め、入っていれば「次はここから貼る」にする。"""
+        if self._fifo_marks is not None and start_frame_id is None:
+            if not rapture_ipc.send_to_main("rapture_fifo", ["stop"]):
+                self.clear_fifo_marks()   # 本体が居ないので終わりの知らせは来ない。印だけ消す
+            return
+        self._write_manifest()
+        if not self._manifest_path:
+            show_toast("Rapture\n貼る連番がまだありません")
+            return
+        frame_id = start_frame_id if start_frame_id is not None else self.session.current_id
+        command = "seek" if self._fifo_marks is not None else "start"
+        # 4つ目は「どのコマから」を本体が決めてよいか(menu)・この指定のとおりにするか(explicit)。
+        args = [command, self._manifest_path, str(frame_id) if frame_id is not None else "",
+                "explicit" if start_frame_id is not None else "menu"]
+        if not rapture_ipc.send_to_main("rapture_fifo", args):
+            show_toast("Rapture\ntray-tools 本体が動いていないため、順に貼れません")
+
+    def closeEvent(self, event):
+        # 閉じたことを一覧に残す(FIFO は付箋が閉じても続けられる)。
+        try:
+            self._write_manifest(closed=True)
+        except Exception:  # noqa: BLE001
+            pass
+        super().closeEvent(event)
 
     def _open_frame_location(self, frame):
         try:
@@ -718,11 +809,14 @@ class CaptureWindow(QWidget):
         active = self.session.active()
         menu = QMenu(self)
         frame = active[index] if index is not None and 0 <= index < len(active) else None
-        act_show = act_exclude = act_open = None
+        act_show = act_exclude = act_open = act_fifo = None
         if frame is not None:
             act_show = menu.addAction("このコマを表示")
             act_exclude = menu.addAction("このコマを除外")
             act_exclude.setEnabled(self._can_exclude())
+            act_fifo = menu.addAction(
+                "次はここから貼る（FIFO）" if self._fifo_marks is not None
+                else "ここから順に貼る（FIFO）")
         act_undo = menu.addAction("除外を取り消す")
         last = self._undo_log.peek()
         act_undo.setEnabled(last is not None and last[0] == "exclude")
@@ -735,6 +829,8 @@ class CaptureWindow(QWidget):
             self._show_frame(frame.frame_id)
         elif chosen == act_exclude:
             self._exclude_frame(frame.frame_id)
+        elif act_fifo is not None and chosen == act_fifo:
+            self._fifo_toggle(frame.frame_id)
         elif chosen == act_undo:
             self.undo()
         elif chosen == act_open:
@@ -750,15 +846,27 @@ class CaptureWindow(QWidget):
         count = len(active)
         current = -1 if self._unsaved_view else self.session.index_of(self.session.current_id)
         top, height = rect.top() + 1, max(1, rect.height() - 2)
+        marks = self._fifo_marks
         painter.setPen(Qt.NoPen)
         for x0, x1, first, last in rapture_session.strip_segments(rect.width(), count):
             if first <= current <= last:
                 color = STRIP_CURRENT_COLOR
             elif any(active[i].missing for i in range(first, last + 1)):
                 color = STRIP_MISSING_COLOR
+            elif marks is not None and any(
+                    active[i].frame_id in marks["pasted"] for i in range(first, last + 1)):
+                color = FIFO_PASTED_COLOR
             else:
                 color = STRIP_CELL_COLOR
             painter.fillRect(QRect(x0, top, x1 - x0, height), color)
+            if marks is not None and marks["next"] is not None and any(
+                    active[i].frame_id == marks["next"] for i in range(first, last + 1)):
+                # 次に貼るコマは、区切りの上辺に青い▲
+                cx = (x0 + x1) // 2
+                painter.setBrush(FIFO_NEXT_COLOR)
+                painter.drawPolygon(QPolygon([QPoint(cx - 3, rect.top()), QPoint(cx + 3, rect.top()),
+                                              QPoint(cx, rect.top() + 4)]))
+                painter.setBrush(Qt.NoBrush)
         # いちばん新しいコマは右端の細い印で示す
         painter.fillRect(QRect(rect.right() - 1, rect.top(), 2, rect.height()), STRIP_LATEST_COLOR)
 
@@ -785,6 +893,14 @@ class CaptureWindow(QWidget):
                 painter.setPen(Qt.NoPen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(target.adjusted(0, 0, -1, -1))
+            marks = self._fifo_marks
+            if marks is not None:
+                fid = active[index].frame_id
+                if fid in marks["pasted"]:
+                    # 貼り終えたコマは右上に緑の印
+                    painter.fillRect(QRect(target.right() - 9, target.top(), 10, 10), FIFO_PASTED_COLOR)
+                elif fid == marks["next"]:
+                    painter.fillRect(QRect(target.right() - 9, target.top(), 10, 10), FIFO_NEXT_COLOR)
         painter.setFont(THUMB_LABEL_FONT)
         painter.setPen(THUMB_FRAME_COLOR)
         label_rect = QRect(THUMB_ROW_PAD, band.bottom() - THUMB_LABEL_HEIGHT - 1,
@@ -1164,6 +1280,7 @@ class CaptureWindow(QWidget):
             self._last_saved_image = new_image.copy()
             # 何を見ていても、撮った絵(いちばん新しいコマ)へ飛ぶ。ズームは 1.0 に戻す。
             self._show_frame(frame.frame_id, image=new_image, reset_zoom=True)
+            self._write_manifest()   # Rapture FIFO が読む一覧へ足す
         except Exception as e:
             # Qtのスロット内で例外を投げ切ると常駐アプリごと落ちる。保存はOSError、
             # 画面取得はmss側の独自例外を投げ得るので、まとめて受けて通知に回す。
@@ -1518,6 +1635,12 @@ class CaptureWindow(QWidget):
         act_exclude = None
         if self._can_exclude() and not self._unsaved_view:
             act_exclude = menu.addAction("このコマを除外 (Delete)")
+        # 撮った連番を、別のアプリで Ctrl+V を押すたびに1枚ずつ貼る(本体が貼る。FIFO)。
+        act_fifo = None
+        if self.session.frames and not self.close_on_escape:
+            act_fifo = menu.addAction("この連番を順に貼る（FIFO）")
+            act_fifo.setCheckable(True)
+            act_fifo.setChecked(self._fifo_marks is not None)
         act_save = menu.addAction("保存 (Ctrl+S)")
         act_open_folder = menu.addAction("保存フォルダを開く")
         current_frame = self.session.current()
@@ -1574,6 +1697,8 @@ class CaptureWindow(QWidget):
             self._open_save_folder()
         elif act_exclude is not None and chosen == act_exclude:
             self._exclude_current()
+        elif act_fifo is not None and chosen == act_fifo:
+            self._fifo_toggle()
         elif act_open_file is not None and chosen == act_open_file:
             self._open_frame_location(current_frame)
         elif chosen == act_ontop:

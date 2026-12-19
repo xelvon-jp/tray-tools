@@ -275,6 +275,11 @@ class ClipboardHistoryController(QObject):
         self.guard.mark(entry.signature())
         return True
 
+    def mark_own_change(self) -> None:
+        """別の部品(Rapture FIFO)が自分でクリップボードへ載せた変更を、履歴にも FIFO にも
+        取り込ませない印を付ける。載せた直後に呼ぶ。"""
+        self.guard.mark()
+
     # ---------------- 取り出し(履歴窓から) ----------------
     def pick(self, entry_id: int, paste: bool) -> bool:
         entry = self.history.get(entry_id)

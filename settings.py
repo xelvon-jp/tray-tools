@@ -77,6 +77,15 @@ DEFAULT_SETTINGS = {
         "undo_keep": 20,
         "image_cache": 3,
     },
+    # Rapture 連番キャプチャの第4段階(拡張)と「スマホへ送る(QR)」の設定(rapture_ext.py)。
+    #   compact_confirm … 「連番を詰める」の前に確認のダイアログを出す(既定 true。詰めた直後は
+    #     付箋が開いている間 Ctrl+Z で元の名前へ戻せる)
+    #   phone_send … 付箋の右クリックに「スマホへ送る（QR）」を出す。environment が 1 の PC だけで
+    #     有効(あっふの C→S と同じ条件)。false にすると環境1でも出さない
+    "rapture_ext": {
+        "compact_confirm": True,
+        "phone_send": True,
+    },
     "screen": {
         # スリープ抑止サブメニューに並べる時限(分)。「無期限」と「解除」は常に付く。
         # スリープ抑止のメニューに並べる時間(分)。ここに無い長さは「時間を指定…」から

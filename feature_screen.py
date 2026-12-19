@@ -908,6 +908,9 @@ class ScreenFeature:
         self._ripple = ripple.RippleManager(
             self._ripple_cfg, (self.app_settings.get("mac_unlock", {}) or {}).get("python", ""))
         self._ripple_menu = config_menu.addMenu("🌊 Ripple")
+        # Ripple を使う PC(settings.json の ripple.app_dir を書いた PC)だけにメニューを出す。
+        # ほかの PC(環境2・3 など)ではメニューごと出さない
+        self._ripple_menu.menuAction().setVisible(ripple.configured(self._ripple_cfg))
         self._ripple_state_action = self._ripple_menu.addAction("")
         self._ripple_state_action.setEnabled(False)
         self._ripple_toggle = self._ripple_menu.addAction("オン／オフ")

@@ -310,7 +310,7 @@ def _sweep_stale_handoffs() -> None:
 
 def spawn(image: QImage, global_pos: QPoint, settings_path=None,
           close_on_escape: bool = False, session_stem=None, session_index: int = 0,
-          capture_hotkey=None, timing=None) -> int:
+          capture_hotkey=None, timing=None, first_path=None) -> int:
     """付箋を1枚、別プロセスとして起こす。起こせなければ OSError を投げる。
 
     pythonw.exe で起こすのはコンソール窓を出さないため、DETACHED_PROCESS を付けるのは
@@ -360,6 +360,9 @@ def spawn(image: QImage, global_pos: QPoint, settings_path=None,
         argv += ["--session-stem", str(session_stem)]
     if capture_hotkey:
         argv += ["--capture-hotkey", str(capture_hotkey)]
+    if first_path:
+        # 1枚目を保存したファイルのパス(コマ送り帯・除外が、そのファイルを指すために要る)
+        argv += ["--first-path", str(first_path)]
     if close_on_escape:
         argv += ["--close-on-escape"]
     if timing is not None and timing.get("t0_ms"):
@@ -440,7 +443,8 @@ def _forget_dead_consumed_warm() -> None:
 
 def show_via_warm(image: QImage, global_pos: QPoint, settings_path=None,
                   close_on_escape: bool = False, session_stem=None,
-                  session_index: int = 0, capture_hotkey=None, timing=None):
+                  session_index: int = 0, capture_hotkey=None, timing=None,
+                  first_path=None):
     """待機役へ画像と表示位置を送り、付箋になってもらう。
 
     送れた待機役の待ち受け名を返す。待機役が1人も居ない/全員に届かなかったときは
@@ -476,6 +480,7 @@ def show_via_warm(image: QImage, global_pos: QPoint, settings_path=None,
         "session_stem": session_stem,
         "session_index": int(session_index or 0),
         "capture_hotkey": capture_hotkey,
+        "first_path": str(first_path) if first_path else None,
         "close_on_escape": bool(close_on_escape),
         "settings_path": str(settings_path) if settings_path else None,
         # 範囲を選んだ時刻(rapture_timing)。付箋側が「選んでから描き終わるまで」を出す
@@ -567,6 +572,8 @@ def _parse_args(argv: list):
     parser.add_argument("--session-stem", default=None, help="連番セッションのファイル名の頭")
     parser.add_argument("--session-index", type=int, default=0,
                         help="このセッションで保存済みの枚数")
+    parser.add_argument("--first-path", default=None,
+                        help="1枚目を保存したファイルのパス(コマ送り帯・除外用)")
     parser.add_argument("--capture-hotkey", default=None,
                         help="タイトルバーに出す連番キャプチャのキー")
     parser.add_argument("--close-on-escape", action="store_true",
@@ -903,6 +910,8 @@ class _WarmHost:
             session_stem=payload.get("session_stem"),
             session_index=int(payload.get("session_index") or 0),
             capture_hotkey=payload.get("capture_hotkey"),
+            first_path=payload.get("first_path"),
+            rapture_settings=app_settings.get("rapture"),
         )
         _restore_from_prerender(window)
 
@@ -977,6 +986,8 @@ def _run_sticky(app, args) -> int:
         session_stem=args.session_stem,
         session_index=args.session_index,
         capture_hotkey=args.capture_hotkey,
+        first_path=args.first_path,
+        rapture_settings=app_settings.get("rapture"),
     )
     # WA_DeleteOnClose が付いているので、閉じられると destroyed が飛ぶ。付箋1枚が
     # このプロセスの存在理由なので、そこで終わる。

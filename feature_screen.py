@@ -1136,6 +1136,7 @@ class ScreenFeature:
             session_stem=session_stem,
             session_index=1 if saved else 0,
             timing=timing,
+            first_path=saved,
         )
         try:
             self._write_capture_timing(image, session_stem, saved, timing)
@@ -1179,7 +1180,8 @@ class ScreenFeature:
             print(f"[rapture] 待機役を起こせません: {e}", file=sys.stderr)
 
     def _open_capture_window(self, image, global_pos, close_on_escape=False,
-                             session_stem=None, session_index=0, timing=None):
+                             session_stem=None, session_index=0, timing=None,
+                             first_path=None):
         """付箋を1枚開く。実体はこのプロセスではなく別プロセス(capture_process.py)。
 
         本体と同じプロセスに置くと、本体が落ちたときはもちろん、機能追加のたびの
@@ -1206,6 +1208,7 @@ class ScreenFeature:
                     session_index=session_index,
                     capture_hotkey=capture_hotkey,
                     timing=timing,
+                    first_path=first_path,
                 )
             except OSError as e:
                 # 受け渡し用PNGを書けなかった場合。spawn も同じ書き出しをするので
@@ -1233,6 +1236,7 @@ class ScreenFeature:
                 # 付箋側にハードコードさせず、ここで実値を渡す。
                 capture_hotkey=capture_hotkey,
                 timing=timing,
+                first_path=first_path,
             )
             if timing is not None:
                 timing["route"] = "spawn" if self._prewarm_enabled() else "spawn(prewarm無効)"

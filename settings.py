@@ -60,6 +60,23 @@ DEFAULT_SETTINGS = {
         "focus_idle_seconds": 3,
         "focus_allow": [{"exe": "msedge.exe", "title_contains": "Muse"}],
     },
+    # 連番キャプチャの「コマ送り帯」と「除外」(rapture_session.py。付箋の中だけで動く)。
+    # 型や範囲が違う値は黙って既定に戻る(rapture_session.load_config)。
+    #   strip … 付箋の下に細い帯(撮ったコマ=区切り1つ)を出す。有効なコマが2枚以上のときだけ。
+    #     false なら出さない(←→・Delete も効かない)
+    #   strip_height … 帯の高さ(論理px、4〜24)  thumb_height … 帯にマウスを乗せたとき出るサムネの高さ(24〜160)
+    #   exclude_mode … Delete での除外。"trash"=ファイルをごみ箱へ送る(既定) /
+    #     "session"=セッションから外すだけ(ファイルは残す)
+    #   undo_keep … 除外を付箋の中で Ctrl+Z で戻せる件数(ファイルのバイト列をメモリに控える。0〜200)
+    #   image_cache … コマ送りで読み直さないよう覚えておくフル画像の枚数(1〜16)
+    "rapture": {
+        "strip": True,
+        "strip_height": 8,
+        "thumb_height": 48,
+        "exclude_mode": "trash",
+        "undo_keep": 20,
+        "image_cache": 3,
+    },
     "screen": {
         # スリープ抑止サブメニューに並べる時限(分)。「無期限」と「解除」は常に付く。
         # スリープ抑止のメニューに並べる時間(分)。ここに無い長さは「時間を指定…」から

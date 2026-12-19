@@ -4,6 +4,7 @@
 # ダブルクリック一時非表示、右クリックメニュー、保存(Ctrl+S)/コピー(Ctrl+C)をここで扱う。
 # (rapture-py/capture_window.py から移設。不具合1〜5を修正)
 import os
+import subprocess
 import threading
 import time
 import webbrowser
@@ -41,6 +42,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -55,6 +57,7 @@ from capture_grab import (
 import bg_remove_launch
 import google_lens
 import ocr_win
+import rapture_session
 import sticky_measure
 from toast import dismiss, show_toast
 
@@ -83,6 +86,33 @@ BADGE_PADDING_Y = 1
 BADGE_RADIUS = 5
 BADGE_BG_COLOR = QColor(20, 20, 20, 160)
 BADGE_TEXT_COLOR = QColor(255, 255, 255, 225)
+
+# コマ送りの帯(付箋の下端)とサムネ列。ウィジェット座標で描くので、ズームしても大きさは変わらず、
+# 保存・コピー(render_annotated)にも入らない。寸法の計算は rapture_session の純関数。
+STRIP_BG_COLOR = QColor(24, 24, 24, 240)
+STRIP_CELL_COLOR = QColor(160, 160, 160, 120)
+STRIP_CURRENT_COLOR = QColor(255, 255, 255, 255)
+STRIP_MISSING_COLOR = QColor(200, 70, 70, 200)
+STRIP_LATEST_COLOR = QColor(90, 180, 255, 255)
+THUMB_ROW_BG_COLOR = QColor(0, 0, 0, 175)
+THUMB_FRAME_COLOR = QColor(255, 255, 255, 255)
+THUMB_CURRENT_COLOR = QColor(90, 180, 255, 255)
+THUMB_LABEL_FONT = QFont("Meiryo", 8)
+THUMB_LABEL_HEIGHT = 15
+THUMB_ROW_PAD = 4
+# 帯から外れてもサムネ列をすぐには消さない(帯とサムネ列を行き来するとちらつくため)。
+THUMB_HIDE_DELAY_MS = 300
+# コマ送りの連打ではまずサムネを引き伸ばして出し、キー入力が止まってからフル画像を読む(4Kで約0.1秒)。
+FULL_IMAGE_DELAY_MS = 80
+PREFETCH_DELAY_MS = 150
+# これより細い付箋にはサムネ列を出さない(2枚も入らない)。ツールチップで1枚だけ出す。
+THUMB_ROW_MIN_WIDTH = 120
+
+
+def _pretty_hotkey(hotkey: str) -> str:
+    """設定の値(ctrl+alt+s)を表示用(Ctrl+Alt+S)にする。"""
+    return "+".join(part.strip().capitalize() if len(part.strip()) > 1 else part.strip().upper()
+                    for part in str(hotkey).split("+"))
 
 
 class _OcrPreviewDialog(QDialog):
@@ -122,7 +152,7 @@ class CaptureWindow(QWidget):
     def __init__(self, image: QImage, global_pos: QPoint, capture_settings: dict,
                  settings_path=None, close_on_escape: bool = False,
                  session_stem: str = None, session_index: int = 0,
-                 capture_hotkey: str = None):
+                 capture_hotkey: str = None, first_path=None, rapture_settings: dict = None):
         super().__init__()
         # OS標準のタイトルバーを表示するため枠なし(FramelessWindowHint)は使わない。
         # 自由リサイズを許すと画像とウインドウサイズがズレて描画が崩れるため、
@@ -161,9 +191,24 @@ class CaptureWindow(QWidget):
 
         self.zoom_factor = 1.0
         self.always_on_top = True
-        # 描画・テキストの操作履歴(アンドゥ用)。要件は直近3回程度で十分だが、
-        # 実装を単純にするため件数制限はせずスタックとして扱う。
+        self._capture_hotkey = capture_hotkey
+        # コマ送りの遅延処理(サムネ列を消す・フル画像を読む・先読み)。状態の作り直し
+        # (_reset_sequence_state)が止めるので、先に作っておく。
+        self._hide_row_timer = QTimer(self)
+        self._hide_row_timer.setSingleShot(True)
+        self._hide_row_timer.timeout.connect(self._hide_thumb_row)
+        self._full_timer = QTimer(self)
+        self._full_timer.setSingleShot(True)
+        self._full_timer.timeout.connect(self._flush_full)
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.timeout.connect(self._prefetch_neighbors)
+        # 描画・テキストの操作履歴(アンドゥ用)は、いま表示中のコマの分のリスト
+        # (self.actions_history)。コマごとに持ち、切り替えるたびに差し替える。
+        # セッション・サムネ・取り消し履歴などの連番まわりの状態は
+        # _reset_sequence_state がまとめて作る(prepare_for_capture と共有)。
         self.actions_history = []
+        self._reset_sequence_state(image, first_path, rapture_settings)
 
         self.pen_color = QColor(capture_settings.get("pen_color", "#ff0000"))
         self.pen_width = capture_settings.get("pen_width", 3)
@@ -200,14 +245,14 @@ class CaptureWindow(QWidget):
         self._target_global_pos = QPoint(global_pos)
 
         self._set_base_image(image)
-        logical_size = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
-        self.setFixedSize(logical_size)
+        self._apply_zoom(1.0)
         self.move(global_pos)
 
     def prepare_for_capture(self, image: QImage, global_pos: QPoint,
                             capture_settings: dict = None, settings_path=None,
                             close_on_escape: bool = False, session_stem: str = None,
-                            session_index: int = 0, capture_hotkey: str = None):
+                            session_index: int = 0, capture_hotkey: str = None,
+                            first_path=None, rapture_settings: dict = None):
         """作り置きしてあった付箋を、まっさらな1枚として使い回せる状態に戻す。
 
         待機プロセス(capture_process.py --prewarm)専用の入口。__init__ が組み立てるのと
@@ -236,7 +281,10 @@ class CaptureWindow(QWidget):
         self._last_saved_image = image.copy() if session_index > 0 else None
 
         self.always_on_top = True
-        self.actions_history = []
+        self._capture_hotkey = capture_hotkey
+        # 連番まわり(セッション・サムネ・コマごとの描き込み・取り消し履歴・除外の控え・
+        # 帯の状態)は __init__ と同じ入口で作り直す。前の1枚の分が残らないように。
+        self._reset_sequence_state(image, first_path, rapture_settings)
         self._drawing = False
         self._current_stroke = None
         self._capturing = False
@@ -276,6 +324,487 @@ class CaptureWindow(QWidget):
         pixmap = QPixmap.fromImage(image)
         pixmap.setDevicePixelRatio(image.devicePixelRatio() or 1.0)
         self.base_pixmap = pixmap
+
+    # ---------------------------------------------------------------
+    # 連番セッション・コマ送り帯・除外(rapture_session.py に純粋な部分がある)
+    # ---------------------------------------------------------------
+    def _reset_sequence_state(self, image: QImage, first_path, rapture_settings):
+        """連番まわりの状態を、まっさらな1枚(または自動保存済みの1枚目)として作る。
+
+        __init__ と prepare_for_capture(待機役の使い回し)の両方がここを通る。状態を足すときは
+        ここへ足せば、使い回しで前の1枚の分が残る不具合を作らずに済む。"""
+        self._hide_row_timer.stop()
+        self._full_timer.stop()
+        self._prefetch_timer.stop()
+        self._rapture_cfg = rapture_session.load_config(rapture_settings)
+        cfg = self._rapture_cfg
+        self.session = rapture_session.RaptureSession(
+            self.session_stem, next_number=max(0, int(self.session_index)) + 1
+        )
+        self._thumbs = {}                 # frame_id -> QImage(サムネ)
+        self._annotations = {}            # frame_id -> 描き込みのリスト
+        self._undo_log = rapture_session.UndoLog()
+        self._excluded_bytes = rapture_session.ByteStash(cfg["undo_keep"])
+        self._image_cache = rapture_session.LruCache(cfg["image_cache"])
+        self._row_visible = False         # サムネ列を出しているか
+        self._row_center = 0              # サムネ列の中心にするコマ(有効なコマの中の位置)
+        self._hover_index = None          # サムネ列・帯で指しているコマ(同上)
+        self._scrubbing = False           # 帯を左ボタンで押さえてなぞっている最中
+        self._unsaved_view = False        # 再キャプで撮り直しただけの(保存していない)絵を見ている
+        self._pending_full = None         # サムネだけ出していて、フル画像の読み込み待ちのコマ
+        self.actions_history = []
+        if first_path and self.session_index > 0:
+            frame = self.session.add(
+                first_path, number=self.session_index, width=image.width(),
+                height=image.height(), dpr=image.devicePixelRatio() or 1.0,
+            )
+            self._thumbs[frame.frame_id] = self._make_thumb(image)
+            self._annotations[frame.frame_id] = self.actions_history
+            self._image_cache.put(frame.frame_id, image)
+
+    def _make_thumb(self, image: QImage) -> QImage:
+        """サムネ(高さ thumb_height 論理px)。高DPIでぼけないよう画素は dpr 倍で作る。"""
+        dpr = self.devicePixelRatioF() or 1.0
+        height = max(1, int(round(self._rapture_cfg["thumb_height"] * dpr)))
+        thumb = image.scaledToHeight(height, Qt.SmoothTransformation)
+        thumb.setDevicePixelRatio(dpr)
+        return thumb
+
+    def _strip_visible(self) -> bool:
+        """帯は、そのセッションの有効なコマが2枚以上のときだけ出す(1枚の付箋の見た目は変えない)。"""
+        return (self._rapture_cfg["strip"] and not self.close_on_escape
+                and len(self.session.active()) >= 2)
+
+    def _strip_height_now(self) -> int:
+        return self._rapture_cfg["strip_height"] if self._strip_visible() else 0
+
+    def _image_area_height(self) -> int:
+        base = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
+        return int(base.height() * self.zoom_factor)
+
+    def _strip_rect(self) -> QRect:
+        return QRect(0, self._image_area_height(), self.width(), self._strip_height_now())
+
+    def _row_height(self) -> int:
+        return self._rapture_cfg["thumb_height"] + THUMB_LABEL_HEIGHT + THUMB_ROW_PAD * 2
+
+    def _row_enabled(self) -> bool:
+        """サムネ列を重ねて出せる大きさか。出せない小さな付箋はツールチップで済ませる。"""
+        return (self.width() >= THUMB_ROW_MIN_WIDTH
+                and self._image_area_height() >= self._row_height())
+
+    def _thumb_row_rect(self) -> QRect:
+        height = self._row_height()
+        return QRect(0, self._image_area_height() - height, self.width(), height)
+
+    def _thumb_widths(self, active: list) -> list:
+        widths = []
+        for frame in active:
+            thumb = self._thumbs.get(frame.frame_id)
+            if thumb is None:
+                widths.append(1)
+            else:
+                widths.append(max(1, int(thumb.width() / (thumb.devicePixelRatio() or 1.0))))
+        return widths
+
+    def _thumb_row_items(self):
+        """サムネ列の並べ方 (items, 左に隠れた枚数, 右に隠れた枚数)。"""
+        active = self.session.active()
+        return rapture_session.thumb_row_layout(
+            self._thumb_widths(active), self._row_center, self.width()
+        )
+
+    def _strip_hit(self, pos):
+        """pos(ウィジェット座標)が帯かサムネ列の上なら ("strip"|"row", 有効なコマの中の位置 or None)。"""
+        if not self._strip_visible():
+            return None
+        count = len(self.session.active())
+        rect = self._strip_rect()
+        if rect.contains(pos):
+            return ("strip", rapture_session.strip_cell_index(pos.x(), rect.width(), count))
+        if self._row_visible and self._row_enabled() and self._thumb_row_rect().contains(pos):
+            items, _, _ = self._thumb_row_items()
+            return ("row", rapture_session.hit_thumb(items, pos.x()))
+        return None
+
+    def _hide_thumb_row(self):
+        if self._row_visible:
+            self._row_visible = False
+            self._hover_index = None
+            self.update()
+
+    def _end_modes_for_frame_switch(self):
+        """コマを切り替えるとき、前のコマ向けの途中の操作を終える(測った結果や選択矩形は前のコマのもの)。"""
+        if self._ocr_selecting:
+            self._cancel_ocr_selection()
+        if self._measure_mode is not None:
+            self._end_measure_mode()
+        self._drawing = False
+        self._current_stroke = None
+
+    def _drop_unsaved_undo(self):
+        self._undo_log.discard_if(lambda item: item[1] == rapture_session.UNSAVED)
+
+    def _show_frame(self, frame_id, image: QImage = None, reset_zoom: bool = False) -> bool:
+        """そのコマを表示する。ズームは保つ(撮った直後だけ reset_zoom で 1.0 へ)。
+
+        フル画像がメモリに無ければ、まずサムネを引き伸ばして出し、キー入力が止まってから
+        _flush_full で読み直す。"""
+        frame = self.session.get(frame_id)
+        if frame is None:
+            return False
+        self._end_modes_for_frame_switch()
+        self.session.current_id = frame_id
+        self._unsaved_view = False
+        self._drop_unsaved_undo()
+        self.actions_history = self._annotations.setdefault(frame_id, [])
+        if image is None:
+            image = self._image_cache.get(frame_id)
+        self._full_timer.stop()
+        if image is not None:
+            self._pending_full = None
+            self._image_cache.put(frame_id, image)
+            self._set_base_image(image)
+            self._prefetch_timer.start(PREFETCH_DELAY_MS)
+        else:
+            self._show_placeholder(frame)
+        self._apply_zoom(1.0 if reset_zoom else self.zoom_factor)
+        return True
+
+    def _show_placeholder(self, frame):
+        thumb = self._thumbs.get(frame.frame_id)
+        if thumb is None or (frame.width, frame.height) != (
+                self.base_image.width(), self.base_image.height()):
+            # サムネが無い・大きさが違う(窓の大きさを変える必要がある)なら、待たずに読む。
+            self._pending_full = frame.frame_id
+            self._flush_full()
+            return
+        stretched = thumb.scaled(frame.width, frame.height, Qt.IgnoreAspectRatio,
+                                 Qt.FastTransformation)
+        pixmap = QPixmap.fromImage(stretched)
+        pixmap.setDevicePixelRatio(frame.dpr or 1.0)
+        self.base_pixmap = pixmap
+        self._pending_full = frame.frame_id
+        self._full_timer.start(FULL_IMAGE_DELAY_MS)
+
+    def _load_frame_image(self, frame):
+        """保存先のファイルからフル画像を読む。読めなければ None。"""
+        image = QImage(str(frame.path))
+        if image.isNull():
+            return None
+        image.setDevicePixelRatio(frame.dpr or 1.0)
+        return image
+
+    def _flush_full(self):
+        """サムネだけ出しているコマのフル画像を読んで差し替える。保存・コピー・OCR など
+        base_image を使う処理は、必ず先にこれを呼ぶ(何も待っていなければ何もしない)。"""
+        frame_id = self._pending_full
+        if frame_id is None:
+            return
+        self._pending_full = None
+        self._full_timer.stop()
+        frame = self.session.get(frame_id)
+        if frame is None or self.session.current_id != frame_id:
+            return
+        image = self._load_frame_image(frame)
+        if image is None:
+            frame.missing = True
+            thumb = self._thumbs.get(frame_id)
+            if thumb is not None:
+                # 画面に出ている絵と保存・コピーに渡す絵がずれないよう、サムネ(ぼやけた絵)を土台にする。
+                stretched = thumb.scaled(frame.width, frame.height, Qt.IgnoreAspectRatio,
+                                         Qt.SmoothTransformation)
+                stretched.setDevicePixelRatio(frame.dpr or 1.0)
+                self._set_base_image(stretched)
+                self._apply_zoom(self.zoom_factor)
+            show_toast(f"Rapture\n{Path(frame.path).name} を読めません\n"
+                       "(消された・名前を変えられた可能性があります)")
+            self.update()
+            return
+        frame.missing = False
+        self._image_cache.put(frame_id, image)
+        self._set_base_image(image)
+        self._apply_zoom(self.zoom_factor)
+        self._prefetch_timer.start(PREFETCH_DELAY_MS)
+
+    def _prefetch_neighbors(self):
+        """表示中の前後のコマのフル画像を先に読んでおく(止まって見ているとき)。"""
+        try:
+            if self._pending_full is not None or self.session.current_id is None:
+                return
+            for delta in (1, -1):
+                neighbor = self.session.step(delta)
+                if neighbor is None or neighbor.frame_id in self._image_cache:
+                    continue
+                image = self._load_frame_image(neighbor)
+                if image is not None:
+                    self._image_cache.put(neighbor.frame_id, image)
+        except Exception:  # noqa: BLE001  先読みの失敗で付箋を止めない
+            pass
+
+    def _step_frame(self, delta: int):
+        if not self.session.active():
+            return
+        target = self.session.step(delta)
+        if target is None and self._unsaved_view:
+            target = self.session.current()   # 端でも、保存していない絵からは元のコマへ戻れる
+        if target is not None:
+            self._show_frame(target.frame_id)
+
+    def _go_edge(self, last: bool):
+        target = self.session.latest() if last else self.session.first()
+        if target is not None:
+            self._show_frame(target.frame_id)
+
+    def _badge_text(self):
+        if self._unsaved_view:
+            return "未保存"
+        if self._strip_visible():
+            position, count = self.session.position()
+            return f"{position}/{count}"
+        frame = self.session.current()
+        if frame is not None and not frame.excluded:
+            return str(frame.number)
+        return str(self.session_index) if self.session_index > 0 else None
+
+    def _push_action(self, action: dict):
+        """描き込みを足す入口はここ1か所。取り消し履歴(描き込みと除外の1本)にも積む。
+        ここを通さずに actions_history へ足すと、Ctrl+Z が描き込みを飛ばして除外を戻す。"""
+        self.actions_history.append(action)
+        unsaved = self._unsaved_view or self.session.current_id is None
+        self._undo_log.push(
+            "annotation", rapture_session.UNSAVED if unsaved else self.session.current_id
+        )
+
+    # --- 除外と取り消し ---
+    def _can_exclude(self) -> bool:
+        return len(self.session.active()) >= 2
+
+    def _exclude_current(self):
+        """Delete: いま表示中のコマを除外する。"""
+        if self._capturing:
+            return
+        if self._unsaved_view:
+            show_toast("Rapture\n保存していない絵は除外できません\n(←→で元のコマへ戻れます)")
+            return
+        frame = self.session.current()
+        if frame is None or frame.excluded:
+            return
+        self._exclude_frame(frame.frame_id)
+
+    def _exclude_frame(self, frame_id):
+        """コマを除外する。既定(exclude_mode=trash)ではファイルをごみ箱へ送る。送れなければ除外しない。"""
+        if self._capturing:
+            return
+        frame = self.session.get(frame_id)
+        if frame is None or frame.excluded:
+            return
+        if not self._can_exclude():
+            show_toast("Rapture\n最後の1枚は除外できません")
+            return
+        was_latest = self.session.latest() is frame
+        mode = self._rapture_cfg["exclude_mode"]
+        data = None
+        if mode == "trash":
+            if not os.path.exists(frame.path):
+                mode = "session"   # もう無いファイルは、セッションから外すだけ
+            else:
+                try:
+                    data = rapture_session.read_file_bytes(frame.path)
+                except OSError as e:
+                    show_toast(f"Rapture\n除外できませんでした\n{e}")
+                    return
+                ok, reason = rapture_session.send_to_trash(frame.path)
+                if not ok:
+                    show_toast(f"Rapture\n除外できませんでした(ファイルはそのままです)\n{reason}")
+                    return
+        previous_current = self.session.current_id
+        new_current = self.session.exclude(frame_id)
+        if new_current is None:
+            return
+        if data is not None:
+            self._excluded_bytes.put(frame_id, data)
+        self._undo_log.push("exclude", (frame_id, mode))
+        self._image_cache.discard(frame_id)
+        if was_latest:
+            self._refresh_last_saved()
+        if self.session.current_id != previous_current and not self._unsaved_view:
+            self._show_frame(self.session.current_id)
+        else:
+            self._apply_zoom(self.zoom_factor)
+        where = "ごみ箱へ送りました" if mode == "trash" else "セッションから外しました"
+        show_toast(f"Rapture\n{Path(frame.path).name} を除外しました\n({where}。Ctrl+Z で戻せます)")
+
+    def _refresh_last_saved(self):
+        """「変化がなければ保存しない」の比較相手を、いま有効ないちばん新しいコマに置き直す。
+        読めなければ None(次は必ず保存する側に倒す)。"""
+        latest = self.session.latest()
+        if latest is None:
+            self._last_saved_image = None
+            return
+        image = self._image_cache.get(latest.frame_id)
+        if image is None:
+            image = self._load_frame_image(latest)
+        self._last_saved_image = image.copy() if image is not None else None
+
+    def undo(self):
+        """Ctrl+Z: 描き込みと除外を、新しいものから1つずつ戻す(1本の履歴)。"""
+        while True:
+            entry = self._undo_log.pop()
+            if entry is None:
+                break
+            kind, target = entry
+            if kind == "annotation":
+                if target == rapture_session.UNSAVED:
+                    if not (self._unsaved_view or self.session.current_id is None):
+                        continue   # 見ていた「保存していない絵」はもう無い
+                    items = self.actions_history
+                else:
+                    items = self._annotations.get(target)
+                    if not items:
+                        continue
+                    if self._unsaved_view or self.session.current_id != target:
+                        # 何が戻ったか見えるよう、そのコマへ移ってから消す
+                        self._show_frame(target)
+                        items = self._annotations[target]
+                if items:
+                    items.pop()
+                    self.update()
+                    return
+            elif kind == "exclude":
+                if self._undo_exclude(target):
+                    return
+                self._undo_log.push(kind, target)   # 書き戻せなかった。もう一度試せるよう残す
+                return
+        if self.actions_history:
+            # 履歴を通さず足された描き込みの保険(従来の挙動)
+            self.actions_history.pop()
+            self.update()
+
+    def _undo_exclude(self, target) -> bool:
+        """除外を戻す。履歴の項目として片付いたら True、書き戻せず残すなら False。"""
+        frame_id, mode = target
+        frame = self.session.get(frame_id)
+        if frame is None or not frame.excluded:
+            return True
+        new_path = None
+        if mode == "trash":
+            data = self._excluded_bytes.take(frame_id)
+            if data is None:
+                show_toast("Rapture\n付箋の中では戻せません\n(ごみ箱から元に戻してください)")
+                return True
+            try:
+                new_path = rapture_session.restore_bytes(frame.path, data)
+            except OSError as e:
+                self._excluded_bytes.put(frame_id, data)
+                show_toast(f"Rapture\n除外を戻せませんでした\n{e}")
+                return False
+        self.session.restore(frame_id, new_path)
+        self._image_cache.discard(frame_id)
+        self._refresh_last_saved()
+        self._show_frame(frame_id)
+        suffix = "" if new_path is None or str(new_path) == str(frame.path) else "(別の名前で戻しました)"
+        show_toast(f"Rapture\n{Path(frame.path).name} を戻しました{suffix}")
+        return True
+
+    def _open_frame_location(self, frame):
+        try:
+            subprocess.Popen(["explorer", f"/select,{frame.path}"])
+        except OSError as e:
+            show_toast(f"Rapture\n開けませんでした\n{e}")
+
+    def _strip_context_menu(self, index, global_pos):
+        """帯・サムネ列の右クリックメニュー(index は有効なコマの中の位置)。"""
+        active = self.session.active()
+        menu = QMenu(self)
+        frame = active[index] if index is not None and 0 <= index < len(active) else None
+        act_show = act_exclude = act_open = None
+        if frame is not None:
+            act_show = menu.addAction("このコマを表示")
+            act_exclude = menu.addAction("このコマを除外")
+            act_exclude.setEnabled(self._can_exclude())
+        act_undo = menu.addAction("除外を取り消す")
+        last = self._undo_log.peek()
+        act_undo.setEnabled(last is not None and last[0] == "exclude")
+        if frame is not None:
+            act_open = menu.addAction("ファイルの場所を開く")
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen == act_show:
+            self._show_frame(frame.frame_id)
+        elif chosen == act_exclude:
+            self._exclude_frame(frame.frame_id)
+        elif chosen == act_undo:
+            self.undo()
+        elif chosen == act_open:
+            self._open_frame_location(frame)
+
+    # --- 帯・サムネ列の描画 ---
+    def _draw_strip(self, painter: QPainter):
+        if not self._strip_visible():
+            return
+        rect = self._strip_rect()
+        painter.fillRect(rect, STRIP_BG_COLOR)
+        active = self.session.active()
+        count = len(active)
+        current = -1 if self._unsaved_view else self.session.index_of(self.session.current_id)
+        top, height = rect.top() + 1, max(1, rect.height() - 2)
+        painter.setPen(Qt.NoPen)
+        for x0, x1, first, last in rapture_session.strip_segments(rect.width(), count):
+            if first <= current <= last:
+                color = STRIP_CURRENT_COLOR
+            elif any(active[i].missing for i in range(first, last + 1)):
+                color = STRIP_MISSING_COLOR
+            else:
+                color = STRIP_CELL_COLOR
+            painter.fillRect(QRect(x0, top, x1 - x0, height), color)
+        # いちばん新しいコマは右端の細い印で示す
+        painter.fillRect(QRect(rect.right() - 1, rect.top(), 2, rect.height()), STRIP_LATEST_COLOR)
+
+    def _draw_thumb_row(self, painter: QPainter):
+        if not (self._strip_visible() and self._row_visible and self._row_enabled()):
+            return
+        active = self.session.active()
+        band = self._thumb_row_rect()
+        painter.fillRect(band, THUMB_ROW_BG_COLOR)
+        items, hidden_left, hidden_right = self._thumb_row_items()
+        thumb_height = self._rapture_cfg["thumb_height"]
+        top = band.top() + THUMB_ROW_PAD
+        current = self.session.index_of(self.session.current_id)
+        for index, x0, x1 in items:
+            thumb = self._thumbs.get(active[index].frame_id)
+            target = QRect(x0, top, x1 - x0, thumb_height)
+            if thumb is not None:
+                painter.drawImage(target, thumb)
+            if index == self._hover_index:
+                painter.setPen(QPen(THUMB_FRAME_COLOR, 2))
+            elif index == current and not self._unsaved_view:
+                painter.setPen(QPen(THUMB_CURRENT_COLOR, 2))
+            else:
+                painter.setPen(Qt.NoPen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(target.adjusted(0, 0, -1, -1))
+        painter.setFont(THUMB_LABEL_FONT)
+        painter.setPen(THUMB_FRAME_COLOR)
+        label_rect = QRect(THUMB_ROW_PAD, band.bottom() - THUMB_LABEL_HEIGHT - 1,
+                           band.width() - THUMB_ROW_PAD * 2, THUMB_LABEL_HEIGHT)
+        hover = self._hover_index
+        if hover is not None and 0 <= hover < len(active):
+            frame = active[hover]
+            painter.drawText(label_rect, Qt.AlignCenter,
+                             f"{hover + 1}/{len(active)}  -{frame.number:03d}")
+        if hidden_left:
+            painter.drawText(label_rect, Qt.AlignLeft | Qt.AlignVCenter, f"‹ {hidden_left}")
+        if hidden_right:
+            painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter, f"{hidden_right} ›")
+
+    def _show_strip_tooltip(self, index, global_pos):
+        active = self.session.active()
+        if index is None or not 0 <= index < len(active):
+            return
+        frame = active[index]
+        QToolTip.showText(global_pos, f"{index + 1}/{len(active)}  {Path(frame.path).name}", self)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -324,7 +853,9 @@ class CaptureWindow(QWidget):
         # バッジはウィジェットへの直接描画で済ませる。保存/コピーが使う render_annotated() は
         # base_image と actions_history からしか絵を作らないため、これで保存画像には混ざらない。
         painter.resetTransform()
+        self._draw_strip(painter)
         self._draw_session_badge(painter)
+        self._draw_thumb_row(painter)
 
         # 付箋プロセスが仕込む「最初に描き終わったら1回だけ呼ぶ」計測(rapture_timing.log)。
         # 描画を遅らせないよう、時刻だけ取って書き込みは次のイベントループへ回す。
@@ -342,11 +873,11 @@ class CaptureWindow(QWidget):
         """左上の隅に「このセッションで何枚目か」を小さく出す。撮ったつもりで撮れていない、
         逆に連打で増えすぎている、といったズレにその場で気付けるようにするためのもの。
         ウィジェット座標で描くのでCtrl+ホイールのズームでは大きさが変わらない。"""
-        if self.session_index <= 0:
+        text = self._badge_text()
+        if text is None:
             return  # まだ1枚も保存していないセッションでは出さない
 
         painter.setFont(BADGE_FONT)
-        text = str(self.session_index)
         metrics = painter.fontMetrics()
         rect = QRect(
             BADGE_MARGIN,
@@ -369,6 +900,15 @@ class CaptureWindow(QWidget):
     # マウス操作: Ctrl+左ドラッグ=ペン描画 / 移動はタイトルバーのドラッグ(OS任せ)
     # ---------------------------------------------------------------
     def mousePressEvent(self, event):
+        # 帯・サムネ列の上の左クリックは、コマを選ぶ操作(下のどのモードよりも優先)。
+        if event.button() == Qt.LeftButton and not self._capturing:
+            hit = self._strip_hit(event.position().toPoint())
+            if hit is not None:
+                kind, index = hit
+                if index is not None:
+                    self._show_active_index(index)
+                self._scrubbing = kind == "strip"
+                return
         # OCR の範囲指定中は、左ドラッグが矩形の指定になる(描画より優先)。
         if self._ocr_selecting and event.button() == Qt.LeftButton:
             self._ocr_drag_start = self._to_image_coords(event.position())
@@ -400,6 +940,30 @@ class CaptureWindow(QWidget):
             }
 
     def mouseMoveEvent(self, event):
+        hit = self._strip_hit(event.position().toPoint())
+        if self._scrubbing:
+            # 左ボタンを押さえたまま帯をなぞる。帯の外へ出ても、端のコマまで追う。
+            rect = self._strip_rect()
+            count = len(self.session.active())
+            index = rapture_session.strip_cell_index(event.position().x(), rect.width(), count)
+            self._hover_index = self._row_center = index
+            self._show_active_index(index)
+            return
+        if hit is not None:
+            self._hide_row_timer.stop()
+            kind, index = hit
+            if kind == "strip" and index is not None:
+                # カーソルの真上のコマを中心にサムネ列を出す
+                self._row_visible = self._row_enabled()
+                self._row_center = self._hover_index = index
+                if not self._row_visible:
+                    self._show_strip_tooltip(index, event.globalPosition().toPoint())
+            elif kind == "row":
+                self._hover_index = index   # 列の上では並びを動かさず、指しているサムネだけ強調
+            self.update()
+            return
+        if self._row_visible and not self._hide_row_timer.isActive():
+            self._hide_row_timer.start(THUMB_HIDE_DELAY_MS)
         if self._ocr_selecting and self._ocr_drag_start is not None:
             self._ocr_drag_current = self._to_image_coords(event.position())
             self.update()
@@ -414,6 +978,9 @@ class CaptureWindow(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._scrubbing and event.button() == Qt.LeftButton:
+            self._scrubbing = False
+            return
         if (self._ocr_selecting and event.button() == Qt.LeftButton
                 and self._ocr_drag_start is not None):
             self._ocr_drag_current = self._to_image_coords(event.position())
@@ -426,12 +993,15 @@ class CaptureWindow(QWidget):
         if event.button() == Qt.LeftButton:
             if self._drawing and self._current_stroke is not None:
                 if len(self._current_stroke["points"]) > 1:
-                    self.actions_history.append(self._current_stroke)
+                    self._push_action(self._current_stroke)
                 self._current_stroke = None
                 self._drawing = False
                 self.update()
 
     def mouseDoubleClickEvent(self, event):
+        # 帯の上のダブルクリックは何もしない(一時非表示を帯で誤爆させない)
+        if self._strip_hit(event.position().toPoint()) is not None:
+            return
         if event.button() == Qt.LeftButton:
             self.hide()
             hide_ms = int(self.capture_settings.get("hide_duration_ms", 2000))
@@ -443,6 +1013,12 @@ class CaptureWindow(QWidget):
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
         if delta == 0:
+            return
+
+        # 帯・サムネ列の上のホイールは前/次のコマ(画像の上は今までどおり不透明度)
+        if self._strip_hit(event.position().toPoint()) is not None:
+            if not self._capturing:
+                self._step_frame(-1 if delta > 0 else 1)
             return
 
         if event.modifiers() & Qt.ControlModifier:
@@ -457,8 +1033,20 @@ class CaptureWindow(QWidget):
         new_zoom = max(MIN_ZOOM, min(new_zoom, MAX_ZOOM))
         self.zoom_factor = new_zoom
         base_size = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
-        self.setFixedSize(int(base_size.width() * new_zoom), int(base_size.height() * new_zoom))
+        # 帯は画像の下に足す(画像の位置は動かない)。撮る範囲は画像の大きさで決まるので、
+        # 帯の分だけ窓が伸びても撮影範囲は変わらない。
+        self.setFixedSize(int(base_size.width() * new_zoom),
+                          int(base_size.height() * new_zoom) + self._strip_height_now())
         self.update()
+
+    def _show_active_index(self, index: int):
+        """有効なコマの中の位置で指定してそのコマを表示する(現在と同じなら何もしない)。"""
+        active = self.session.active()
+        if not 0 <= index < len(active):
+            return
+        frame = active[index]
+        if frame.frame_id != self.session.current_id or self._unsaved_view:
+            self._show_frame(frame.frame_id)
 
     # ---------------------------------------------------------------
     # キーボード: Ctrl+Z でアンドゥ / Ctrl+S で保存 / Ctrl+C でコピー
@@ -476,6 +1064,22 @@ class CaptureWindow(QWidget):
         # 押したときに Ctrl+S とも解釈され、同じ絵が単発の名前と連番の名前の両方で
         # 保存されていた。
         ctrl_only = event.modifiers() == Qt.ControlModifier
+        # コマ送りと除外は修飾キー無しのときだけ(Ctrl+← などは別の用途に空けておく)。
+        # 撮影中(隠れて待っている間)は、撮れた絵の足し先が食い違うので無視する。
+        if event.modifiers() == Qt.NoModifier and not self._capturing and event.key() in (
+                Qt.Key_Left, Qt.Key_Right, Qt.Key_Home, Qt.Key_End, Qt.Key_Delete):
+            key = event.key()
+            if key == Qt.Key_Left:
+                self._step_frame(-1)
+            elif key == Qt.Key_Right:
+                self._step_frame(1)
+            elif key == Qt.Key_Home:
+                self._go_edge(False)
+            elif key == Qt.Key_End:
+                self._go_edge(True)
+            else:
+                self._exclude_current()
+            return
         if event.key() == Qt.Key_Z and ctrl_only:
             self.undo()
         elif event.key() == Qt.Key_S and ctrl_only:
@@ -486,11 +1090,6 @@ class CaptureWindow(QWidget):
             self.close()
         else:
             super().keyPressEvent(event)
-
-    def undo(self):
-        if self.actions_history:
-            self.actions_history.pop()
-            self.update()
 
     # ---------------------------------------------------------------
     # 保存・コピー(不具合2対策): 元画像 + actions_history を焼き込んで永続化する
@@ -503,6 +1102,7 @@ class CaptureWindow(QWidget):
         return [a for a in self.actions_history if not sticky_measure.is_measurement(a)]
 
     def _save(self):
+        self._flush_full()
         rendered = render_annotated(self.base_image, self._export_actions())
         save_image(rendered, self.capture_settings)
 
@@ -532,29 +1132,38 @@ class CaptureWindow(QWidget):
             # 画面が変わっていないのに連写しても同じ絵が溜まるだけ。QImageの==は内容比較
             # (サイズ違いは即False)なので、これで直前に保存した1枚と突き合わせる。
             # 押したのに無反応だと壊れたように見えるため、見送ったことは必ず知らせる。
+            # 比べる相手はセッションのいちばん新しい有効なコマ(いま見ているコマではない)。
             if self._last_saved_image is not None and new_image == self._last_saved_image:
                 show_toast("Rapture\n変化がないので保存しませんでした")
                 return  # 表示も差し替えない(同じ絵なので描き込みを捨てるだけ損になる)
 
+            # 番号は「使った最大 + 1」。除外しても再利用しない(欠番のまま)。
+            number = self.session.next_number
             path = save_image(
                 new_image,
                 self.capture_settings,
                 stem=self.session_stem,
-                index=self.session_index + 1,
+                index=number,
             )
             if path is None:
                 show_toast("Rapture\n保存に失敗しました")
                 return
 
-            self.session_index += 1
+            # ファイル名は組み立て直さず、save_image が返した実際のパスを持つ(同名は _2 へ逃げる)。
+            frame = self.session.add(
+                path, number=number, width=new_image.width(), height=new_image.height(),
+                dpr=new_image.devicePixelRatio() or 1.0,
+            )
+            self.session_index = self.session.next_number - 1
+            self._thumbs[frame.frame_id] = self._make_thumb(new_image)
+            self._annotations[frame.frame_id] = []
             # 撮れたことを必ず知らせる。バッジの数字も増えるが、操作対象のアプリを
             # 見ている最中は付箋の隅まで目が行かず、撮り逃しに気付けないため。
-            show_toast(f"Rapture\n{self.session_index}枚目を保存しました\n{path.name}")
+            show_toast(f"Rapture\n{number}枚目を保存しました\n{path.name}")
             # 比較用の控えは必ずディープコピーで持つ(QImageは暗黙的共有)。
             self._last_saved_image = new_image.copy()
-            self._set_base_image(new_image)
-            self.actions_history.clear()
-            self._apply_zoom(1.0)
+            # 何を見ていても、撮った絵(いちばん新しいコマ)へ飛ぶ。ズームは 1.0 に戻す。
+            self._show_frame(frame.frame_id, image=new_image, reset_zoom=True)
         except Exception as e:
             # Qtのスロット内で例外を投げ切ると常駐アプリごと落ちる。保存はOSError、
             # 画面取得はmss側の独自例外を投げ得るので、まとめて受けて通知に回す。
@@ -587,6 +1196,7 @@ class CaptureWindow(QWidget):
             show_toast(f"Rapture\n保存先を開けませんでした\n{folder}\n{e}")
 
     def _copy(self):
+        self._flush_full()
         rendered = render_annotated(self.base_image, self._export_actions())
         QGuiApplication.clipboard().setImage(rendered)
 
@@ -594,6 +1204,7 @@ class CaptureWindow(QWidget):
     # スポイト / 定規(sticky_measure)。色・距離は元画像の画素で出す。
     # ---------------------------------------------------------------
     def _begin_measure_mode(self, mode: str):
+        self._flush_full()
         if self._ocr_selecting:
             self._cancel_ocr_selection()
         self._measure_mode = mode
@@ -683,7 +1294,7 @@ class CaptureWindow(QWidget):
             pos = self._to_image_coords(event.position())
             if self._measure_mode == "color":
                 action = self._color_action(pos)
-                self.actions_history.append(action)
+                self._push_action(action)
                 self._copy_color_text(action["color"].name().upper())
             elif self._measure_mode == "ruler" and self._ruler_start is not None:
                 action = self._ruler_action(
@@ -692,7 +1303,7 @@ class CaptureWindow(QWidget):
                 self._ruler_start = None
                 # その場のクリック(同じ画素)は測ったことにしない。1x1 の札が増えるだけなので。
                 if action["start_px"] != action["end_px"]:
-                    self.actions_history.append(action)
+                    self._push_action(action)
             self.update()
         except Exception as e:
             show_toast(f"Rapture\n測定に失敗しました\n{e}")
@@ -704,6 +1315,8 @@ class CaptureWindow(QWidget):
     def leaveEvent(self, event):
         # 付箋の外へ出たらプレビューの札を消す(端に残ると、測った結果と見分けにくい)。
         super().leaveEvent(event)
+        if self._row_visible and not self._scrubbing:
+            self._hide_row_timer.start(THUMB_HIDE_DELAY_MS)
         if self._measure_mode is not None and self._ruler_start is None:
             self._measure_hover = None
             self.update()
@@ -711,6 +1324,7 @@ class CaptureWindow(QWidget):
     def _begin_ocr(self):
         """OCR の範囲指定を始める。付箋の上でドラッグした矩形だけを読む。
         その場のクリック(ドラッグなし)なら全体、Esc で中止。"""
+        self._flush_full()
         if self._measure_mode is not None:
             self._end_measure_mode()
         self._ocr_selecting = True
@@ -769,6 +1383,7 @@ class CaptureWindow(QWidget):
         画像が外へ出る操作なので、メニューで選んだときだけ動く。
         Qt のスロットから例外を投げ切ると常駐アプリごと落ちるので、必ず受ける。"""
         try:
+            self._flush_full()
             buffer = QBuffer()
             buffer.open(QIODevice.WriteOnly)
             self.base_image.save(buffer, "PNG")
@@ -832,6 +1447,7 @@ class CaptureWindow(QWidget):
         クリップボードを経由しないのは、ユーザーがいま載せている中身を勝手に
         書き換えないため。一時PNGで渡し、向こうが読み終えたら消す。"""
         try:
+            self._flush_full()
             rendered = render_annotated(self.base_image, self._export_actions())
             # 高DPIの付箋は devicePixelRatio を持つが、背景透過は画素を扱うだけなので
             # そのまま渡してよい(PNG には倍率が残らず、画素数は撮ったときのまま)。
@@ -844,6 +1460,10 @@ class CaptureWindow(QWidget):
     # 右クリックメニュー
     # ---------------------------------------------------------------
     def contextMenuEvent(self, event):
+        hit = self._strip_hit(event.pos())
+        if hit is not None:
+            self._strip_context_menu(hit[1], event.globalPos())
+            return
         context_pos_image = self._to_image_coords(event.pos())
         menu = QMenu(self)
 
@@ -888,10 +1508,22 @@ class CaptureWindow(QWidget):
 
         act_text = menu.addAction("テキスト")
         menu.addSeparator()
-        act_recapture = menu.addAction("再キャプ")
-        act_capture_save = menu.addAction("キャプチャ＆保存")
+        # 「再キャプ」と「キャプチャ＆保存」は入口の違いではなく、保存するかどうかの違い。
+        # 名前で違いが分かるようにし、ホットキーは設定の実値を横に出す。
+        act_recapture = menu.addAction("撮り直して見るだけ（保存しない）")
+        act_capture_save = menu.addAction(
+            f"次の1枚を撮る ({_pretty_hotkey(self._capture_hotkey)})"
+            if self._capture_hotkey else "次の1枚を撮る"
+        )
+        act_exclude = None
+        if self._can_exclude() and not self._unsaved_view:
+            act_exclude = menu.addAction("このコマを除外 (Delete)")
         act_save = menu.addAction("保存 (Ctrl+S)")
         act_open_folder = menu.addAction("保存フォルダを開く")
+        current_frame = self.session.current()
+        act_open_file = None
+        if current_frame is not None and not self._unsaved_view:
+            act_open_file = menu.addAction("ファイルの場所を開く")
         act_ontop = menu.addAction("常に手前に表示")
         act_ontop.setCheckable(True)
         act_ontop.setChecked(self.always_on_top)
@@ -940,6 +1572,10 @@ class CaptureWindow(QWidget):
             self._search_google()
         elif chosen == act_open_folder:
             self._open_save_folder()
+        elif act_exclude is not None and chosen == act_exclude:
+            self._exclude_current()
+        elif act_open_file is not None and chosen == act_open_file:
+            self._open_frame_location(current_frame)
         elif chosen == act_ontop:
             self._toggle_always_on_top(act_ontop.isChecked())
         elif chosen == act_opacity_reset:
@@ -958,7 +1594,7 @@ class CaptureWindow(QWidget):
     def _add_text_at(self, image_pos: QPointF):
         text, ok = QInputDialog.getText(self, "テキスト入力", "テキスト:")
         if ok and text:
-            self.actions_history.append({
+            self._push_action({
                 "type": "text",
                 "pos": image_pos,
                 "text": text,
@@ -989,8 +1625,15 @@ class CaptureWindow(QWidget):
     def _perform_recapture(self):
         try:
             new_image = self._grab_self_region()
+            # 撮り直して見るだけ(保存しない・連番も進まない)。いま見ていたコマの描き込みは
+            # そのコマに残し、この絵には空の描き込みを持たせる。
+            self._end_modes_for_frame_switch()
+            self._drop_unsaved_undo()
+            self._unsaved_view = True
+            self._full_timer.stop()
+            self._pending_full = None
             self._set_base_image(new_image)
-            self.actions_history.clear()
+            self.actions_history = []
             self._apply_zoom(1.0)
         finally:
             self.show()

@@ -38,6 +38,19 @@ DEFAULT_SETTINGS = {
         # 代償は常時1プロセスぶんのメモリ(専有27MB程度)だけ。有効でも無効でも、
         # キャプチャそのものの成否は変わらない(待機役が居なければ従来の道へ落ちる)。
         "prewarm": True,
+        # 範囲選択のエッジ吸着(capture_snap.py)。ドラッグ中、枠の各辺を近くの境界(窓の縁・ボタンの枠・
+        # 画像の縁・罫線・画面の端)へ寄せる。Ctrl を押している間は反転(オンならオフ、オフならオン)で、
+        # 離した瞬間の状態で確定する。numpy の先読みが間に合っていない間は吸着しない。
+        "snap_enabled": True,          # false で既定オフ(Ctrl 押下中だけ使える)
+        "snap_distance_px": 8,         # 吸着距離(論理px)。0 で完全に無効(Ctrl でも吸わない)
+        "snap_threshold": 10,          # 隣り合う画素の色差(0-255)がこれ以上を「境界」とみなす
+        "snap_min_coverage": 0.6,      # 辺の長さのうち、境界が続いている割合の下限
+        "snap_include_border": True,   # 1〜2px の枠線は、線を含めて切る(false で線の内側)
+        "snap_window_edges": True,     # 第2段階用(窓の矩形の辺も候補にする)。今は未使用
+        "snap_debug": False,           # 吸着の計算時間を rapture_timing.log へ書く
+        "snap_loupe": True,            # カーソル付近の拡大表示(ルーペ)。吸着先の確認用
+        "snap_loupe_zoom": 8,          # ルーペの倍率(2〜16)。元画像21x21画素を表示する
+        "snap_loupe_corner_cells": 31, # 角(縦横の両方を吸着)のルーペが取り込む範囲(21〜51の奇数。広いほど倍率は下がる)
     },
     # 窓を崩さない入力(click / key / type)の focus=true(前面化してから送る)の条件。
     # 既定は前面化しない。focus=true でも、focus_allow に入っていない窓・ユーザーが直近

@@ -66,6 +66,7 @@ import capture_grab
 import taskbar_widget
 import web_presenter
 from capture_grab import new_session_stem, save_image
+import capture_snap
 from capture_overlay import CountdownOverlay, FrozenSelectionOverlay
 from keep_awake import hibernate_available, set_keep_awake, suspend
 import action_log
@@ -969,6 +970,9 @@ class ScreenFeature:
         # (GDI 関数の解決とモニタ列挙)を払うと、押してから撮れるまでが目に見えて
         # 遅れる。待機役を起こすのと同じだけ遅らせて、起動直後の混雑を避ける。
         QTimer.singleShot(PREWARM_STARTUP_DELAY_MS, capture_grab.prewarm_sct)
+        # 範囲選択のエッジ吸着が使う numpy(初回 import が約220ms)も、同じく暇なときに先読みする。
+        # メインスレッドを止めないよう別スレッドで読む。間に合わなかった回は吸着しないだけ。
+        QTimer.singleShot(PREWARM_STARTUP_DELAY_MS, capture_snap.prewarm_async)
 
         # フォルダ監視移動のタイマーを組み立てる(enabled なルールだけ自動で始まる)。
         self._rebuild_folder_watch()
@@ -1056,7 +1060,7 @@ class ScreenFeature:
 
     def _show_overlay(self):
         # 遅延なしでも凍結する。動画などが動いていても選択中に絵が変わらず、挙動が揃う。
-        self.overlay = FrozenSelectionOverlay()
+        self.overlay = FrozenSelectionOverlay(self.app_settings.get("capture", {}))
         self.overlay.selection_made.connect(self._on_selection_made)
         self.overlay.canceled.connect(self._on_canceled)
         self.overlay.show()
@@ -1069,7 +1073,7 @@ class ScreenFeature:
         既に範囲選択中(または遅延カウントダウン中)なら何もせず False を返す。"""
         if self.overlay is not None or self.countdown is not None:
             return False
-        overlay = FrozenSelectionOverlay()
+        overlay = FrozenSelectionOverlay(self.app_settings.get("capture", {}))
         self.overlay = overlay
         finished = []  # 1回だけ呼ぶための印
 

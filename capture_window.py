@@ -6,6 +6,8 @@
 import os
 import threading
 import time
+import webbrowser
+from pathlib import Path
 
 from PySide6.QtCore import (
     QBuffer,
@@ -51,6 +53,7 @@ from capture_grab import (
     save_image,
 )
 import bg_remove_launch
+import google_lens
 import ocr_win
 import sticky_measure
 from toast import dismiss, show_toast
@@ -756,6 +759,29 @@ class CaptureWindow(QWidget):
                                  Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         return image
 
+    def _search_google(self):
+        """右クリック「Google で画像検索」: いまの絵を Google レンズで検索する。
+
+        画像を埋め込んだ自動送信のページを一時ファイルに書き、既定のブラウザで開く。
+        アップロードはブラウザ自身が行う(google_lens.py の冒頭を参照。この PC から
+        直接送る方式は、結果のページが読み込み中のまま止まったので使わない)。
+        送るのは描き込みを除いた元の絵(線や文字が検索の邪魔になるため。OCR と同じ)。
+        画像が外へ出る操作なので、メニューで選んだときだけ動く。
+        Qt のスロットから例外を投げ切ると常駐アプリごと落ちるので、必ず受ける。"""
+        try:
+            buffer = QBuffer()
+            buffer.open(QIODevice.WriteOnly)
+            self.base_image.save(buffer, "PNG")
+            png = bytes(buffer.data())
+            buffer.close()
+            path = google_lens.write_form_page(png)
+            if not webbrowser.open(Path(path).as_uri()):
+                show_toast("Rapture\nブラウザを開けませんでした")
+                return
+            show_toast("Rapture\nGoogle に画像を送って検索します…")
+        except Exception as e:  # noqa: BLE001
+            show_toast(f"Rapture\nGoogle で検索できませんでした\n{e}")
+
     def _run_ocr(self, source):
         """source(元の絵か、その切り抜き)から文字を読んでクリップボードへ載せる。
 
@@ -830,6 +856,8 @@ class CaptureWindow(QWidget):
         act_ocr = None
         if ocr_win.available():
             act_ocr = menu.addAction("文字を読み取る（OCR）")
+        # 画像を Google へ送る操作なので、項目名で外へ出ることが分かるようにしておく。
+        act_lens = menu.addAction("Google で画像検索（画像を送信）")
         menu.addSeparator()
 
         # スポイト/定規。チェックは「いまそのモード中か」。もう一度選ぶと終わる。
@@ -908,6 +936,8 @@ class CaptureWindow(QWidget):
             self._open_bg_remove()
         elif act_ocr is not None and chosen == act_ocr:
             self._begin_ocr()
+        elif chosen == act_lens:
+            self._search_google()
         elif chosen == act_open_folder:
             self._open_save_folder()
         elif chosen == act_ontop:

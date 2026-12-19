@@ -90,6 +90,23 @@ DEFAULT_SETTINGS = {
         "jiggler_interval_seconds": 60,
         "jiggler_idle_seconds": 30,
     },
+    # Rapture FIFO 貼り付け(撮った連番を、Ctrl+V を押すたびに撮った順に1枚ずつ貼る。
+    # rapture_fifo.py / rapture_fifo_core.py)。付箋の右クリック「この連番を順に貼る」か、
+    # トレイの「📥 FIFO貼り付け」から入れる(ホットキーは割り当てない)。型や範囲が違う値は
+    # 黙って既定に戻る(rapture_fifo_core.load_config)。
+    #   paste_as … 貼る形。"image"=画像(既定) / "image_and_file"=画像+ファイル(CF_HDROP も載せる) /
+    #     "path"=ファイルのパスの文字列
+    #   start_from … 付箋のメニューから始めたときの開始位置。"first"=先頭から(既定) / "current"=付箋で見ているコマから
+    #     (帯の「ここから順に貼る」は常にそのコマから)
+    #   auto_finish … 付箋が閉じていて全部貼り終えたら自動でオフにする(付箋が開いている間は終えない。撮れば続く)
+    #   session_keep_days … 連番の一覧(%LOCALAPPDATA%\traytools\rapture_sessions)を残す日数(1〜365)。
+    #     一覧は索引だけなので、消しても画像は失われない
+    "rapture_fifo": {
+        "paste_as": "image",
+        "start_from": "first",
+        "auto_finish": True,
+        "session_keep_days": 7,
+    },
     # 出力デバイスの登録。並び順がそのまま切り替え(audio_toggle)の巡回順になる。
     # 各要素は {label, id, icon, color, match_name}。icon は headphone / speaker /
     # monitor のいずれか(それ以外は色だけの丸)。id と match_name はアプリが自動で

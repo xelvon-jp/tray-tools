@@ -46,16 +46,19 @@ def qr_pixmap(text: str, target: int = 264):
     return QPixmap.fromImage(image)
 
 
-def show_share_dialog(parent, paths) -> int:
+def show_share_dialog(parent, paths, app_name: str = "あっふ", with_edits: bool = True) -> int:
     """QR ダイアログをモーダルで開く。開いている間だけサーバが動く。
 
-    戻り値はダウンロードされた件数(呼び出し側のログ用)。"""
+    戻り値はダウンロードされた件数(呼び出し側のログ用)。app_name は受け取り側のページに出す
+    名前(Rapture の付箋からは "Rapture"。既定は あっふ)。with_edits=False は写真の補正(crs:)の
+    読み取りと当てはめをしない(Rapture の一時 PNG は写真ではないので読まない)。"""
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtWidgets import (QDialog, QLabel, QPushButton, QVBoxLayout,
                                    QWidget)
 
-    server = ShareServer(paths, edits_provider=photo_edits,
-                         strip_gps=frame_strip_gps())
+    server = ShareServer(paths, edits_provider=photo_edits if with_edits else None,
+                         strip_gps=frame_strip_gps() if with_edits else True,
+                         app_name=app_name)
     server.start()
     url = server.url
     downloads = 0

@@ -57,6 +57,7 @@ from capture_grab import (
 import bg_remove_launch
 import google_lens
 import ocr_win
+import rapture_ext
 import rapture_session
 import sticky_measure
 from toast import dismiss, show_toast
@@ -352,6 +353,12 @@ class CaptureWindow(QWidget):
         self._scrubbing = False           # 帯を左ボタンで押さえてなぞっている最中
         self._unsaved_view = False        # 再キャプで撮り直しただけの(保存していない)絵を見ている
         self._pending_full = None         # サムネだけ出していて、フル画像の読み込み待ちのコマ
+        # 第4段階(rapture_ext.py): 撮り直し(差し替え)の取り消し用の控え・スマホ送信中の印。
+        self._replaced_bytes = rapture_session.ByteStash(max(5, cfg["undo_keep"]))
+        self._replace_serial = 0
+        self._retake_target = None
+        self._retake_final_path = None
+        self._phone_busy = False          # スマホへ送るの画面を開いている(開いている間は撮らない)
         self.actions_history = []
         if first_path and self.session_index > 0:
             frame = self.session.add(
@@ -676,6 +683,16 @@ class CaptureWindow(QWidget):
                     return
                 self._undo_log.push(kind, target)   # 書き戻せなかった。もう一度試せるよう残す
                 return
+            elif kind == "replace":
+                if self._undo_replace(target):
+                    return
+                self._undo_log.push(kind, target)
+                return
+            elif kind == "compact":
+                if self._undo_compact(target):
+                    return
+                self._undo_log.push(kind, target)
+                return
         if self.actions_history:
             # 履歴を通さず足された描き込みの保険(従来の挙動)
             self.actions_history.pop()
@@ -728,8 +745,12 @@ class CaptureWindow(QWidget):
         act_undo.setEnabled(last is not None and last[0] == "exclude")
         if frame is not None:
             act_open = menu.addAction("ファイルの場所を開く")
+        ext_actions = self._add_ext_menu_items(menu, strip=True)
         chosen = menu.exec(global_pos)
         if chosen is None:
+            return
+        if chosen in ext_actions:
+            ext_actions[chosen]()
             return
         if chosen == act_show:
             self._show_frame(frame.frame_id)
@@ -739,6 +760,294 @@ class CaptureWindow(QWidget):
             self.undo()
         elif chosen == act_open:
             self._open_frame_location(frame)
+
+    # ---------------------------------------------------------------
+    # 第4段階(rapture_ext.py): この1枚を撮り直す(差し替え)・連番を詰める・スマホへ送る(QR)
+    # ---------------------------------------------------------------
+    def _ext_config(self) -> dict:
+        return rapture_ext.read_ext_config(self.settings_path)
+
+    def _add_ext_menu_items(self, menu, strip: bool = False) -> dict:
+        """第4段階の項目を menu へ足し、{QAction: 実行する関数} を返す。
+
+        右クリックメニューの本体(contextMenuEvent)を最小の差分で保つため、項目の追加と
+        実行の対応はここへまとめてある(呼び出し側は「選ばれたらここの関数を呼ぶ」だけ)。
+        strip=True は帯・サムネ列のメニュー(連番を詰めるだけ)。"""
+        actions = {}
+        if self.close_on_escape:
+            return actions   # 全画面に書き込む付箋はセッションを持たない
+        menu.addSeparator()
+        if not strip:
+            act = menu.addAction("この1枚を撮り直す（差し替え）")
+            act.setEnabled(self._can_retake())
+            actions[act] = self._retake_current
+        act = menu.addAction("連番を詰める")
+        act.setEnabled(self._compact_available())
+        actions[act] = self._compact_sequence
+        if not strip and rapture_ext.phone_enabled(self.settings_path):
+            act = menu.addAction("スマホへ送る（QR）")
+            actions[act] = self._send_to_phone
+        return actions
+
+    # --- この1枚を撮り直す(差し替え) ---
+    def _can_retake(self) -> bool:
+        frame = self.session.current()
+        return (frame is not None and not frame.excluded and not self._unsaved_view
+                and not self._capturing and not self._phone_busy)
+
+    def _retake_current(self):
+        """いま表示中のコマのファイルを、いまの画面で撮り直して置き換える(番号は変わらない)。
+
+        「ミスした1枚を撮り直したい」を、除外＋撮影(欠番が出る・順番が最後になる)より素直にやる。
+        置き換える前のファイルのバイト列と描き込みは控え、Ctrl+Z で戻せる。"""
+        if not self._can_retake():
+            if self._unsaved_view:
+                show_toast("Rapture\n保存していない絵は差し替えられません\n(←→で元のコマへ戻れます)")
+            return
+        frame = self.session.current()
+        self._flush_full()
+        self._capturing = True
+        self._retake_target = frame.frame_id
+        dismiss()
+        self.hide()
+        QTimer.singleShot(RECAPTURE_DELAY_MS, self._perform_retake)
+
+    def _write_image_file(self, image: QImage, path: str) -> bool:
+        """差し替え用の書き出し。形式は置き換えるファイルの拡張子に合わせる(jpg のコマは jpg のまま)。"""
+        target = str(self._retake_final_path or path)
+        if target.lower().endswith((".jpg", ".jpeg")):
+            quality = int((self.capture_settings or {}).get("jpeg_quality", 90))
+            return image.convertToFormat(QImage.Format_RGB32).save(path, "JPG", quality)
+        return image.save(path, "PNG")
+
+    def _perform_retake(self):
+        try:
+            frame = self.session.get(self._retake_target)
+            if frame is None or frame.excluded:
+                return
+            new_image = self._grab_self_region()
+            old_image = self._image_cache.get(frame.frame_id)
+            if old_image is None:
+                old_image = self._load_frame_image(frame)
+            if old_image is not None and new_image == old_image:
+                show_toast("Rapture\n変化がないので差し替えませんでした")
+                return
+            old_bytes = None
+            if os.path.exists(frame.path):
+                try:
+                    old_bytes = rapture_session.read_file_bytes(frame.path)
+                except OSError as e:
+                    show_toast(f"Rapture\n差し替えできませんでした(ファイルはそのままです)\n{e}")
+                    return
+            self._retake_final_path = frame.path
+            try:
+                ok, reason = rapture_ext.replace_file_atomic(
+                    frame.path, lambda tmp: self._write_image_file(new_image, tmp))
+            finally:
+                self._retake_final_path = None
+            if not ok:
+                show_toast(f"Rapture\n差し替えできませんでした(ファイルはそのままです)\n{reason}")
+                return
+            self._replace_serial += 1
+            key = self._replace_serial
+            if old_bytes is not None:
+                self._replaced_bytes.put(key, old_bytes)
+            meta = (frame.width, frame.height, frame.dpr, frame.captured_at)
+            old_actions = self._annotations.get(frame.frame_id, [])
+            self._annotations[frame.frame_id] = []   # 撮り直した絵に前の描き込みは合わない(Ctrl+Z で戻る)
+            self._undo_log.push("replace", (frame.frame_id, key, old_actions, meta))
+            frame.width, frame.height = new_image.width(), new_image.height()
+            frame.dpr = new_image.devicePixelRatio() or 1.0
+            frame.captured_at = time.time()
+            frame.missing = False
+            self._thumbs[frame.frame_id] = self._make_thumb(new_image)
+            self._image_cache.discard(frame.frame_id)
+            if self.session.latest() is frame:
+                self._last_saved_image = new_image.copy()
+            self._show_frame(frame.frame_id, image=new_image, reset_zoom=True)
+            show_toast(f"Rapture\n{Path(frame.path).name} を差し替えました\n(Ctrl+Z で戻せます)")
+        except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切ると常駐アプリごと落ちる
+            show_toast(f"Rapture\n差し替えに失敗しました\n{e}")
+        finally:
+            self._capturing = False
+            self._retake_target = None
+            try:
+                self.show()
+            except RuntimeError:
+                pass
+
+    def _undo_replace(self, target) -> bool:
+        """差し替えを戻す。履歴の項目として片付いたら True、書き戻せず残すなら False。"""
+        frame_id, key, old_actions, meta = target
+        frame = self.session.get(frame_id)
+        if frame is None or frame.excluded:
+            return True
+        data = self._replaced_bytes.take(key)
+        if data is None:
+            show_toast("Rapture\n差し替え前の絵は付箋の中では戻せません")
+            return True
+        ok, reason = rapture_ext.write_bytes_atomic(frame.path, data)
+        if not ok:
+            self._replaced_bytes.put(key, data)
+            show_toast(f"Rapture\n差し替えを戻せませんでした\n{reason}")
+            return False
+        frame.width, frame.height, frame.dpr, frame.captured_at = meta
+        self._annotations[frame_id] = old_actions
+        self._image_cache.discard(frame_id)
+        image = self._load_frame_image(frame)
+        if image is not None:
+            self._thumbs[frame_id] = self._make_thumb(image)
+        if self.session.latest() is frame:
+            self._refresh_last_saved()
+        self._show_frame(frame_id, image=image)
+        show_toast(f"Rapture\n{Path(frame.path).name} を差し替え前へ戻しました")
+        return True
+
+    # --- 連番を詰める ---
+    def _compact_blocked_reason(self):
+        """詰められない状況の説明(詰められるなら None)。"""
+        if self._capturing:
+            return "撮影中は詰められません"
+        if self._phone_busy:
+            return "スマホへ送る画面を閉じてから詰めてください"
+        return None
+
+    def _compact_available(self) -> bool:
+        if self._compact_blocked_reason() is not None:
+            return False
+        plan = rapture_ext.plan_compaction(self.session.active())
+        return bool(plan.moves) or not plan.ok
+
+    def _confirm_compact(self, plan) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("連番を詰める")
+        box.setIcon(QMessageBox.Question)
+        box.setText(rapture_ext.summarize_plan(plan))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        return box.exec() == QMessageBox.Yes
+
+    def _compact_sequence(self):
+        """欠番(除外で空いた番号)を詰めて、ファイル名を 1..N に付け直す(手動操作)。
+
+        名前が衝突しない2段階のリネーム。途中で失敗したら元の名前へ全部戻す。成功したら
+        付箋が開いている間は Ctrl+Z で元の名前へ戻せる(除外の取り消しより新しい項目なので、
+        先にこれが戻り、そのあと除外が戻せる。ごみ箱の控えの名前と食い違わない)。"""
+        reason = self._compact_blocked_reason()
+        if reason is not None:
+            show_toast(f"Rapture\n{reason}")
+            return
+        self._flush_full()
+        plan = rapture_ext.plan_compaction(self.session.active())
+        if not plan.ok:
+            show_toast(f"Rapture\n{plan.reason}")
+            return
+        if not plan.moves:
+            show_toast("Rapture\n詰める欠番はありません")
+            return
+        if self._ext_config()["compact_confirm"] and not self._confirm_compact(plan):
+            return
+        result = rapture_ext.apply_renames([(m.old_path, m.new_path) for m in plan.moves])
+        if not result.ok:
+            extra = ""
+            if result.stranded:
+                extra = "\n戻しきれなかったファイルがあります: " + ", ".join(
+                    Path(n).name for n, _ in result.stranded[:3])
+            show_toast(f"Rapture\n連番を詰められませんでした(元の名前へ戻しました)\n{result.error}{extra}")
+            return
+        old_next = self.session.next_number
+        for move in plan.moves:
+            frame = self.session.get(move.frame_id)
+            frame.path = move.new_path
+            frame.number = move.new_number
+        self.session.next_number = max(f.number for f in self.session.active()) + 1
+        self.session_index = self.session.next_number - 1
+        self._undo_log.push("compact", {"moves": plan.moves, "old_next": old_next})
+        self.update()
+        show_toast(f"Rapture\n連番を詰めました({len(plan.moves)}個)\n(Ctrl+Z で戻せます)")
+
+    def _commit_compaction(self):
+        """新しいコマを撮ったら、それより前の「連番を詰めた」を確定させる(もう Ctrl+Z では戻さない)。
+
+        撮った絵は詰めたあとの番号の続きに入るので、あとから元の名前へ戻すと番号がぶつかる。
+        詰める前に除外していたコマの取り消しも、元の番号が別のファイルに使われているため同時に
+        閉じる(除外したファイルはごみ箱に残っている)。"""
+        items = []
+        while True:
+            entry = self._undo_log.pop()
+            if entry is None:
+                break
+            items.append(entry)
+        items.reverse()
+        last = max((i for i, e in enumerate(items) if e[0] == "compact"), default=-1)
+        for i, (kind, target) in enumerate(items):
+            if kind == "compact":
+                continue
+            if kind == "exclude" and i < last:
+                self._excluded_bytes.take(target[0])
+                continue
+            self._undo_log.push(kind, target)
+
+    def _undo_compact(self, target) -> bool:
+        """連番を詰めたのを元の名前へ戻す。履歴の項目として片付いたら True、戻せず残すなら False。"""
+        moves = target["moves"]
+        pairs = []
+        for move in moves:
+            frame = self.session.get(move.frame_id)
+            if frame is not None and not frame.excluded:
+                pairs.append((move.new_path, move.old_path))
+        result = rapture_ext.apply_renames(pairs)
+        if not result.ok:
+            show_toast(f"Rapture\n連番を詰める前へ戻せませんでした\n{result.error}")
+            return False
+        for move in moves:
+            frame = self.session.get(move.frame_id)
+            if frame is not None:
+                frame.path = move.old_path
+                frame.number = move.old_number
+        self.session.next_number = target["old_next"]
+        self.session_index = self.session.next_number - 1
+        self.update()
+        show_toast("Rapture\n連番を詰める前の名前へ戻しました")
+        return True
+
+    # --- スマホへ送る(QR) ---
+    def _send_to_phone(self):
+        """いま表示している絵(描き込み込み。保存・コピーと同じレンダリング)を、スマホへ QR で渡す。
+
+        あっふの C→S と同じ仕組み(filer_phone.show_share_dialog。LAN の中だけ・合言葉入りの URL)を、
+        付箋のプロセスの中でそのまま使う。画像は %TEMP%\\traytools-rapture-phone\\ の一時 PNG で、
+        画面(モーダル)を閉じたら消す(開きっぱなしでも15分で閉じる)。付箋を閉じても送信が続く
+        作りにはしていない(画面を閉じる=サーバを止める、が あっふ と同じで、漏れる口を残さない)。"""
+        if not rapture_ext.phone_enabled(self.settings_path):
+            show_toast("Rapture\nスマホへ送るは、この環境では使えません")
+            return
+        if self._phone_busy or self._capturing:
+            return
+        path = None
+        try:
+            self._flush_full()
+            rendered = render_annotated(self.base_image, self._export_actions())
+            path = rapture_ext.write_phone_png(rendered)
+            if path is None:
+                show_toast("Rapture\nスマホへ送る絵を書き出せませんでした")
+                return
+            import filer_phone
+            self._phone_busy = True
+            try:
+                downloads = filer_phone.show_share_dialog(
+                    self, [str(path)], app_name="Rapture", with_edits=False)
+            except ImportError:
+                show_toast("Rapture\nQR の生成に segno が必要です\n(setup.py を実行すると入ります)")
+                return
+            finally:
+                self._phone_busy = False
+            show_toast(f"Rapture\nスマホへ送る: 終わりました({downloads}件ダウンロード)")
+        except Exception as e:  # noqa: BLE001  付箋プロセスのスロット。投げ切ると付箋の中身を失う
+            show_toast(f"Rapture\nスマホへ送れませんでした\n{e}")
+        finally:
+            if path is not None:
+                rapture_ext.remove_quietly(path)
 
     # --- 帯・サムネ列の描画 ---
     def _draw_strip(self, painter: QPainter):
@@ -1117,6 +1426,10 @@ class CaptureWindow(QWidget):
         自分自身が写り込まないよう、_recapture() と同じく一旦隠してから撮る。"""
         if self._capturing:
             return  # 撮っている最中。連打で二重に走らせない
+        if self._phone_busy:
+            # スマホへ送るの画面(モーダル)が開いている間は、付箋を隠して撮ると画面ごと隠れる。
+            show_toast("Rapture\nスマホへ送る画面を閉じてから撮ってください")
+            return
         # フラグは何かする前に立てる。dismiss() や hide() の途中でイベントループが
         # 回って再入しうるため、後回しにすると二重に走る隙ができる。
         self._capturing = True
@@ -1157,6 +1470,7 @@ class CaptureWindow(QWidget):
             self.session_index = self.session.next_number - 1
             self._thumbs[frame.frame_id] = self._make_thumb(new_image)
             self._annotations[frame.frame_id] = []
+            self._commit_compaction()
             # 撮れたことを必ず知らせる。バッジの数字も増えるが、操作対象のアプリを
             # 見ている最中は付箋の隅まで目が行かず、撮り逃しに気付けないため。
             show_toast(f"Rapture\n{number}枚目を保存しました\n{path.name}")
@@ -1532,8 +1846,13 @@ class CaptureWindow(QWidget):
         act_settings = menu.addAction("設定")
         act_close = menu.addAction("閉じる")
 
+        ext_actions = self._add_ext_menu_items(menu)
+
         chosen = menu.exec(event.globalPos())
         if chosen is None:
+            return
+        if chosen in ext_actions:
+            ext_actions[chosen]()
             return
 
         if chosen == act_eyedropper:
@@ -1607,6 +1926,8 @@ class CaptureWindow(QWidget):
         現在のウインドウ位置の直下を撮り直す(不具合5対策。以前は最初の選択範囲を
         閉じ込めたクロージャを撮り直していたため、ウインドウを移動しても元の場所が
         撮られてしまっていた)。描画内容はクリアする。"""
+        if self._phone_busy:
+            return
         self.hide()
         # hide()直後はOSがまだ画面を再描画し切っていないことがあるため、
         # 少し待ってから撮り直す。

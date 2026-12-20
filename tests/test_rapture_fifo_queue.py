@@ -60,10 +60,10 @@ class Clock:
 class Rig:
     """本物の FifoPasteHook(偽 keyboard・偽クロック)+ 司令塔。貼り付けの要求は自分で処理する(処理中を作るため)。"""
 
-    def __init__(self, frames=9, queue_max=3, min_interval=0, log=True, send_ok=True):
+    def __init__(self, frames=9, queue_max=3, min_interval=0, log=True, send_ok=True, settle=0):
         self.clock = Clock()
         self.env = base.Env(frames, {"rapture_fifo": {"queue_max": queue_max, "min_interval_ms": min_interval,
-                                                      "log_enabled": log}})
+                                                      "clip_settle_ms": settle, "log_enabled": log}})
         env = self.env
         self.log_path = TMP / f"fifo{len(list(TMP.iterdir()))}.log"
         self.later = []         # (待ち ms, 関数)
@@ -181,6 +181,58 @@ def test_min_interval_defers_next_paste_to_timer():
     assert r.pasted() == [1, 2, 3] and r.hook.pending == 0 and r.hook._busy_since is None
     text = r.log_text()
     assert " wait ms=" in text and "since_last_ms=" in text
+    r.ctrl.stop()
+
+
+def test_clip_settle_waits_before_sending_and_stop_cancels():
+    r = Rig(frames=5, settle=150)
+    r.press()
+    r.serve()
+    assert r.env.sends == [] and r.pasted() == []          # 載せただけ。まだ Ctrl+V は送らない
+    assert len(r.later) == 1 and r.later[0][0] == 150
+    r.later.pop()[1]()                                     # 待ち時間が済んだ → 送って印を付ける
+    assert len(r.env.sends) == 1 and r.pasted() == [1]
+    assert "settle_ms=150" in r.log_text() and r.hook._busy_since is None
+    r.injected()
+    # 待っている間に止めたら、送らない
+    r.press(0.5)
+    r.requests = 0
+    r.ctrl._on_paste_requested()
+    stale = r.later.pop()[1]
+    r.ctrl.stop()
+    before = list(r.env.sends)
+    stale()
+    assert r.env.sends == before and not r.ctrl.active
+
+
+def test_clip_settle_queue_runs_each_with_wait():
+    r = Rig(frames=9, settle=100)
+    r.press()
+    r.press(0.01)
+    r.press(0.01)
+    assert r.hook.pending == 2
+    r.serve()
+    for expected in (1, 2, 3):
+        assert len(r.later) == 1, expected
+        r.later.pop()[1]()
+        assert r.pasted() == list(range(1, expected + 1))
+    assert r.hook.pending == 0 and r.hook._busy_since is None
+    r.ctrl.stop()
+
+
+def test_clip_settle_zero_is_synchronous_and_failure_drops():
+    r = Rig(frames=5, settle=0)
+    r.press()
+    r.serve()
+    assert r.pasted() == [1] and r.later == []
+    assert "settle_ms=0" in r.log_text()
+    r.ctrl.stop()
+    r = Rig(frames=5, settle=100, send_ok=False)
+    r.press()
+    r.press(0.01)
+    r.serve()
+    r.later.pop()[1]()                                     # 送れない → 進めず、待ちも捨てる
+    assert r.pasted() == [] and r.hook.pending == 0 and r.later == []
     r.ctrl.stop()
 
 

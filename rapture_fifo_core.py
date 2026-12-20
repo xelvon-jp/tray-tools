@@ -28,6 +28,9 @@ DEFAULT_CONFIG = {
     # 1回貼ってから次をクリップボードへ載せるまでの最小間隔(貼り先が追いつけるように)。
     "queue_max": 3,
     "min_interval_ms": 120,
+    # クリップボードへ画像を載せてから Ctrl+V を送るまでの待ち(ms)。貼り先が読む前に
+    # 別のプロセス(クリップボード履歴など)がクリップボードを掴んでいると取りこぼすため。
+    "clip_settle_ms": 150,
     # 診断ログ(rapture_fifo.log)を書くか。
     "log_enabled": True,
 }
@@ -64,6 +67,9 @@ def load_config(section) -> dict:
     interval = raw.get("min_interval_ms")
     if not isinstance(interval, bool) and isinstance(interval, int) and 0 <= interval <= 2000:
         cfg["min_interval_ms"] = interval
+    settle = raw.get("clip_settle_ms")
+    if not isinstance(settle, bool) and isinstance(settle, int) and 0 <= settle <= 1000:
+        cfg["clip_settle_ms"] = settle
     if isinstance(raw.get("log_enabled"), bool):
         cfg["log_enabled"] = raw["log_enabled"]
     return cfg

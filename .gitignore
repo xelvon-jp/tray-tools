@@ -76,3 +76,4 @@ ca_key.pem
 # 実行時に置かれるものなので、どちらも追跡しない。
 config.toml
 landrop/static/icon.ico
+tests/gui/out/

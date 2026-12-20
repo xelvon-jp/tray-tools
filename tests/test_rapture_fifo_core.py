@@ -51,6 +51,11 @@ def test_load_config_defaults_and_validation():
     # 連打の扱いとログ
     assert core.DEFAULT_CONFIG["queue_max"] == 3 and core.DEFAULT_CONFIG["min_interval_ms"] == 120
     assert core.DEFAULT_CONFIG["log_enabled"] is True
+    assert core.DEFAULT_CONFIG["clip_settle_ms"] == 150
+    assert core.load_config({"clip_settle_ms": 0})["clip_settle_ms"] == 0
+    assert core.load_config({"clip_settle_ms": 1000})["clip_settle_ms"] == 1000
+    for bad in (-1, 1001, True, "x", 1.5):
+        assert core.load_config({"clip_settle_ms": bad})["clip_settle_ms"] == 150, bad
     ok = core.load_config({"queue_max": 0, "min_interval_ms": 2000, "log_enabled": False})
     assert (ok["queue_max"], ok["min_interval_ms"], ok["log_enabled"]) == (0, 2000, False)
     for bad_cfg in ({"queue_max": 11}, {"queue_max": True}, {"min_interval_ms": -1},

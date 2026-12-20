@@ -28,6 +28,9 @@ import rapture_fifo_core as core
 import rapture_fifo_log
 
 
+_DEFERRED = object()   # _do_paste が「待ち時間の後に続きを実行する」と返す印
+
+
 class RaptureFifoController(QObject):
     """Rapture FIFO を1つだけ持つ。ScreenFeature が保持する(持たないと GC で消える)。"""
 
@@ -343,16 +346,33 @@ class RaptureFifoController(QObject):
             return   # 待っている間に止められた・位置を動かされた(待ちは破棄済み)
         ok = False
         try:
-            ok = self._do_paste() is not False
+            result = self._do_paste(gen)
+            if result is _DEFERRED:
+                return   # クリップボードが落ち着くのを待っている。続きが _finish_deferred で終える
+            ok = result is not False
         except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切らない
             print(f"[tray-tools] Rapture FIFO の貼り付けに失敗: {e}", file=sys.stderr)
             self._log("error", error=type(e).__name__)
-        finally:
-            if not ok and gen == self._gen:
-                # 読めない・載せられない・送れない: 同じ失敗を順番待ちの分だけ繰り返さない
-                self._drop_pending("failed")
-                gen = self._gen
-            self._after_one(gen)
+        self._end_one(gen, ok)
+
+    def _end_one(self, gen: int, ok: bool) -> None:
+        if not ok and gen == self._gen:
+            # 読めない・載せられない・送れない: 同じ失敗を順番待ちの分だけ繰り返さない
+            self._drop_pending("failed")
+            gen = self._gen
+        self._after_one(gen)
+
+    def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip) -> None:
+        """クリップボードへ載せて clip_settle_ms 待った後: Ctrl+V を送って貼った印を付ける。"""
+        if gen != self._gen:
+            return   # 待っている間に止められた・位置を動かされた(待ちは破棄済み)
+        ok = False
+        try:
+            ok = self._send_and_mark(frame, t0, t_loaded, t_clip) is not False
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray-tools] Rapture FIFO の貼り付けに失敗: {e}", file=sys.stderr)
+            self._log("error", error=type(e).__name__)
+        self._end_one(gen, ok)
 
     def _after_one(self, gen: int) -> None:
         """1件終えた。順番待ちが残っていれば続けて処理し(処理中のまま)、無ければ横取りを解く。"""
@@ -374,7 +394,7 @@ class RaptureFifoController(QObject):
         take = getattr(self.hook, "take_pending", None)
         return bool(take()) if take is not None else False
 
-    def _do_paste(self) -> None:
+    def _do_paste(self, gen=None):
         if not self.active or self.cursor is None:
             return
         self._reload()
@@ -409,6 +429,16 @@ class RaptureFifoController(QObject):
             self._log("clipboard_failed", no=frame.number)
             self._notify("Rapture FIFO", "クリップボードへ載せられませんでした\n「1つ飛ばす」で次へ進めます")
             return False
+        t_clip = self._clock()
+        settle = int(self.config.get("clip_settle_ms", 0))
+        if settle > 0 and gen is not None:
+            # 載せた直後は別のプロセス(クリップボード履歴など)が掴んでいることがある。
+            # 画面を止めずに待ってから送る(止めると貼り先が私たちから読めなくなる)。
+            self._later(settle, lambda: self._finish_deferred(gen, frame, t0, t_loaded, t_clip))
+            return _DEFERRED
+        return self._send_and_mark(frame, t0, t_loaded, t_clip)
+
+    def _send_and_mark(self, frame, t0, t_loaded, t_clip):
         self.hook.begin_injection()
         sent = clipboard_fifo.send_ctrl_v(self._send)
         t_sent = self._clock()
@@ -424,7 +454,8 @@ class RaptureFifoController(QObject):
         if self.chip is not None:
             self.chip.pulse("pasted")
         self._log("paste", no=frame.number, load_ms=int(round((t_loaded - t0) * 1000)),
-                  clip_to_send_ms=int(round((t_sent - t_loaded) * 1000)), since_last_ms=since_last,
+                  clip_to_send_ms=int(round((t_sent - t_clip) * 1000)),
+                  settle_ms=int(self.config.get("clip_settle_ms", 0)), since_last_ms=since_last,
                   chip=f"{self.cursor.pasted_count}/{self.cursor.total}")
         self._after_change()
 

@@ -3128,12 +3128,13 @@ rapture_20260823_140919-003.png   ← Ctrl+Alt+S
 - 順番待ちは最大 `queue_max` 件（既定 3。あふれた分は捨てます。0 で従来どおり捨てる）。
 - **押しっぱなし（オートリピート）は積みません。** `Ctrl+V` の down が up を挟まずに続いたものは捨てます（大量に貼られないため）。
 - 1枚貼ってから次をクリップボードへ載せるまで、最小 `min_interval_ms`（既定 120ms）を空けます（貼り先のアプリがクリップボードの更新に追いつけるように）。それでも取りこぼすアプリでは伸ばしてください。待っている間に押した分も順番待ちに入ります。
+- 画像をクリップボードへ載せてから Ctrl+V を送るまで、`clip_settle_ms`（既定 150ms）待ちます（クリップボード履歴など別のプロセスが掴んでいる間に貼り先が読んで、数枚抜けるのを避けるため）。待っている間も画面は止まりません。`rapture_fifo.log` の `paste` 行に `settle_ms` が出ます。
 - 順番待ちは、FIFO を止める・先頭へ戻す・1つ飛ばす・コマを移る・本体の終了で**破棄**します。読めない・載せられない・送れないときも、同じ失敗を繰り返さないよう待ちを捨てます。
 - 止めるのは今までどおり **V キーだけ**です（Ctrl を含む suppress は使いません）。クリップボード FIFO（`clipboard_fifo` の既定の挙動）は変わらず、処理中の連打は捨てます（`FifoPasteHook` の `queue_limit` は Rapture からだけ指定します）。
 
 **診断ログ**（`rapture_fifo.log`）: 貼るたびに1行、アプリのフォルダへ追記します（`rapture_timing.log` と同じ置き場。git には入りません）。256KB を超えると `.1` → `.2` と世代をずらします。書くのは、開始・停止・完了・seek・skip・rewind・refresh、`Ctrl+V` の要求（`key_request`。直前の `Ctrl+V` からの間隔 `gap_ms`）、順番待ち（`key_queued`）、捨てた理由（`key_drop reason=busy/full/repeat` と間隔）、待ち時間（`wait ms=`）、貼ったコマ（`paste no=` に、読み込み `load_ms`・載せてから送るまで `clip_to_send_ms`・前回からの間隔 `since_last_ms`・`chip=3/9`）、読めない/見つからない/載せられない/送れない（`unreadable` / `missing` / `clipboard_failed` / `send_failed`）です。画像の中身やパスは書かず、コマの連番と数字だけです。ログの失敗で貼り付けは止まりません。
 
-**設定**（`settings.json` の `rapture_fifo` 節。型や範囲が違う値は黙って既定に戻ります）: `paste_as`（`"image"`（既定）/ `"image_and_file"` / `"path"`）、`start_from`（`"first"`（既定）/ `"current"`）、`auto_finish`（付箋が閉じていて全部貼り終えたら自動でオフ。既定 `true`）、`session_keep_days`（一覧を残す日数 1〜365。既定 7）、`queue_max`（順番待ちの上限 0〜10。既定 3）、`min_interval_ms`（貼る最小間隔 0〜2000。既定 120）、`log_enabled`（診断ログを書く。既定 `true`）。
+**設定**（`settings.json` の `rapture_fifo` 節。型や範囲が違う値は黙って既定に戻ります）: `paste_as`（`"image"`（既定）/ `"image_and_file"` / `"path"`）、`start_from`（`"first"`（既定）/ `"current"`）、`auto_finish`（付箋が閉じていて全部貼り終えたら自動でオフ。既定 `true`）、`session_keep_days`（一覧を残す日数 1〜365。既定 7）、`queue_max`（順番待ちの上限 0〜10。既定 3）、`min_interval_ms`（貼る最小間隔 0〜2000。既定 120）、`clip_settle_ms`（クリップボードへ載せてから Ctrl+V を送るまでの待ち 0〜1000。既定 150。0 で待たない）、`log_enabled`（診断ログを書く。既定 `true`）。
 
 **まだ無いこと**: 描き込み込みで貼る、選んだコマだけ・選んだ順で貼る（撮った順だけ）、貼る形のアプリ別の最適化。`image_and_file` / `path` は実装済みですが、貼り先のアプリごとの挙動（画像とファイルのどちらが優先されるか）は実機で確かめていません。
 

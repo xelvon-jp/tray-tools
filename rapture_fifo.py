@@ -36,11 +36,13 @@ class RaptureFifoController(QObject):
     """Rapture FIFO を1つだけ持つ。ScreenFeature が保持する(持たないと GC で消える)。"""
 
     changed = Signal()
+    _own_window_key = Signal()   # フックスレッド→メインスレッド: 付箋/本体が前面のとき Ctrl+V を通した
 
     def __init__(self, app_settings, notify=None, clipboard=None, send=None, hook=None,
                  mark_own_change=None, send_to_sticky=None, list_pipes=None,
                  before_start=None, manifest_base=None, load_image=None,
-                 register_rebind=True, parent=None, clock=None, later=None, log_path=None, diag_win=None):
+                 register_rebind=True, parent=None, clock=None, later=None, log_path=None, diag_win=None,
+                 foreground_pid=None, own_pids=None, clip_seq=None):
         super().__init__(parent)
         self._clock = clock or time.monotonic
         self._later = later or QTimer.singleShot   # (ms, 関数)。テストでは差し替える
@@ -48,6 +50,12 @@ class RaptureFifoController(QObject):
         self._diag_win = diag_win       # 診断の Win32 窓口。None なら本物(テストでは差し替える)
         self._put_serial = 0            # 載せ替えるたびに進める(診断の superseded 判定用)
         self._put_seq = -1              # 載せた直後の GetClipboardSequenceNumber
+        self._clip_seq = clip_seq               # 今のクリップボード通し番号を返す関数。None なら本物
+        self._foreground_pid = foreground_pid   # 前面窓の pid を返す関数。None なら本物(テストでは差し替える)
+        self._own_pids_fn = own_pids            # 付箋の pid 集合を返す関数。None なら待ち受け名から
+        self._own_pids = frozenset({os.getpid()})   # 通す窓(本体自身＋付箋)。メインスレッドで更新し、フックは読むだけ
+        self._own_timer = None
+        self._last_hint = None
         self._gen = 0                  # 止める・位置を動かすたびに進める。古い待ち時間の処理を無効にする
         self._last_sent = None         # 最後に Ctrl+V を送った時刻(最小間隔の起点)
         self.app_settings = app_settings if app_settings is not None else {}
@@ -71,7 +79,8 @@ class RaptureFifoController(QObject):
 
         self.hook = hook or clipboard_fifo.FifoPasteHook(
             self.can_paste, parent=self, queue_limit=self.config["queue_max"],
-            on_event=self._on_hook_event)
+            on_event=self._on_hook_event, may_intercept=self._may_intercept)
+        self._own_window_key.connect(self._on_own_window_key, Qt.QueuedConnection)
         self.hook.paste_requested.connect(self._on_paste_requested, Qt.QueuedConnection)
         if register_rebind:
             try:
@@ -94,6 +103,64 @@ class RaptureFifoController(QObject):
     def _on_hook_event(self, kind: str, **fields) -> None:
         """フック(キーボードのスレッド)からの知らせ。Ctrl+V の要求・順番待ち・捨てた理由。"""
         self._log("key_" + kind, **fields)
+        if kind == "pass_own_window":
+            try:
+                self._own_window_key.emit()   # 付箋への一言はメインスレッドで出す
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---------------- 付箋・本体が前面のときは横取りしない ----------------
+    HINT_INTERVAL_S = 3.0
+    OWN_PIDS_REFRESH_MS = 5000
+
+    def _may_intercept(self) -> bool:
+        """フックスレッドから。前面が本体自身か付箋なら False(通す)。ごく軽く: pid を引くだけ。"""
+        try:
+            if self._foreground_pid is not None:
+                pid = int(self._foreground_pid())
+            else:
+                pid = rapture_fifo_diag.foreground_pid(self._diag_win)
+        except Exception:  # noqa: BLE001
+            return True
+        return not (pid and pid in self._own_pids)
+
+    def _refresh_own_pids(self) -> None:
+        """メインスレッド。付箋の待ち受け名(traytools.rapture.<ms>.<pid>)から pid 集合を作る。
+        フックスレッドではパイプ列挙をしない(重い)ので、ここで作っておく。"""
+        pids = {os.getpid()}
+        try:
+            if self._own_pids_fn is not None:
+                pids.update(int(p) for p in self._own_pids_fn())
+            else:
+                import capture_process
+                for name in self._pipes():
+                    parsed = capture_process._parse_pipe_name(name)
+                    if parsed is not None:
+                        pids.add(parsed[1])
+        except Exception as e:  # noqa: BLE001  列挙に失敗しても前回の集合のまま
+            print(f"[tray-tools] Rapture FIFO: 付箋の pid を取れません: {e}", file=sys.stderr)
+            return
+        self._own_pids = frozenset(pids)
+
+    def _start_own_timer(self) -> None:
+        self._refresh_own_pids()
+        if self._own_timer is None:
+            self._own_timer = QTimer(self)
+            self._own_timer.timeout.connect(self._refresh_own_pids)
+        self._own_timer.start(self.OWN_PIDS_REFRESH_MS)
+
+    def _stop_own_timer(self) -> None:
+        if self._own_timer is not None:
+            self._own_timer.stop()
+
+    def _on_own_window_key(self) -> None:
+        """付箋が前面で Ctrl+V が押された。貼り先をクリックするよう、付箋へ一言(3秒に1回まで)。"""
+        now = self._clock()
+        if self._last_hint is not None and now - self._last_hint < self.HINT_INTERVAL_S:
+            return
+        self._last_hint = now
+        if self.active and self.manifest is not None and self.manifest.pipe:
+            self._to_sticky("toast", ["Rapture FIFO\n貼り先のアプリをクリックしてから Ctrl+V"])
 
     def _drop_pending(self, why: str) -> None:
         """順番待ちを捨てる(止める・位置を動かす・終了)。待ち時間の途中の処理も無効にする。"""
@@ -107,9 +174,25 @@ class RaptureFifoController(QObject):
 
     # ---------------- フックスレッドから呼ばれる ----------------
     def can_paste(self) -> bool:
-        """いま貼るコマがあるか。**メモリの状態だけで答える**(ファイルを触らない)。"""
+        """いま貼るコマがあるか。**メモリの状態だけで答える**(ファイルを触らない)。
+        全部貼った後でも、クリップボードが私たちが最後に載せたままなら True(握り潰して何も貼らない。
+        通すと最後の画像がもう一度貼られる)。別の物をコピーしていれば False(普通に貼る)。"""
         cursor = self.cursor
-        return bool(self.active and cursor is not None and cursor.has_next())
+        if not (self.active and cursor is not None):
+            return False
+        return bool(cursor.has_next() or self._clip_still_ours())
+
+    def _clip_still_ours(self) -> bool:
+        """クリップボードが、私たちが最後に載せた直後のまま変わっていないか(フックスレッドから呼ばれる)。"""
+        if self._put_seq < 0:
+            return False
+        return self._now_clip_seq() == self._put_seq
+
+    def _now_clip_seq(self) -> int:
+        try:
+            return int(self._clip_seq()) if self._clip_seq is not None else rapture_fifo_diag.clip_seq()
+        except Exception:  # noqa: BLE001
+            return -1
 
     # ---------------- 読み込み ----------------
     @staticmethod
@@ -170,6 +253,8 @@ class RaptureFifoController(QObject):
         self.active = True
         self._gen += 1
         self._last_sent = None
+        self._put_seq = -1
+        self._start_own_timer()
         self._log("start", frames=self.cursor.total, next=self._next_no(), min_interval_ms=self.config["min_interval_ms"],
                   queue_max=self.config["queue_max"], paste_as=self.config["paste_as"])
         self._ensure_chip()
@@ -184,6 +269,9 @@ class RaptureFifoController(QObject):
             self._log("stop", pasted=self.cursor.pasted_count if self.cursor else 0,
                       total=self.cursor.total if self.cursor else 0)
         self.hook.uninstall()
+        self._release_busy()
+        self._stop_own_timer()
+        self._put_seq = -1
         self.active = False
         if notify_sticky and was_active:
             self._send_ended()
@@ -194,6 +282,13 @@ class RaptureFifoController(QObject):
         if self.chip is not None:
             self.chip.hide_chip()
         self.changed.emit()
+
+    def _release_busy(self) -> None:
+        """「処理中」(連打を捨てる状態)を必ず解く。残ると最大 BUSY_TIMEOUT(1.5秒)、次の Ctrl+V が捨てられる。"""
+        try:
+            self.hook.finish()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _finish(self) -> None:
         """全部貼り終えた(付箋は閉じている)。「完了」を出して終える。"""
@@ -208,6 +303,8 @@ class RaptureFifoController(QObject):
         try:
             self._drop_pending("shutdown")
             self.hook.uninstall()
+            self._release_busy()
+            self._stop_own_timer()
             self.active = False
         except Exception as e:  # noqa: BLE001
             print(f"[tray-tools] Rapture FIFO の終了処理: {e}", file=sys.stderr)
@@ -228,8 +325,7 @@ class RaptureFifoController(QObject):
     def rewind(self) -> bool:
         if not self.active:
             return False
-        self._drop_pending("rewind")
-        self._reload(force=True)
+        self._reload(force=True)   # 処理中・順番待ちの Ctrl+V は捨てない(新しい位置から貼る)
         self.cursor.rewind()
         self._log("rewind")
         self._after_change()
@@ -238,7 +334,6 @@ class RaptureFifoController(QObject):
     def skip(self) -> bool:
         if not self.active:
             return False
-        self._drop_pending("skip")
         self._reload(force=True)
         if self.cursor.skip():
             self._log("skip", next=self._next_no())
@@ -250,7 +345,6 @@ class RaptureFifoController(QObject):
     def seek(self, frame_id) -> bool:
         if not self.active:
             return False
-        self._drop_pending("seek")
         self._reload(force=True)
         if self.cursor.seek(frame_id):
             self._log("seek", next=self._next_no())
@@ -369,7 +463,12 @@ class RaptureFifoController(QObject):
     def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip, serial=None) -> None:
         """クリップボードへ載せて clip_settle_ms 待った後: Ctrl+V を送って貼った印を付ける。"""
         if gen != self._gen:
-            return   # 待っている間に止められた・位置を動かされた(待ちは破棄済み)
+            # 待っている間に止められた(stop / 乗り換え)。位置の選び直し(seek/skip/rewind)は gen を
+            # 進めないので、ここへ来るのは止められたときだけ。この1枚は捨てるが、処理中の状態は必ず解く。
+            self._log("deferred_dropped", no=frame.number)
+            if not self.active:
+                self._release_busy()
+            return
         if serial is not None and serial != self._put_serial:
             # 待っている間に、同じコマ(まだ貼った印が付いていないので peek が同じ)を載せ直す
             # 貼り付けが重なって走った。本体のメインスレッドが長く止まった後などに、溜まった
@@ -422,6 +521,11 @@ class RaptureFifoController(QObject):
             names = "、".join(os.path.basename(f.path) for f in skipped[:3])
             self._notify("Rapture FIFO", f"見つからないので飛ばしました\n{names}" + ("…" if len(skipped) > 3 else ""))
         if frame is None:
+            if self._clip_still_ours():
+                # 全部貼った後。クリップボードは最後に載せた画像のまま: 送り直すと二重に貼られるので何もしない。
+                self._log("done_swallow")
+                self._notify("Rapture FIFO", "全部貼り終えました\n(もう貼るコマはありません)")
+                return
             # 握り潰した Ctrl+V は何も貼っていない。クリップボードにあるものを普通に貼り直す。
             self._log("nothing_to_paste")
             self.hook.begin_injection()
@@ -443,7 +547,7 @@ class RaptureFifoController(QObject):
             return False
         t_clip = self._clock()
         self._put_serial += 1
-        self._put_seq = rapture_fifo_diag.clip_seq(self._diag_win) if self._diag_on() else -1
+        self._put_seq = self._now_clip_seq()
         settle = int(self.config.get("clip_settle_ms", 0))
         if settle > 0 and gen is not None:
             # 載せた直後は別のプロセス(クリップボード履歴など)が掴んでいることがある。
@@ -465,7 +569,12 @@ class RaptureFifoController(QObject):
             return False
         since_last = -1 if self._last_sent is None else int(round((t_sent - self._last_sent) * 1000))
         self._last_sent = t_sent
-        self.cursor.mark_pasted(frame)
+        nxt = self.cursor.peek()
+        if nxt is not None and nxt.frame_id == frame.frame_id:
+            self.cursor.mark_pasted(frame)
+        else:
+            # 貼る直前の待ちの間に選び直された。この1枚は貼り切ったが、位置は選び直しを優先する。
+            self._log("paste_unmarked", no=frame.number)
         if self.chip is not None:
             self.chip.pulse("pasted")
         self._log("paste", no=frame.number, load_ms=int(round((t_loaded - t0) * 1000)),

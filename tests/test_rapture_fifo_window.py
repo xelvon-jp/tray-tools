@@ -244,6 +244,21 @@ def test_sources_lf_and_no_keyboard():
     assert rapture_ipc.MAIN_PIPE_NAME == __import__("capture_process").MAIN_PIPE_NAME
 
 
+def test_compact_blocked_while_fifo_mode():
+    # 段階A: FIFO 貼り付け中は「連番を詰める」を禁止する(リネーム途中に本体が読むとコマが飛ぶ)
+    window = make_window()
+    assert window._compact_blocked_reason() is None
+    window.apply_fifo_progress({"session_id": window._session_id(), "pasted": [], "next": 1})
+    reason = window._compact_blocked_reason()
+    assert reason and "FIFO" in reason and not window._compact_available()
+    TOASTS.clear()
+    window._compact_sequence()
+    assert any("FIFO" in t for t in TOASTS)                     # 理由をトーストで出す
+    window.clear_fifo_marks()
+    assert window._compact_blocked_reason() is None             # 止めれば戻る
+    window.close()
+
+
 def main():
     tests = [(name, fn) for name, fn in globals().items()
              if name.startswith("test_") and callable(fn)]

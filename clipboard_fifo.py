@@ -154,12 +154,16 @@ class FifoPasteHook(QObject):
     paste_requested = Signal()
 
     def __init__(self, can_paste, parent=None, keyboard_module=None, clock=time.monotonic,
-                 mods=None, queue_limit=0, on_event=None):
+                 mods=None, queue_limit=0, on_event=None, may_intercept=None):
         """queue_limit / on_event は Rapture FIFO だけが使うオプション(既定のままなら従来の挙動)。
         queue_limit > 0 なら、処理中に来た Ctrl+V を捨てずに最大 queue_limit 件まで順番待ちにする
         (押しっぱなしのオートリピートは積まない)。on_event(kind, **fields) は診断ログ用で、
-        フックスレッドから呼ばれる(例外は握りつぶす)。"""
+        フックスレッドから呼ばれる(例外は握りつぶす)。
+        may_intercept() も Rapture FIFO だけが使う任意引数。Ctrl+V のたびにフックスレッドから呼ばれ、
+        False を返したら**横取りせず通す**(前面が付箋・本体自身のとき。既定 None は常に横取り)。
+        ごく軽く答えること。例外は「横取りする」側(従来どおり)に倒す。"""
         super().__init__(parent)
+        self._may_intercept = may_intercept
         self._queue_limit = max(0, int(queue_limit or 0))
         self._on_event = on_event
         self._pending = 0
@@ -289,6 +293,9 @@ class FifoPasteHook(QObject):
                     self._blocked_down = False
                 if not ctrl or shift or alt or win:
                     return True  # Ctrl+V ではない
+                if self._may_intercept is not None and not self._safe_may_intercept():
+                    self._event("pass_own_window")
+                    return True  # 付箋・本体自身が前面: 貼り先ではないので V をそのまま通す
                 gap = self._gap_ms(now)
                 self._repeat_logged = False
                 if self._busy_since is not None:
@@ -314,6 +321,12 @@ class FifoPasteHook(QObject):
             return False
         except Exception as e:  # noqa: BLE001
             print(f"[tray-tools] V フックで例外: {e}", file=sys.stderr)
+            return True
+
+    def _safe_may_intercept(self) -> bool:
+        try:
+            return bool(self._may_intercept())
+        except Exception:  # noqa: BLE001  判定できなければ従来どおり横取りする
             return True
 
     def _gap_ms(self, now, update=True) -> int:

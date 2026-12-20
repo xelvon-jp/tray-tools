@@ -1008,6 +1008,9 @@ class CaptureWindow(QWidget):
             return "撮影中は詰められません"
         if self._phone_busy:
             return "スマホへ送る画面を閉じてから詰めてください"
+        if self._fifo_marks is not None:
+            # FIFO 貼り付け中は本体がファイル名で貼る。リネーム途中に読むとコマが飛ばされる
+            return "FIFO 貼り付け中は詰められません\n(先に FIFO を止めてください)"
         return None
 
     def _compact_available(self) -> bool:

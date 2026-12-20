@@ -682,6 +682,10 @@ def _dispatch(command: str, args: list, window) -> None:
         window.apply_fifo_progress(args[0] if args else None)
     elif command == "fifo_ended":
         window.clear_fifo_marks()
+    elif command == "toast":
+        # 本体からの一言(FIFO で付箋が前面のときの案内など)。1つ目の引数がそのまま文面。
+        if args and isinstance(args[0], str):
+            show_toast(args[0][:200])
     elif command == "ping":
         pass  # 生存確認だけ。届いた時点で目的は果たしている
     else:

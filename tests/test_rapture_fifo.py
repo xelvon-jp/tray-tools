@@ -108,6 +108,7 @@ class Env:
         self.before = []
         self.send_ok = send_ok
         self.pipes = [PIPE]
+        self.seq = 100         # 偽のクリップボード通し番号(別の物をコピーしたら進める)
         # 既存の試験は同期で1枚ずつ貼る前提なので、最小間隔は 0(連打・間隔の試験は test_rapture_fifo_queue.py)
         merged = {"rapture_fifo": {"min_interval_ms": 0, "clip_settle_ms": 0, "log_enabled": False}}
         merged["rapture_fifo"].update((settings or {}).get("rapture_fifo", {}))
@@ -116,7 +117,8 @@ class Env:
             send=self._send, mark_own_change=lambda: self.own.append(1),
             send_to_sticky=lambda pipe, cmd, args: self.sticky.append((pipe, cmd, args)),
             list_pipes=lambda: list(self.pipes), before_start=lambda: self.before.append(1),
-            manifest_base=SESSIONS, load_image=load_image, register_rebind=False)
+            manifest_base=SESSIONS, load_image=load_image, register_rebind=False,
+            clip_seq=lambda: self.seq, own_pids=lambda: [])
         # 本物のフックは使わない(疑似に差し替え)。登録も何もしない。
         self.ctrl.hook.paste_requested.disconnect()
         self.ctrl.hook = FakeHook(self.ctrl.can_paste)
@@ -215,8 +217,12 @@ def test_paste_advances_only_when_sent_and_marks_own_change():
     env.paste()
     env.paste()
     assert env.ctrl.cursor.pasted == {1, 2, 3}
-    # 付箋が開いている間は、全部貼っても終えない(Ctrl+V は止めない=can_paste が False)
-    assert env.ctrl.active and not env.ctrl.can_paste()
+    # 付箋が開いている間は、全部貼っても終えない。クリップボードが私たちの載せたままなら握り潰し(二重貼り防止)、
+    # 別の物をコピーしたら止めない(can_paste が False)
+    assert env.ctrl.active and env.ctrl.can_paste()
+    env.seq += 1
+    assert not env.ctrl.can_paste()
+    env.seq -= 1
     assert "次の1枚を撮ると続けて貼れます" in env.ctrl.chip.text()
     env.ctrl.stop()
 
@@ -229,7 +235,10 @@ def test_excluded_and_new_frames_are_followed_from_the_manifest():
     env.write()
     env.paste()                                   # 貼る直前に読み直されて 3 が貼られる
     assert env.ctrl.cursor.pasted == {1, 3}
-    assert not env.ctrl.can_paste()
+    assert env.ctrl.can_paste()                   # 全部貼った後: クリップボードが私たちの載せたままなら握り潰す(二重貼り防止)
+    env.seq += 1
+    assert not env.ctrl.can_paste()               # 別の物をコピーした: 普通の Ctrl+V を通す
+    env.seq -= 1
     env.add_frame(4)                              # 撮り足す → 付箋が一覧を書き直して知らせる
     env.write()
     pulses = []

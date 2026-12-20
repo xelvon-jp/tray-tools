@@ -48,6 +48,14 @@ class _Win:
     def foreground(self):
         return self.u.GetForegroundWindow() or 0
 
+    def foreground_pid(self):
+        hwnd = self.u.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = self.wt.DWORD(0)
+        self.u.GetWindowThreadProcessId(hwnd, self.ct.byref(pid))
+        return int(pid.value)
+
     def clipboard_owner(self):
         return self.u.GetClipboardOwner() or 0
 
@@ -107,6 +115,15 @@ def clip_seq(win=None) -> int:
         return w.clip_seq() if w is not None else -1
     except Exception:  # noqa: BLE001
         return -1
+
+
+def foreground_pid(win=None) -> int:
+    """前面の窓のプロセス id。取れなければ 0(= 自分の窓ではない扱い)。"""
+    try:
+        w = win or default_win()
+        return int(w.foreground_pid()) if w is not None else 0
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def _safe(errs, name, fn, default):

@@ -2,7 +2,7 @@
 # Rapture FIFO「段階A: 安全網」の試験(offscreen・偽の部品。実キー・本物のフック・クリップボードには触れない)。
 #   1. 付箋・本体が前面のとき Ctrl+V を横取りしない(フックの may_intercept / 司令塔の pid 判定 / 付箋への一言)
 #   2. 停止で「処理中」を必ず解く
-#   3. 貼る直前の待ち(clip_settle_ms)の最中に seek/skip/rewind が来ても、その1枚は貼り切る
+#   3. 貼る直前の待ち(clip_settle_ms)の最中に付箋の選択/skip/rewind が来ても、その1枚は貼り切る
 #   4. 全部貼った後の Ctrl+V は、クリップボードが私たちの載せたままなら握り潰す(二重貼り防止)
 #   (連番を詰める禁止は test_rapture_fifo_window.py、二重貼り防止の serial は test_rapture_fifo_sticky_gone.py)
 #
@@ -174,31 +174,36 @@ def test_stale_deferred_after_restart_does_not_clear_new_busy():
 
 
 # ---------------- 3. 選び直しで押した Ctrl+V が消えない ----------------
-def test_in_flight_paste_survives_seek_skip_rewind():
-    for action in ("seek", "skip", "rewind"):
+def test_in_flight_paste_survives_skip_rewind_and_selection():
+    for action in ("sel", "skip", "rewind"):
         r = q.Rig(frames=9, settle=150)
         r.press()
         r.serve()                                    # 1 を載せて待ち中
         assert len(r.later) == 1
-        {"seek": lambda: r.ctrl.seek(5), "skip": r.ctrl.skip, "rewind": r.ctrl.rewind}[action]()
+        if action == "sel":
+            r.env.write(fifo=(5, 1))                 # 待ち中に付箋が 5 を選んだ(段階B: seek の代わり)
+            r.ctrl.refresh()
+        else:
+            {"skip": r.ctrl.skip, "rewind": r.ctrl.rewind}[action]()
         r.later.pop()[1]()                           # 待ちが明ける
         assert len(r.env.sends) == 1, action         # 押した Ctrl+V は貼り切る(無言で消えない)
         assert r.hook._busy_since is None, action
         assert "paste no=1" in r.log_text(), action
-        if action == "seek":                         # 位置は選び直しを優先(1 には貼った印を付けない)
-            assert r.ctrl.cursor.peek().frame_id == 5 and r.pasted() == []
+        if action == "sel":                          # 貼り切った1枚には印が付き、次は付箋の選択(5)
+            assert r.ctrl.cursor.peek().frame_id == 5 and r.pasted() == [1]
         r.ctrl.stop()
 
 
-def test_pending_presses_continue_from_new_position_after_seek():
+def test_pending_presses_continue_from_new_selection():
     r = q.Rig(frames=9, settle=150)
     r.press()
     r.press(0.01)                                    # 順番待ちに1回
     r.serve()
-    r.ctrl.seek(5)
+    r.env.write(fifo=(5, 1))                         # 付箋が 5 を選んだ
+    r.ctrl.refresh()
     r.later.pop()[1]()                               # 1 を貼り切る → 続けて順番待ちを処理
-    r.later.pop()[1]()                               # 次の待ち明け: 選び直した 5
-    assert len(r.env.sends) == 2 and r.pasted() == [5]
+    r.later.pop()[1]()                               # 次の待ち明け: 付箋が選んだ 5
+    assert len(r.env.sends) == 2 and r.pasted() == [1, 5]
     r.ctrl.stop()
 
 
@@ -213,14 +218,13 @@ def test_after_all_pasted_ctrl_v_is_swallowed_while_clipboard_is_ours():
     env.ctrl.start(str(env.manifest))
     paste_all(env, 2)
     sends = len(env.sends)
-    assert env.ctrl.can_paste()                      # フックは握り潰す
+    assert env.ctrl.can_paste()                      # モード中は握り潰す(貼るか・何もしないかは paste で決める)
     env.paste()                                      # 握り潰した要求の後始末
     assert len(env.sends) == sends and env.ctrl.cursor.pasted == {1, 2}   # 最後の画像を二重に貼らない
     assert any("全部貼り終えました" in m for t, m in env.notes)
     # 別の物をコピーした(通し番号が進んだ) → 普通の Ctrl+V を通す
     env.seq += 1
-    assert not env.ctrl.can_paste()
-    env.paste()                                      # 万一要求が来ても、送り直して普通に貼る
+    env.paste()                                      # 握り潰した要求は、送り直して普通に貼る
     assert len(env.sends) == sends + 1
     env.ctrl.stop()
 

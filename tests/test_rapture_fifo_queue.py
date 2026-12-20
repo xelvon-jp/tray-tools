@@ -257,15 +257,19 @@ def test_stop_discards_pending_and_stale_timers():
     assert "pending_dropped count=2 why=stop" in r.log_text()
 
 
-def test_seek_skip_rewind_keep_pending():
-    # 選び直し(seek/skip/rewind)で、押した Ctrl+V の順番待ちを無言で捨てない(段階A)
-    for action in ("seek", "skip", "rewind"):
+def test_skip_rewind_and_selection_keep_pending():
+    # 選び直し(skip/rewind、付箋の選択)で、押した Ctrl+V の順番待ちを無言で捨てない(段階A。seek は段階Bで廃止)
+    for action in ("skip", "rewind", "sel"):
         r = Rig(frames=9)
         r.press()
         r.press(0.01)
         r.press(0.01)
         assert r.hook.pending == 2
-        {"seek": lambda: r.ctrl.seek(5), "skip": r.ctrl.skip, "rewind": r.ctrl.rewind}[action]()
+        if action == "sel":
+            r.env.write(fifo=(5, 1))
+            r.ctrl.refresh()
+        else:
+            {"skip": r.ctrl.skip, "rewind": r.ctrl.rewind}[action]()
         assert r.hook.pending == 2, action
         assert "pending_dropped" not in r.log_text(), action
         r.ctrl.stop()

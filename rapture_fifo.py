@@ -8,8 +8,10 @@
 #                                   (Ctrl は止めない。Ctrl 入りの suppress は右Ctrlが固まる)
 #   clipboard_fifo.send_ctrl_v   … 本物の Ctrl+V の送り直し(SendInput 成功時だけ進める)
 #   clipboard_fifo.FifoChip      … フォーカスも入力も奪わない状態表示
-# 違うのは貼るものの持ち方で、こちらは「コピーされた中身の複製」ではなく「付箋が持つ一覧の
-# 位置」を指す(RaptureFifoCursor)。あとから除外・追加されるので、貼る直前に一覧を読み直す。
+# 違うのは貼るものの決め方で、**付箋の表示が正本**(段階B)。付箋は表示を変えるたびに一覧
+# (マニフェスト)の fifo.next / sel_seq / order を書き直し、本体は Ctrl+V のたびに一覧を読み直して
+# 「付箋が選んだコマ」(sel_seq が新しいとき)か「最後に貼ったコマの並びの次」を貼る
+# (RaptureFifoCursor)。貼ったら付箋へ fifo_progress を非同期で知らせ、付箋が表示を次へ進める。
 #
 # クリップボード FIFO とは同時にオンにならない(V のフックが2本並ぶと順序が不定になる)。
 # before_start に「もう一方を止める」処理を渡す。
@@ -58,6 +60,8 @@ class RaptureFifoController(QObject):
         self._last_hint = None
         self._gen = 0                  # 止める・位置を動かすたびに進める。古い待ち時間の処理を無効にする
         self._last_sent = None         # 最後に Ctrl+V を送った時刻(最小間隔の起点)
+        self._last_sent_wall = None    # 同じ時刻の time.time()(付箋への通知に載せる。最後の確認ダイアログ用)
+        self._target = None            # 貼る対象を決めた理由 {"src": sel|local|start, "sel_seq": n}
         self.app_settings = app_settings if app_settings is not None else {}
         self.config = core.load_config(self.app_settings.get("rapture_fifo"))
         self._notify = notify or (lambda title, message: None)
@@ -174,13 +178,11 @@ class RaptureFifoController(QObject):
 
     # ---------------- フックスレッドから呼ばれる ----------------
     def can_paste(self) -> bool:
-        """いま貼るコマがあるか。**メモリの状態だけで答える**(ファイルを触らない)。
-        全部貼った後でも、クリップボードが私たちが最後に載せたままなら True(握り潰して何も貼らない。
-        通すと最後の画像がもう一度貼られる)。別の物をコピーしていれば False(普通に貼る)。"""
-        cursor = self.cursor
-        if not (self.active and cursor is not None):
-            return False
-        return bool(cursor.has_next() or self._clip_still_ours())
+        """モード中か。**メモリの状態だけで答える**(ファイルを触らない)。
+        モード中は常に握り潰す(付箋が WAITING から選び直した直後でも、本体のメモリの古い状態で素通りさせない)。
+        貼るコマが無かったときの扱い(何も貼らない/普通の Ctrl+V の送り直し)は、メインスレッドで
+        一覧を読んでから _do_paste が決める。前面が付箋・本体のときの素通りは _may_intercept。"""
+        return bool(self.active and self.cursor is not None)
 
     def _clip_still_ours(self) -> bool:
         """クリップボードが、私たちが最後に載せた直後のまま変わっていないか(フックスレッドから呼ばれる)。"""
@@ -202,7 +204,9 @@ class RaptureFifoController(QObject):
 
     def _reload(self, force: bool = False) -> bool:
         """一覧が書き直されていれば読み直す(更新時刻と大きさが変わったときだけ)。読み直したら True。
-        読めない・無いときは今の一覧のまま(付箋が閉じて掃除された後でも貼り続けられる)。"""
+        読めない・無いときは今の一覧のまま(付箋が閉じて掃除された後でも貼り続けられる)。
+        force=True は常に読む(Ctrl+V のたび。更新時刻と大きさが同じでも中身(sel_seq・next)が変わりうるため)。
+        付箋が os.replace で書き換えている最中は一瞬開けないことがあるので、1度だけ少し待って読み直す。"""
         if not self.manifest_path or self.cursor is None:
             return False
         try:
@@ -214,10 +218,13 @@ class RaptureFifoController(QObject):
             return False
         manifest = core.read_manifest(self.manifest_path)
         if manifest is None:
-            return False
+            time.sleep(0.01)
+            manifest = core.read_manifest(self.manifest_path)
+            if manifest is None:
+                return False
         self._stamp = stamp
         self.manifest = manifest
-        self.cursor.update(manifest.frames, manifest.closed)
+        self.cursor.update(manifest.frames, manifest.closed, manifest.order, manifest.fifo)
         return True
 
     # ---------------- 入切 ----------------
@@ -235,7 +242,7 @@ class RaptureFifoController(QObject):
         self._before_start()
         if self.active:
             self._send_ended()   # 別の連番へ乗り換えるとき、前の付箋の印を消す
-        self.cursor = core.RaptureFifoCursor(manifest.frames, manifest.closed)
+        self.cursor = core.RaptureFifoCursor(manifest.frames, manifest.closed, manifest.order, manifest.fifo)
         self.manifest = manifest
         self.manifest_path = str(manifest_path)
         try:
@@ -243,10 +250,12 @@ class RaptureFifoController(QObject):
             self._stamp = (st.st_mtime_ns, st.st_size)
         except OSError:
             self._stamp = None
-        if start_frame_id is not None and (explicit or self.config["start_from"] == "current"):
-            self.cursor.seek(start_frame_id)   # 除外済み・無いコマなら先頭のまま
+        if manifest.fifo is None and start_frame_id is not None and (explicit or self.config["start_from"] == "current"):
+            # 一覧に fifo 節が無い = 古い付箋。昔どおり指定のコマから始める(新しい付箋は fifo.next が正で、id は無視)。
+            self.cursor.start_at(start_frame_id)   # 除外済み・無いコマなら先頭のまま
         if not self.hook.installed and not self.hook.install():
             self.active = False
+            self._send_ended()   # 付箋が先にモードの表示を出しているので、消してもらう
             self.cursor = None
             self._notify("Rapture FIFO", "Ctrl+V のフックを登録できませんでした")
             return "ERR Ctrl+V のフックを登録できません"
@@ -255,7 +264,8 @@ class RaptureFifoController(QObject):
         self._last_sent = None
         self._put_seq = -1
         self._start_own_timer()
-        self._log("start", frames=self.cursor.total, next=self._next_no(), min_interval_ms=self.config["min_interval_ms"],
+        self._log("start", frames=self.cursor.total, next=self._next_no(), src=self.cursor.source(),
+                  sel_seq=self.cursor.sel_known, min_interval_ms=self.config["min_interval_ms"],
                   queue_max=self.config["queue_max"], paste_as=self.config["paste_as"])
         self._ensure_chip()
         self._after_change()
@@ -311,18 +321,20 @@ class RaptureFifoController(QObject):
 
     # ---------------- 操作(トレイ・付箋のメニューから) ----------------
     def refresh(self) -> None:
-        """付箋が一覧を書き直した合図。"""
+        """付箋が一覧を書き直した合図(任意のヒント。正しさは貼る直前の読み直しで担保する)。
+        チップの表示を即座に合わせるだけで、付箋へは何も送らない(付箋の書き込み→通知→書き込みの輪を作らない)。"""
         if not self.active:
             return
         before = self.cursor.total if self.cursor is not None else 0
         self._reload(force=True)
         self._log("refresh", total=self.cursor.total if self.cursor else 0)
-        self._after_change()
+        self._after_change(send=False)
         # 撮り足されたときは、状態表示を青く光らせる(貼ったときの緑と見分ける)
         if self.active and self.cursor is not None and self.cursor.total > before and self.chip is not None:
             self.chip.pulse("queued")
 
     def rewind(self) -> bool:
+        """先頭へ戻す(トレイ・ホットキーから)。付箋へは通知で表示を先頭へ進めてもらう(段階 C で付箋への依頼に置き換わる)。"""
         if not self.active:
             return False
         self._reload(force=True)   # 処理中・順番待ちの Ctrl+V は捨てない(新しい位置から貼る)
@@ -340,16 +352,6 @@ class RaptureFifoController(QObject):
             self._after_change()
             return True
         self._notify("Rapture FIFO", "飛ばすコマがありません")
-        return False
-
-    def seek(self, frame_id) -> bool:
-        if not self.active:
-            return False
-        self._reload(force=True)
-        if self.cursor.seek(frame_id):
-            self._log("seek", next=self._next_no())
-            self._after_change()
-            return True
         return False
 
     def start_latest(self) -> str:
@@ -382,7 +384,8 @@ class RaptureFifoController(QObject):
     # ---------------- 外から叩かれる入口(main の "rapture_fifo") ----------------
     def handle_command(self, args) -> str:
         """付箋が送ってくるコマンドを解く。外から叩かれる口なので、引数は全部検証する。
-        start <一覧のパス> [コマ id] [menu|explicit] / seek <一覧のパス> <コマ id> / stop / refresh [一覧のパス]"""
+        start <一覧のパス> [コマ id] [menu|explicit] / stop / refresh [一覧のパス]
+        (seek は廃止: 付箋の選択は一覧の書き込みで伝わる。古い付箋から届いても無視して OK を返す)"""
         args = [str(a) for a in (args or [])]
         verb = args[0].strip().lower() if args else ""
         path = args[1] if len(args) > 1 else ""
@@ -397,12 +400,8 @@ class RaptureFifoController(QObject):
             explicit = len(args) > 3 and args[3].strip().lower() == "explicit"
             return self.start(path, frame_id(2), explicit)
         if verb == "seek":
-            target = frame_id(2)
-            if target is None:
-                return "ERR コマが指定されていません"
-            if self.active and self.manifest_path and os.path.normcase(path) == os.path.normcase(self.manifest_path):
-                return "OK" if self.seek(target) else "ERR そのコマには移れません"
-            return self.start(path, target, True)   # まだ(または別の連番で)入っていなければ、そこから始める
+            self._log("seek_ignored")
+            return "OK"
         if verb == "stop":
             self.stop()
             return "OK"
@@ -460,7 +459,7 @@ class RaptureFifoController(QObject):
             gen = self._gen
         self._after_one(gen)
 
-    def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip, serial=None) -> None:
+    def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip, serial=None, target=None) -> None:
         """クリップボードへ載せて clip_settle_ms 待った後: Ctrl+V を送って貼った印を付ける。"""
         if gen != self._gen:
             # 待っている間に止められた(stop / 乗り換え)。位置の選び直し(seek/skip/rewind)は gen を
@@ -479,7 +478,7 @@ class RaptureFifoController(QObject):
             return
         ok = False
         try:
-            ok = self._send_and_mark(frame, t0, t_loaded, t_clip) is not False
+            ok = self._send_and_mark(frame, t0, t_loaded, t_clip, target) is not False
         except Exception as e:  # noqa: BLE001
             print(f"[tray-tools] Rapture FIFO の貼り付けに失敗: {e}", file=sys.stderr)
             self._log("error", error=type(e).__name__)
@@ -508,12 +507,14 @@ class RaptureFifoController(QObject):
     def _do_paste(self, gen=None):
         if not self.active or self.cursor is None:
             return
-        self._reload()
+        # 貼る直前に一覧を読み直す: 付箋の選択(sel_seq が新しければそれが勝つ)・除外・撮り足しを知る。
+        self._reload(force=True)
+        sel_at_decision = self.cursor.sel_known
         skipped = []
         frame = self.cursor.peek()
         # ファイルが無くなったコマは飛ばす(貼った印は付けない)。読めるかどうかは貼る直前に確かめる。
         while frame is not None and not os.path.exists(frame.path):
-            self.cursor.mark_missing(frame)
+            self.cursor.mark_missing(frame, sel_at_decision)
             skipped.append(frame)
             self._log("missing", no=frame.number)
             frame = self.cursor.peek()
@@ -521,9 +522,9 @@ class RaptureFifoController(QObject):
             names = "、".join(os.path.basename(f.path) for f in skipped[:3])
             self._notify("Rapture FIFO", f"見つからないので飛ばしました\n{names}" + ("…" if len(skipped) > 3 else ""))
         if frame is None:
-            if self._clip_still_ours():
+            if self.config.get("done_ctrl_v", "swallow") == "swallow" and self._clip_still_ours():
                 # 全部貼った後。クリップボードは最後に載せた画像のまま: 送り直すと二重に貼られるので何もしない。
-                self._log("done_swallow")
+                self._log("done_swallow", sel_seq=sel_at_decision)
                 self._notify("Rapture FIFO", "全部貼り終えました\n(もう貼るコマはありません)")
                 return
             # 握り潰した Ctrl+V は何も貼っていない。クリップボードにあるものを普通に貼り直す。
@@ -533,17 +534,23 @@ class RaptureFifoController(QObject):
                 self.hook.cancel_injection()
             self._after_change()
             return
+        # 貼る対象とその理由(sel=付箋の選択が勝った / local=最後に貼ったコマの並びの次 / start=開始位置)
+        src = "local" if skipped else self.cursor.source()
+        self._target = {"src": src, "sel_seq": sel_at_decision}
+        if src == "sel":
+            self._log("manifest_sel", no=frame.number, sel_seq=sel_at_decision)
         t0 = self._clock()
         image = self._load_image(frame.path)
         if image is None:
             self._log("unreadable", no=frame.number)
             self._notify("Rapture FIFO",
-                         f"{os.path.basename(frame.path)} を読めません\n「1つ飛ばす」で次へ進めます")
+                         f"{os.path.basename(frame.path)} を読めません\n付箋で選び直すか「1つ飛ばす」で次へ進めます")
+            self._send_progress(extra={"unreadable": frame.frame_id})
             return False
         t_loaded = self._clock()
         if not self._put_on_clipboard(frame, image):
             self._log("clipboard_failed", no=frame.number)
-            self._notify("Rapture FIFO", "クリップボードへ載せられませんでした\n「1つ飛ばす」で次へ進めます")
+            self._notify("Rapture FIFO", "クリップボードへ載せられませんでした\n付箋で選び直すか「1つ飛ばす」で次へ進めます")
             return False
         t_clip = self._clock()
         self._put_serial += 1
@@ -553,11 +560,13 @@ class RaptureFifoController(QObject):
             # 載せた直後は別のプロセス(クリップボード履歴など)が掴んでいることがある。
             # 画面を止めずに待ってから送る(止めると貼り先が私たちから読めなくなる)。
             serial = self._put_serial
-            self._later(settle, lambda: self._finish_deferred(gen, frame, t0, t_loaded, t_clip, serial))
+            target = dict(self._target)
+            self._later(settle, lambda: self._finish_deferred(gen, frame, t0, t_loaded, t_clip, serial, target))
             return _DEFERRED
         return self._send_and_mark(frame, t0, t_loaded, t_clip)
 
-    def _send_and_mark(self, frame, t0, t_loaded, t_clip):
+    def _send_and_mark(self, frame, t0, t_loaded, t_clip, target=None):
+        target = target or self._target or {"src": "local", "sel_seq": self.cursor.sel_known}
         self.hook.begin_injection()
         sent = clipboard_fifo.send_ctrl_v(self._send)
         t_sent = self._clock()
@@ -569,15 +578,14 @@ class RaptureFifoController(QObject):
             return False
         since_last = -1 if self._last_sent is None else int(round((t_sent - self._last_sent) * 1000))
         self._last_sent = t_sent
-        nxt = self.cursor.peek()
-        if nxt is not None and nxt.frame_id == frame.frame_id:
-            self.cursor.mark_pasted(frame)
-        else:
-            # 貼る直前の待ちの間に選び直された。この1枚は貼り切ったが、位置は選び直しを優先する。
-            self._log("paste_unmarked", no=frame.number)
+        self._last_sent_wall = time.time()
+        # 貼れた。最後に貼ったコマにする。付箋の選択は、貼ると決めた時点までのものだけ採用済みにする
+        # (貼っている間に選び直されていたら、次の Ctrl+V で使う)。
+        self.cursor.mark_pasted(frame, target.get("sel_seq"))
         if self.chip is not None:
             self.chip.pulse("pasted")
-        self._log("paste", no=frame.number, load_ms=int(round((t_loaded - t0) * 1000)),
+        self._log("paste", no=frame.number, src=target.get("src"), sel_seq=target.get("sel_seq"),
+                  load_ms=int(round((t_loaded - t0) * 1000)),
                   clip_to_send_ms=int(round((t_sent - t_clip) * 1000)),
                   settle_ms=int(self.config.get("clip_settle_ms", 0)), since_last_ms=since_last,
                   chip=f"{self.cursor.pasted_count}/{self.cursor.total}")
@@ -636,24 +644,32 @@ class RaptureFifoController(QObject):
         return True
 
     # ---------------- 進み具合の通知・表示 ----------------
-    def _after_change(self) -> None:
+    def _after_change(self, send: bool = True) -> None:
         if not self.active or self.cursor is None:
             return
         if self.cursor.should_finish(self.config["auto_finish"]):
             self._finish()
             return
         self._update_chip()
-        self._send_progress()
+        if send:
+            self._send_progress()
         self.changed.emit()
 
     def _session_id(self) -> str:
         return self.manifest.session_id if self.manifest is not None else ""
 
-    def _send_progress(self) -> None:
-        """付箋へ「貼った分の印」を送る。送れなくても FIFO は止めない(印が出ないだけ)。"""
+    def _send_progress(self, extra=None) -> None:
+        """付箋へ「貼った」通知を送る(中身は RaptureFifoCursor.progress_payload)。付箋の sel_seq が
+        based_on_sel_seq と同じときだけ、付箋は表示を next へ進める。非同期・同種は最新に畳まれる。
+        送れなくても FIFO は止めない(表示が追いつかないだけ。本体は手元の計算で貼り続ける)。"""
         if self.manifest is None or not self.manifest.pipe or self.cursor is None:
             return
-        self._to_sticky("fifo_progress", [self.cursor.progress_payload(self._session_id())])
+        payload = self.cursor.progress_payload(self._session_id())
+        payload["pending"] = int(getattr(self.hook, "pending", 0) or 0)
+        payload["sent_at"] = self._last_sent_wall
+        if extra:
+            payload.update(extra)
+        self._to_sticky("fifo_progress", [payload])
 
     def _send_ended(self) -> None:
         if self.manifest is None or not self.manifest.pipe:

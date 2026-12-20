@@ -1,7 +1,8 @@
 # tests/test_rapture_fifo.py
 # Rapture FIFO 貼り付けの本体側の司令塔(rapture_fifo.py)を、offscreen・偽の部品で確かめる。
 #   - 始める(検証・フック・状態表示・付箋への知らせ)・貼る(載せる→注入の印→送る→送れたときだけ進む)
-#   - 除外・撮り足し・閉じた付箋の終わり方・見つからない/読めないコマ・巻き戻し/飛ばす/移る
+#   - 除外・撮り足し・閉じた付箋の終わり方・見つからない/読めないコマ・巻き戻し/飛ばす
+#   - 段階B(付箋が正本): マニフェストの fifo.next / sel_seq を Ctrl+V のたびに読み直す・seek は廃止
 #   - 貼る形(image / image_and_file / path)・自分の変更の印・コマンドの入口の検証
 #   - ソースの約束(前面化 API を呼ばない・Ctrl 入りの suppress を足さない・付箋が keyboard を使わない・LF)
 # 実キー入力は送らず、本物のクリップボードにも、グローバルフックにも触れない
@@ -136,9 +137,11 @@ class Env:
             assert image.save(str(path))
         self.session.add(str(path), number=i, width=40, height=30, now=1000.0 + i)
 
-    def write(self, closed=False):
+    def write(self, closed=False, fifo=None, now=None):
+        """付箋が一覧を書く。fifo=(next, sel_seq) を渡すと、付箋がモード中として fifo 節を書く。"""
+        section = core.build_fifo_section(True, fifo[0], fifo[1]) if fifo is not None else None
         core.write_manifest_atomic(
-            self.manifest, core.build_manifest(self.session, PIPE, str(self.folder), closed=closed))
+            self.manifest, core.build_manifest(self.session, PIPE, str(self.folder), closed=closed, fifo=section, now=now))
 
     def paste(self):
         """Ctrl+V を握り潰した後始末(メインスレッド側)を直接呼ぶ。"""
@@ -162,8 +165,10 @@ def test_start_validates_path_and_installs_hook():
     assert env.ctrl.active and env.ctrl.hook.installed and env.before == [1]
     assert env.ctrl.can_paste()
     assert "0/3 貼付け済" in env.ctrl.chip.text() and "10:15:00" in env.ctrl.chip.text()
-    assert env.last_progress() == {"session_id": core.session_id_for(env.stem, PIPE),
-                                   "pasted": [], "next": 1}
+    prog = env.last_progress()
+    assert prog["session_id"] == core.session_id_for(env.stem, PIPE) and prog["mode"] is True
+    assert prog["pasted"] == [] and prog["next"] == 1 and prog["last"] is None
+    assert prog["based_on_sel_seq"] == 0 and prog["pending"] == 0 and prog["skipped"] == []
     env.ctrl.stop()
     assert not env.ctrl.active and not env.ctrl.hook.installed and "fifo_ended" in env.commands()
     assert not env.ctrl.can_paste()
@@ -217,11 +222,15 @@ def test_paste_advances_only_when_sent_and_marks_own_change():
     env.paste()
     env.paste()
     assert env.ctrl.cursor.pasted == {1, 2, 3}
-    # 付箋が開いている間は、全部貼っても終えない。クリップボードが私たちの載せたままなら握り潰し(二重貼り防止)、
-    # 別の物をコピーしたら止めない(can_paste が False)
+    # 付箋が開いている間は、全部貼っても終えない。モード中は Ctrl+V を握り潰し(can_paste は True)、
+    # クリップボードが私たちの載せたままなら何も貼らない(二重貼り防止)、別の物をコピーしていれば普通に貼り直す
     assert env.ctrl.active and env.ctrl.can_paste()
+    n = len(env.sends)
+    env.paste()
+    assert len(env.sends) == n and env.ctrl.cursor.pasted == {1, 2, 3}      # 握り潰し
     env.seq += 1
-    assert not env.ctrl.can_paste()
+    env.paste()
+    assert len(env.sends) == n + 1 and env.ctrl.cursor.pasted == {1, 2, 3}  # 普通の Ctrl+V の送り直し(画像は載せない)
     env.seq -= 1
     assert "次の1枚を撮ると続けて貼れます" in env.ctrl.chip.text()
     env.ctrl.stop()
@@ -235,9 +244,12 @@ def test_excluded_and_new_frames_are_followed_from_the_manifest():
     env.write()
     env.paste()                                   # 貼る直前に読み直されて 3 が貼られる
     assert env.ctrl.cursor.pasted == {1, 3}
-    assert env.ctrl.can_paste()                   # 全部貼った後: クリップボードが私たちの載せたままなら握り潰す(二重貼り防止)
+    n = len(env.sends)
+    env.paste()                                   # 全部貼った後: クリップボードが私たちの載せたままなら握り潰す(二重貼り防止)
+    assert len(env.sends) == n
     env.seq += 1
-    assert not env.ctrl.can_paste()               # 別の物をコピーした: 普通の Ctrl+V を通す
+    env.paste()                                   # 別の物をコピーした: 普通の Ctrl+V を送り直す
+    assert len(env.sends) == n + 1
     env.seq -= 1
     env.add_frame(4)                              # 撮り足す → 付箋が一覧を書き直して知らせる
     env.write()
@@ -303,38 +315,41 @@ def test_missing_file_is_skipped_and_unreadable_file_stops():
         os.remove(f.path)
     env2.ctrl.start(str(env2.manifest))
     env2.paste()
-    assert len(env2.sends) == 1 and env2.ctrl.cursor.pasted == set() and not env2.ctrl.can_paste()
+    assert len(env2.sends) == 1 and env2.ctrl.cursor.pasted == set() and env2.ctrl.cursor.peek() is None
     env2.ctrl.stop()
 
 
-def test_rewind_skip_seek_and_commands():
+def test_rewind_skip_and_commands():
     env = Env(4)
     env.ctrl.start(str(env.manifest))
     env.paste()
     env.paste()
     assert env.ctrl.rewind() and env.ctrl.cursor.peek().frame_id == 1 and env.last_progress()["pasted"] == []
-    assert env.ctrl.skip() and env.ctrl.cursor.peek().frame_id == 2
+    assert env.last_progress()["next"] == 1
+    assert env.ctrl.skip() and env.ctrl.cursor.peek().frame_id == 2 and env.last_progress()["next"] == 2
+    # seek は廃止: 届いても何もしない(古い付箋の互換)。位置は動かず、止まっているときも始めない
     assert env.ctrl.handle_command(["seek", str(env.manifest), "4"]) == "OK"
-    assert env.ctrl.cursor.peek().frame_id == 4 and env.last_progress()["next"] == 4
-    assert env.ctrl.handle_command(["seek", str(env.manifest), "99"]).startswith("ERR")
-    assert env.ctrl.handle_command(["seek", str(env.manifest)]).startswith("ERR")
+    assert env.ctrl.cursor.peek().frame_id == 2 and not hasattr(env.ctrl, "seek")
+    assert env.ctrl.handle_command(["seek", str(env.manifest)]) == "OK"
     assert env.ctrl.handle_command(["bogus"]).startswith("ERR")
     assert env.ctrl.handle_command([]).startswith("ERR")
     assert env.ctrl.handle_command(["start", str(TMP / "x.json")]).startswith("ERR")   # 専用フォルダの外
     # 別の連番の refresh は無視する
     before = len(env.sticky)
     assert env.ctrl.handle_command(["refresh", str(SESSIONS / "other.json")]) == "OK" and len(env.sticky) == before
+    # refresh は付箋へ何も送らない(付箋の書き込み→通知→書き込みの輪を作らない)
+    assert env.ctrl.handle_command(["refresh", str(env.manifest)]) == "OK" and len(env.sticky) == before
     assert env.ctrl.handle_command(["stop"]) == "OK" and not env.ctrl.active
     assert not env.ctrl.rewind() and not env.ctrl.skip()                                # オフのとき
-    # 止まっているときの seek は、そのコマから始める
-    assert env.ctrl.handle_command(["seek", str(env.manifest), "3"]) .startswith("OK")
-    assert env.ctrl.active and env.ctrl.cursor.peek().frame_id == 3
     env.ctrl.stop()
+    env2 = Env(4)
+    assert env2.ctrl.handle_command(["seek", str(env2.manifest), "3"]) == "OK"
+    assert not env2.ctrl.active                                                          # seek で始まらない
 
 
 def test_start_position_rules():
     env = Env(4)
-    # 既定(first): メニューからは先頭から。コマ id を渡されても無視する
+    # 古い付箋(一覧に fifo 節が無い)。既定(first): メニューからは先頭から。コマ id を渡されても無視する
     env.ctrl.handle_command(["start", str(env.manifest), "3", "menu"])
     assert env.ctrl.cursor.peek().frame_id == 1
     # 帯から(explicit)は、そのコマから
@@ -351,6 +366,138 @@ def test_start_position_rules():
     env.ctrl.handle_command(["start", str(env.manifest), "2", "explicit"])
     assert env.ctrl.cursor.peek().frame_id == 1
     env.ctrl.stop()
+    # 新しい付箋(fifo 節がある): 開始位置は一覧の fifo.next が正。コマ id は無視する
+    env3 = Env(4)
+    env3.write(fifo=(3, 1))
+    env3.ctrl.handle_command(["start", str(env3.manifest), "2", "explicit"])
+    assert env3.ctrl.cursor.peek().frame_id == 3
+    env3.paste()
+    assert env3.ctrl.cursor.pasted == {3} and env3.last_progress()["next"] == 4
+    env3.ctrl.stop()
+
+
+def test_paste_target_follows_manifest_selection_rules():
+    # 付箋の sel_seq が新しければ付箋の選んだコマ。同じなら最後に貼ったコマの並びの次(4 を選んで2回 → 4, 5)
+    env = Env(6)
+    env.write(fifo=(1, 1))
+    env.ctrl.start(str(env.manifest))
+    env.paste()                                   # 開始の選択(next=1, sel_seq=1)
+    assert env.ctrl.cursor.pasted == {1} and env.last_progress()["next"] == 2
+    assert env.last_progress()["based_on_sel_seq"] == 1
+    env.write(fifo=(4, 2))                        # 付箋で 4 を選んだ(sel_seq が進む)
+    env.paste()
+    env.paste()                                   # 付箋が表示を進める前に連打しても並びの次
+    assert env.ctrl.cursor.pasted == {1, 4, 5}
+    assert env.last_progress()["last"] == 5 and env.last_progress()["next"] == 6
+    assert env.last_progress()["based_on_sel_seq"] == 2
+    env.write(fifo=(6, 2))                        # 付箋が通知で表示を進めた(sel_seq は変わらない)→ 付箋の next は使わない
+    env.paste()
+    assert env.ctrl.cursor.pasted == {1, 4, 5, 6}
+    # 全部貼った後に、付箋で 2 を選び直す → 2 が貼れ、続けて 3
+    env.write(fifo=(2, 3))
+    env.paste()
+    env.paste()
+    assert env.ctrl.cursor.last_id == 3 and env.ctrl.cursor.pasted == {1, 2, 3, 4, 5, 6}
+    env.ctrl.stop()
+
+
+def test_paste_target_same_stamp_manifest_is_reread_every_time():
+    # 一覧の更新時刻と大きさが同じでも(同じ時刻に同じ長さで書き直された)、Ctrl+V のたびに読み直す
+    env = Env(5)
+    env.write(fifo=(1, 1), now=5.0)
+    env.ctrl.start(str(env.manifest))
+    env.paste()
+    st = os.stat(env.manifest)
+    env.write(fifo=(4, 2), now=5.0)
+    os.utime(env.manifest, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert os.stat(env.manifest).st_size == st.st_size
+    env.paste()
+    assert env.ctrl.cursor.last_id == 4
+    env.ctrl.stop()
+
+
+def test_selection_not_lost_when_send_fails_and_newer_selection_during_paste_is_kept():
+    env = Env(5)
+    env.write(fifo=(1, 1))
+    env.ctrl.start(str(env.manifest))
+    env.write(fifo=(3, 2))
+    env.send_ok = False
+    env.paste()                                    # 送れなかった: 進めず、付箋の選択も使い切らない
+    assert env.ctrl.cursor.pasted == set()
+    env.send_ok = True
+    env.paste()
+    assert env.ctrl.cursor.pasted == {3}           # もう一度押したら、同じ選択(3)が貼られる
+    # 貼っている間(clip_settle_ms 待ち)に付箋が 5 を選び直した → この1枚(3 の次の 4)は貼り切り、次は 5
+    env2 = Env(5, {"rapture_fifo": {"clip_settle_ms": 10}})
+    later = []
+    env2.ctrl._later = lambda ms, fn: later.append(fn)
+    env2.write(fifo=(1, 1))
+    env2.ctrl.start(str(env2.manifest))
+    env2.paste()
+    later.pop(0)()                                 # 1 を貼り切る
+    assert env2.ctrl.cursor.pasted == {1}
+    env2.paste()                                   # 2 を載せて待つ
+    env2.write(fifo=(5, 2))                        # 待ち中に付箋が 5 を選んだ
+    env2.ctrl.refresh()                            # 付箋の「書き直した」ヒント
+    later.pop(0)()
+    assert env2.ctrl.cursor.pasted == {1, 2}
+    assert env2.last_progress()["based_on_sel_seq"] == 2 and env2.last_progress()["next"] == 5
+    env2.paste()
+    later.pop(0)()
+    assert env2.ctrl.cursor.pasted == {1, 2, 5}
+    env.ctrl.stop()
+    env2.ctrl.stop()
+
+
+def test_waiting_selection_and_exclusion_of_the_last_frame():
+    env = Env(3)
+    env.write(fifo=(1, 1))
+    env.ctrl.start(str(env.manifest))
+    env.paste()
+    env.paste()
+    env.write(fifo=(3, 1))
+    env.session.exclude(3)                          # 付箋が最後のコマを除外 → 次なし(sel_seq が進む)
+    env.write(fifo=(None, 2))
+    n = len(env.sends)
+    env.paste()                                     # 次なし: 握り潰す(クリップボードは私たちが載せたまま)
+    assert len(env.sends) == n and env.ctrl.cursor.pasted == {1, 2}
+    env.ctrl.stop()
+
+
+def test_done_ctrl_v_pass_setting_resends_ctrl_v():
+    env = Env(1, {"rapture_fifo": {"done_ctrl_v": "pass"}})
+    env.ctrl.start(str(env.manifest))
+    env.paste()
+    n = len(env.sends)
+    env.paste()                                     # pass: 現行どおり Ctrl+V を送り直す(最後の画像がもう一度貼られる)
+    assert len(env.sends) == n + 1
+    env.ctrl.stop()
+
+
+def test_diagnostic_log_records_target_and_reason(tmp_path=None):
+    log = TMP / "target.log"
+    env = Env(4, {"rapture_fifo": {"log_enabled": True, "diag": False}})
+    env.ctrl._log_path = str(log)
+    env.write(fifo=(2, 1))
+    env.ctrl.start(str(env.manifest))
+    env.paste()
+    env.paste()
+    env.write(fifo=(4, 2))
+    env.paste()
+    text = log.read_text(encoding="utf-8")
+    pastes = [line for line in text.splitlines() if " paste " in line or "paste no=" in line]
+    assert any("no=2" in l and "src=sel" in l and "sel_seq=1" in l for l in pastes), text
+    assert any("no=3" in l and "src=local" in l for l in pastes), text
+    assert any("no=4" in l and "src=sel" in l and "sel_seq=2" in l for l in pastes), text
+    assert "manifest_sel" in text
+    env.ctrl.stop()
+
+
+def test_hook_install_failure_tells_the_sticky_to_leave_the_mode():
+    env = Env(2)
+    env.ctrl.hook.install = lambda: False
+    assert env.ctrl.start(str(env.manifest)).startswith("ERR") and not env.ctrl.active
+    assert "fifo_ended" in env.commands()          # 付箋はモードの表示を先に出しているので消してもらう
 
 
 def test_paste_as_modes():

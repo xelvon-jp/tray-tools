@@ -33,6 +33,8 @@ DEFAULT_CONFIG = {
     "clip_settle_ms": 150,
     # 診断ログ(rapture_fifo.log)を書くか。
     "log_enabled": True,
+    # 貼り付けの300ms・1500ms後に前面窓・クリップボードの様子を diag 行で残す(壊れ画像の切り分け用)。
+    "diag": True,
 }
 
 PASTE_AS_CHOICES = ("image", "image_and_file", "path")
@@ -72,6 +74,8 @@ def load_config(section) -> dict:
         cfg["clip_settle_ms"] = settle
     if isinstance(raw.get("log_enabled"), bool):
         cfg["log_enabled"] = raw["log_enabled"]
+    if isinstance(raw.get("diag"), bool):
+        cfg["diag"] = raw["diag"]
     return cfg
 
 

@@ -117,6 +117,7 @@ DEFAULT_SETTINGS = {
     #   clip_settle_ms … クリップボードへ載せてから Ctrl+V を送るまでの待ち(0〜1000。既定150)。別のプロセスが
     #     クリップボードを掴んでいる間に貼り先が読んで取りこぼすのを避ける。0 で待たない(従来)
     #   log_enabled … 診断ログ rapture_fifo.log(アプリのフォルダ。256KB で世代退避)を書く
+    #   diag … 貼り付けの300ms・1500ms後に前面窓・クリップボードの様子を diag 行で残す(壊れ画像の切り分け用。log_enabled が前提)
     "rapture_fifo": {
         "paste_as": "image",
         "start_from": "first",
@@ -126,6 +127,7 @@ DEFAULT_SETTINGS = {
         "min_interval_ms": 120,
         "clip_settle_ms": 150,
         "log_enabled": True,
+        "diag": True,
     },
     # 出力デバイスの登録。並び順がそのまま切り替え(audio_toggle)の巡回順になる。
     # 各要素は {label, id, icon, color, match_name}。icon は headphone / speaker /

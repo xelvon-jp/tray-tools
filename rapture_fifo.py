@@ -25,6 +25,7 @@ from PySide6.QtGui import QGuiApplication, QImage
 
 import clipboard_fifo
 import rapture_fifo_core as core
+import rapture_fifo_diag
 import rapture_fifo_log
 
 
@@ -39,11 +40,14 @@ class RaptureFifoController(QObject):
     def __init__(self, app_settings, notify=None, clipboard=None, send=None, hook=None,
                  mark_own_change=None, send_to_sticky=None, list_pipes=None,
                  before_start=None, manifest_base=None, load_image=None,
-                 register_rebind=True, parent=None, clock=None, later=None, log_path=None):
+                 register_rebind=True, parent=None, clock=None, later=None, log_path=None, diag_win=None):
         super().__init__(parent)
         self._clock = clock or time.monotonic
         self._later = later or QTimer.singleShot   # (ms, 関数)。テストでは差し替える
         self._log_path = log_path
+        self._diag_win = diag_win       # 診断の Win32 窓口。None なら本物(テストでは差し替える)
+        self._put_serial = 0            # 載せ替えるたびに進める(診断の superseded 判定用)
+        self._put_seq = -1              # 載せた直後の GetClipboardSequenceNumber
         self._gen = 0                  # 止める・位置を動かすたびに進める。古い待ち時間の処理を無効にする
         self._last_sent = None         # 最後に Ctrl+V を送った時刻(最小間隔の起点)
         self.app_settings = app_settings if app_settings is not None else {}
@@ -430,6 +434,8 @@ class RaptureFifoController(QObject):
             self._notify("Rapture FIFO", "クリップボードへ載せられませんでした\n「1つ飛ばす」で次へ進めます")
             return False
         t_clip = self._clock()
+        self._put_serial += 1
+        self._put_seq = rapture_fifo_diag.clip_seq(self._diag_win) if self._diag_on() else -1
         settle = int(self.config.get("clip_settle_ms", 0))
         if settle > 0 and gen is not None:
             # 載せた直後は別のプロセス(クリップボード履歴など)が掴んでいることがある。
@@ -457,7 +463,38 @@ class RaptureFifoController(QObject):
                   clip_to_send_ms=int(round((t_sent - t_clip) * 1000)),
                   settle_ms=int(self.config.get("clip_settle_ms", 0)), since_last_ms=since_last,
                   chip=f"{self.cursor.pasted_count}/{self.cursor.total}")
+        self._schedule_diag(frame.number)
         self._after_change()
+
+    # ---------------- 貼り付け後の診断(壊れ画像の切り分け用) ----------------
+    DIAG_AFTER_MS = (300, 1500)
+
+    def _diag_on(self) -> bool:
+        return bool(self.config.get("diag", True)) and bool(self.config.get("log_enabled", True))
+
+    def _schedule_diag(self, no) -> None:
+        """貼った直後に、300ms 後と 1500ms 後の2回、メインスレッドを止めずに様子を1行ずつ残す。"""
+        if not self._diag_on():
+            return
+        serial, base_seq = self._put_serial, self._put_seq
+        for ms in self.DIAG_AFTER_MS:
+            due = self._clock() + ms / 1000.0
+            try:
+                self._later(ms, lambda ms=ms, due=due: self._run_diag(no, ms, due, serial, base_seq))
+            except Exception:  # noqa: BLE001  診断のために貼り付けを止めない
+                pass
+
+    def _run_diag(self, no, ms, due, serial, base_seq) -> None:
+        try:
+            lag = max(0, int(round((self._clock() - due) * 1000)))
+            fields = rapture_fifo_diag.snapshot(base_seq, superseded=(serial != self._put_serial),
+                                                win=self._diag_win)
+            self._log("diag", no=no, t=ms, main_lag_ms=lag, **fields)
+        except Exception as e:  # noqa: BLE001
+            try:
+                self._log("diag", no=no, t=ms, err=type(e).__name__)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _put_on_clipboard(self, frame, image) -> bool:
         """設定 paste_as の形でクリップボードへ載せる。載せたあと、履歴に取り込ませない印を付ける。"""

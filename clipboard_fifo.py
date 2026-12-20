@@ -154,8 +154,17 @@ class FifoPasteHook(QObject):
     paste_requested = Signal()
 
     def __init__(self, can_paste, parent=None, keyboard_module=None, clock=time.monotonic,
-                 mods=None):
+                 mods=None, queue_limit=0, on_event=None):
+        """queue_limit / on_event は Rapture FIFO だけが使うオプション(既定のままなら従来の挙動)。
+        queue_limit > 0 なら、処理中に来た Ctrl+V を捨てずに最大 queue_limit 件まで順番待ちにする
+        (押しっぱなしのオートリピートは積まない)。on_event(kind, **fields) は診断ログ用で、
+        フックスレッドから呼ばれる(例外は握りつぶす)。"""
         super().__init__(parent)
+        self._queue_limit = max(0, int(queue_limit or 0))
+        self._on_event = on_event
+        self._pending = 0
+        self._last_down_at = None
+        self._repeat_logged = False
         self._can_paste = can_paste
         self._clock = clock
         self._kb = keyboard_module
@@ -211,6 +220,7 @@ class FifoPasteHook(QObject):
             self._inject_until = 0.0
             self._inject_up = False
             self._blocked_down = False
+            self._pending = 0
             remover, self._remover = self._remover, None
         if remover is not None:
             try:
@@ -272,28 +282,80 @@ class FifoPasteHook(QObject):
                     # (up を取り逃がした古い印で V が効かなくなるのを避けて期限を設ける)
                     if ctrl and now - self._blocked_at < BUSY_TIMEOUT:
                         self._blocked_at = now
+                        if not self._repeat_logged:
+                            self._repeat_logged = True
+                            self._event("drop", reason="repeat", gap_ms=self._gap_ms(now, update=False))
                         return False
                     self._blocked_down = False
                 if not ctrl or shift or alt or win:
                     return True  # Ctrl+V ではない
+                gap = self._gap_ms(now)
+                self._repeat_logged = False
                 if self._busy_since is not None:
                     if now - self._busy_since < BUSY_TIMEOUT:
-                        self._blocked_down = True  # 処理中の連打は捨てる(二重に進めない)
+                        self._blocked_down = True  # 処理中の連打(オートリピートではない: up を挟んでいる)
                         self._blocked_at = now
+                        if self._queue_limit > 0 and self._pending < self._queue_limit:
+                            self._pending += 1  # 捨てずに順番待ちへ
+                            self._event("queued", pending=self._pending, gap_ms=gap)
+                        else:
+                            self._event("drop", reason="full" if self._queue_limit > 0 else "busy",
+                                        gap_ms=gap)
                         return False
                     self._busy_since = None  # 返事が無いまま長すぎる。横取りを解く
+                    self._pending = 0
                 if not self._can_paste():
                     return True  # 貼るものが無い: 普通の Ctrl+V
                 self._busy_since = now
                 self._blocked_down = True
                 self._blocked_at = now
+                self._event("request", gap_ms=gap)
             self.paste_requested.emit()
             return False
         except Exception as e:  # noqa: BLE001
             print(f"[tray-tools] V フックで例外: {e}", file=sys.stderr)
             return True
 
+    def _gap_ms(self, now, update=True) -> int:
+        """直前の Ctrl+V の down からの間隔(ms)。診断ログ用。ロックの中で呼ぶ。"""
+        last = self._last_down_at
+        if update:
+            self._last_down_at = now
+        return -1 if last is None else int(round((now - last) * 1000))
+
+    def _event(self, kind, **fields) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(kind, **fields)
+        except Exception:  # noqa: BLE001  ログの失敗でキー入力を止めない
+            pass
+
     # ---- メインスレッドから呼ぶ ----
+    def take_pending(self) -> bool:
+        """順番待ちが1件あれば取り出して True(Rapture FIFO 用)。"""
+        with self._lock:
+            if self._pending > 0:
+                self._pending -= 1
+                return True
+            return False
+
+    def clear_pending(self) -> int:
+        """順番待ちを全部捨てる。捨てた件数を返す。"""
+        with self._lock:
+            n, self._pending = self._pending, 0
+            return n
+
+    @property
+    def pending(self) -> int:
+        return self._pending
+
+    def touch_busy(self) -> None:
+        """処理が続いている(順番待ちを続けて処理する)。処理中の期限(BUSY_TIMEOUT)を延ばす。"""
+        with self._lock:
+            if self._busy_since is not None:
+                self._busy_since = self._clock()
+
     def begin_injection(self) -> None:
         """これから V(か Ctrl+V)を送り直す。戻ってくる V を1回だけ通す印を立てる。"""
         with self._lock:

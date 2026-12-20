@@ -46,8 +46,16 @@ def test_load_config_defaults_and_validation():
     assert core.load_config("x") == core.DEFAULT_CONFIG
     cfg = core.load_config({"paste_as": "path", "start_from": "current", "auto_finish": False,
                             "session_keep_days": 30})
-    assert cfg == {"paste_as": "path", "start_from": "current", "auto_finish": False,
+    assert cfg == {**core.DEFAULT_CONFIG, "paste_as": "path", "start_from": "current", "auto_finish": False,
                    "session_keep_days": 30}
+    # 連打の扱いとログ
+    assert core.DEFAULT_CONFIG["queue_max"] == 3 and core.DEFAULT_CONFIG["min_interval_ms"] == 120
+    assert core.DEFAULT_CONFIG["log_enabled"] is True
+    ok = core.load_config({"queue_max": 0, "min_interval_ms": 2000, "log_enabled": False})
+    assert (ok["queue_max"], ok["min_interval_ms"], ok["log_enabled"]) == (0, 2000, False)
+    for bad_cfg in ({"queue_max": 11}, {"queue_max": True}, {"min_interval_ms": -1},
+                    {"min_interval_ms": 2001}, {"min_interval_ms": "x"}, {"log_enabled": 1}):
+        assert core.load_config(bad_cfg) == core.DEFAULT_CONFIG, bad_cfg
     bad = core.load_config({"paste_as": "gif", "start_from": 1, "auto_finish": "yes",
                             "session_keep_days": 0})
     assert bad == core.DEFAULT_CONFIG

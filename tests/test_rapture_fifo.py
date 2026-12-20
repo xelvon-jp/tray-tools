@@ -108,8 +108,11 @@ class Env:
         self.before = []
         self.send_ok = send_ok
         self.pipes = [PIPE]
+        # 既存の試験は同期で1枚ずつ貼る前提なので、最小間隔は 0(連打・間隔の試験は test_rapture_fifo_queue.py)
+        merged = {"rapture_fifo": {"min_interval_ms": 0, "log_enabled": False}}
+        merged["rapture_fifo"].update((settings or {}).get("rapture_fifo", {}))
         self.ctrl = rapture_fifo.RaptureFifoController(
-            settings or {}, lambda t, m: self.notes.append((t, m)), clipboard=self.clip,
+            merged, lambda t, m: self.notes.append((t, m)), clipboard=self.clip,
             send=self._send, mark_own_change=lambda: self.own.append(1),
             send_to_sticky=lambda pipe, cmd, args: self.sticky.append((pipe, cmd, args)),
             list_pipes=lambda: list(self.pipes), before_start=lambda: self.before.append(1),

@@ -110,11 +110,19 @@ DEFAULT_SETTINGS = {
     #   auto_finish … 付箋が閉じていて全部貼り終えたら自動でオフにする(付箋が開いている間は終えない。撮れば続く)
     #   session_keep_days … 連番の一覧(%LOCALAPPDATA%\traytools\rapture_sessions)を残す日数(1〜365)。
     #     一覧は索引だけなので、消しても画像は失われない
+    #   queue_max … 貼っている最中・直後に来た Ctrl+V を捨てずに順番待ちにする最大件数(0〜10。0 で従来どおり捨てる)。
+    #     押しっぱなし(オートリピート)は積まない
+    #   min_interval_ms … 1回貼ってから次をクリップボードへ載せるまでの最小間隔(0〜2000)。貼り先のアプリが
+    #     クリップボードの更新に追いつかず取りこぼすときは伸ばす
+    #   log_enabled … 診断ログ rapture_fifo.log(アプリのフォルダ。256KB で世代退避)を書く
     "rapture_fifo": {
         "paste_as": "image",
         "start_from": "first",
         "auto_finish": True,
         "session_keep_days": 7,
+        "queue_max": 3,
+        "min_interval_ms": 120,
+        "log_enabled": True,
     },
     # 出力デバイスの登録。並び順がそのまま切り替え(audio_toggle)の巡回順になる。
     # 各要素は {label, id, icon, color, match_name}。icon は headphone / speaker /

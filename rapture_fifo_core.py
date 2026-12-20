@@ -24,6 +24,12 @@ DEFAULT_CONFIG = {
     "start_from": "first",
     "auto_finish": True,
     "session_keep_days": 7,
+    # 連打の扱い: 処理中に来た Ctrl+V を捨てずに順番待ちにする最大件数(0 で従来どおり捨てる)と、
+    # 1回貼ってから次をクリップボードへ載せるまでの最小間隔(貼り先が追いつけるように)。
+    "queue_max": 3,
+    "min_interval_ms": 120,
+    # 診断ログ(rapture_fifo.log)を書くか。
+    "log_enabled": True,
 }
 
 PASTE_AS_CHOICES = ("image", "image_and_file", "path")
@@ -52,6 +58,14 @@ def load_config(section) -> dict:
     # bool は int のサブクラスなので、True/False が日数として通らないよう先に弾く。
     if not isinstance(days, bool) and isinstance(days, int) and 1 <= days <= 365:
         cfg["session_keep_days"] = days
+    queue_max = raw.get("queue_max")
+    if not isinstance(queue_max, bool) and isinstance(queue_max, int) and 0 <= queue_max <= 10:
+        cfg["queue_max"] = queue_max
+    interval = raw.get("min_interval_ms")
+    if not isinstance(interval, bool) and isinstance(interval, int) and 0 <= interval <= 2000:
+        cfg["min_interval_ms"] = interval
+    if isinstance(raw.get("log_enabled"), bool):
+        cfg["log_enabled"] = raw["log_enabled"]
     return cfg
 
 

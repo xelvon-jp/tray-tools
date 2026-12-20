@@ -18,12 +18,14 @@
 # (capture_process.py 冒頭)ので、Ctrl+V の横取りは常駐の本体でだけ行う。
 import os
 import sys
+import time
 
 from PySide6.QtCore import QMimeData, QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QGuiApplication, QImage
 
 import clipboard_fifo
 import rapture_fifo_core as core
+import rapture_fifo_log
 
 
 class RaptureFifoController(QObject):
@@ -34,8 +36,13 @@ class RaptureFifoController(QObject):
     def __init__(self, app_settings, notify=None, clipboard=None, send=None, hook=None,
                  mark_own_change=None, send_to_sticky=None, list_pipes=None,
                  before_start=None, manifest_base=None, load_image=None,
-                 register_rebind=True, parent=None):
+                 register_rebind=True, parent=None, clock=None, later=None, log_path=None):
         super().__init__(parent)
+        self._clock = clock or time.monotonic
+        self._later = later or QTimer.singleShot   # (ms, 関数)。テストでは差し替える
+        self._log_path = log_path
+        self._gen = 0                  # 止める・位置を動かすたびに進める。古い待ち時間の処理を無効にする
+        self._last_sent = None         # 最後に Ctrl+V を送った時刻(最小間隔の起点)
         self.app_settings = app_settings if app_settings is not None else {}
         self.config = core.load_config(self.app_settings.get("rapture_fifo"))
         self._notify = notify or (lambda title, message: None)
@@ -55,7 +62,9 @@ class RaptureFifoController(QObject):
         self._stamp = None
         self.chip = None
 
-        self.hook = hook or clipboard_fifo.FifoPasteHook(self.can_paste, parent=self)
+        self.hook = hook or clipboard_fifo.FifoPasteHook(
+            self.can_paste, parent=self, queue_limit=self.config["queue_max"],
+            on_event=self._on_hook_event)
         self.hook.paste_requested.connect(self._on_paste_requested, Qt.QueuedConnection)
         if register_rebind:
             try:
@@ -67,6 +76,27 @@ class RaptureFifoController(QObject):
         app = QGuiApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
+
+    # ---------------- 診断ログ ----------------
+    def _log(self, kind: str, **fields) -> None:
+        """rapture_fifo.log へ1行。設定で止められる。失敗しても貼り付けは止めない。"""
+        if not self.config.get("log_enabled", True):
+            return
+        rapture_fifo_log.write(kind, fields, path=self._log_path)
+
+    def _on_hook_event(self, kind: str, **fields) -> None:
+        """フック(キーボードのスレッド)からの知らせ。Ctrl+V の要求・順番待ち・捨てた理由。"""
+        self._log("key_" + kind, **fields)
+
+    def _drop_pending(self, why: str) -> None:
+        """順番待ちを捨てる(止める・位置を動かす・終了)。待ち時間の途中の処理も無効にする。"""
+        self._gen += 1
+        try:
+            n = self.hook.clear_pending() if hasattr(self.hook, "clear_pending") else 0
+        except Exception:  # noqa: BLE001
+            n = 0
+        if n:
+            self._log("pending_dropped", count=n, why=why)
 
     # ---------------- フックスレッドから呼ばれる ----------------
     def can_paste(self) -> bool:
@@ -131,6 +161,10 @@ class RaptureFifoController(QObject):
             self._notify("Rapture FIFO", "Ctrl+V のフックを登録できませんでした")
             return "ERR Ctrl+V のフックを登録できません"
         self.active = True
+        self._gen += 1
+        self._last_sent = None
+        self._log("start", frames=self.cursor.total, next=self._next_no(), min_interval_ms=self.config["min_interval_ms"],
+                  queue_max=self.config["queue_max"], paste_as=self.config["paste_as"])
         self._ensure_chip()
         self._after_change()
         return "OK Rapture FIFO を始めました"
@@ -138,6 +172,10 @@ class RaptureFifoController(QObject):
     def stop(self, notify_sticky: bool = True) -> None:
         """終える(貼る位置は残さない)。先にフックを外す(以後 Ctrl+V には一切触れない)。"""
         was_active = self.active
+        self._drop_pending("stop")
+        if was_active:
+            self._log("stop", pasted=self.cursor.pasted_count if self.cursor else 0,
+                      total=self.cursor.total if self.cursor else 0)
         self.hook.uninstall()
         self.active = False
         if notify_sticky and was_active:
@@ -153,6 +191,7 @@ class RaptureFifoController(QObject):
     def _finish(self) -> None:
         """全部貼り終えた(付箋は閉じている)。「完了」を出して終える。"""
         text = f"Rapture　全部貼付け済（{self.cursor.pasted_count}/{self.cursor.total}）　完了"
+        self._log("finish", pasted=self.cursor.pasted_count, total=self.cursor.total)
         self.stop()
         if self.chip is not None:
             self.chip.show_done(text)
@@ -160,6 +199,7 @@ class RaptureFifoController(QObject):
     def shutdown(self) -> None:
         """終了時: Ctrl+V のフックを外す。"""
         try:
+            self._drop_pending("shutdown")
             self.hook.uninstall()
             self.active = False
         except Exception as e:  # noqa: BLE001
@@ -172,6 +212,7 @@ class RaptureFifoController(QObject):
             return
         before = self.cursor.total if self.cursor is not None else 0
         self._reload(force=True)
+        self._log("refresh", total=self.cursor.total if self.cursor else 0)
         self._after_change()
         # 撮り足されたときは、状態表示を青く光らせる(貼ったときの緑と見分ける)
         if self.active and self.cursor is not None and self.cursor.total > before and self.chip is not None:
@@ -180,16 +221,20 @@ class RaptureFifoController(QObject):
     def rewind(self) -> bool:
         if not self.active:
             return False
+        self._drop_pending("rewind")
         self._reload(force=True)
         self.cursor.rewind()
+        self._log("rewind")
         self._after_change()
         return True
 
     def skip(self) -> bool:
         if not self.active:
             return False
+        self._drop_pending("skip")
         self._reload(force=True)
         if self.cursor.skip():
+            self._log("skip", next=self._next_no())
             self._after_change()
             return True
         self._notify("Rapture FIFO", "飛ばすコマがありません")
@@ -198,8 +243,10 @@ class RaptureFifoController(QObject):
     def seek(self, frame_id) -> bool:
         if not self.active:
             return False
+        self._drop_pending("seek")
         self._reload(force=True)
         if self.cursor.seek(frame_id):
+            self._log("seek", next=self._next_no())
             self._after_change()
             return True
         return False
@@ -266,17 +313,66 @@ class RaptureFifoController(QObject):
         return f"ERR 知らない操作です: {verb}"
 
     # ---------------- 貼り付け ----------------
+    def _next_no(self):
+        nxt = self.cursor.peek() if self.cursor is not None else None
+        return nxt.number if nxt is not None else "-"
+
     def _on_paste_requested(self) -> None:
-        """メインスレッド。Ctrl+V を握り潰した後始末: 次のコマを載せて Ctrl+V を送り直す。"""
+        """メインスレッド。Ctrl+V を握り潰した後始末: 次のコマを載せて Ctrl+V を送り直す。
+        前の貼り付けから最小間隔(min_interval_ms)が経っていなければ、その分待ってから載せる
+        (貼り先がクリップボードの更新に追いつけるように)。待っている間も、処理中として
+        次の Ctrl+V は順番待ちに積まれる。"""
+        self._schedule(self._gen)
+
+    def _schedule(self, gen: int) -> None:
         try:
-            self._do_paste()
+            wait = 0
+            if self._last_sent is not None:
+                elapsed = (self._clock() - self._last_sent) * 1000.0
+                wait = int(max(0.0, self.config["min_interval_ms"] - elapsed))
+            if wait > 0:
+                self._log("wait", ms=wait)
+                self._later(wait, lambda: self._run_one(gen))
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray-tools] Rapture FIFO の待ち時間: {e}", file=sys.stderr)
+        self._run_one(gen)
+
+    def _run_one(self, gen: int) -> None:
+        if gen != self._gen:
+            return   # 待っている間に止められた・位置を動かされた(待ちは破棄済み)
+        ok = False
+        try:
+            ok = self._do_paste() is not False
         except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切らない
             print(f"[tray-tools] Rapture FIFO の貼り付けに失敗: {e}", file=sys.stderr)
+            self._log("error", error=type(e).__name__)
         finally:
-            try:
-                self.hook.finish()
-            except Exception:  # noqa: BLE001
-                pass
+            if not ok and gen == self._gen:
+                # 読めない・載せられない・送れない: 同じ失敗を順番待ちの分だけ繰り返さない
+                self._drop_pending("failed")
+                gen = self._gen
+            self._after_one(gen)
+
+    def _after_one(self, gen: int) -> None:
+        """1件終えた。順番待ちが残っていれば続けて処理し(処理中のまま)、無ければ横取りを解く。"""
+        try:
+            if gen == self._gen and self.active and self.can_paste_more():
+                self._log("next_queued", pending=getattr(self.hook, "pending", 0))
+                self.hook.touch_busy()
+                self._schedule(gen)
+                return
+        except Exception as e:  # noqa: BLE001
+            print(f"[tray-tools] Rapture FIFO の順番待ち: {e}", file=sys.stderr)
+        try:
+            self.hook.finish()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def can_paste_more(self) -> bool:
+        """順番待ちを1件取り出せたか。"""
+        take = getattr(self.hook, "take_pending", None)
+        return bool(take()) if take is not None else False
 
     def _do_paste(self) -> None:
         if not self.active or self.cursor is None:
@@ -288,34 +384,48 @@ class RaptureFifoController(QObject):
         while frame is not None and not os.path.exists(frame.path):
             self.cursor.mark_missing(frame)
             skipped.append(frame)
+            self._log("missing", no=frame.number)
             frame = self.cursor.peek()
         if skipped:
             names = "、".join(os.path.basename(f.path) for f in skipped[:3])
             self._notify("Rapture FIFO", f"見つからないので飛ばしました\n{names}" + ("…" if len(skipped) > 3 else ""))
         if frame is None:
             # 握り潰した Ctrl+V は何も貼っていない。クリップボードにあるものを普通に貼り直す。
+            self._log("nothing_to_paste")
             self.hook.begin_injection()
             if not clipboard_fifo.send_ctrl_v(self._send):
                 self.hook.cancel_injection()
             self._after_change()
             return
+        t0 = self._clock()
         image = self._load_image(frame.path)
         if image is None:
+            self._log("unreadable", no=frame.number)
             self._notify("Rapture FIFO",
                          f"{os.path.basename(frame.path)} を読めません\n「1つ飛ばす」で次へ進めます")
-            return
+            return False
+        t_loaded = self._clock()
         if not self._put_on_clipboard(frame, image):
+            self._log("clipboard_failed", no=frame.number)
             self._notify("Rapture FIFO", "クリップボードへ載せられませんでした\n「1つ飛ばす」で次へ進めます")
-            return
+            return False
         self.hook.begin_injection()
-        if not clipboard_fifo.send_ctrl_v(self._send):
+        sent = clipboard_fifo.send_ctrl_v(self._send)
+        t_sent = self._clock()
+        if not sent:
             # 送れていないので進めない(1つ飛ばしてしまうのを防ぐ)
             self.hook.cancel_injection()
+            self._log("send_failed", no=frame.number)
             self._notify("Rapture FIFO", "貼り付けを送れませんでした\nもう一度 Ctrl+V を押してください")
-            return
+            return False
+        since_last = -1 if self._last_sent is None else int(round((t_sent - self._last_sent) * 1000))
+        self._last_sent = t_sent
         self.cursor.mark_pasted(frame)
         if self.chip is not None:
             self.chip.pulse("pasted")
+        self._log("paste", no=frame.number, load_ms=int(round((t_loaded - t0) * 1000)),
+                  clip_to_send_ms=int(round((t_sent - t_loaded) * 1000)), since_last_ms=since_last,
+                  chip=f"{self.cursor.pasted_count}/{self.cursor.total}")
         self._after_change()
 
     def _put_on_clipboard(self, frame, image) -> bool:

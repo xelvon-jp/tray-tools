@@ -86,6 +86,27 @@ def test_overlapping_deferred_pastes_send_once():
     assert logs.count("deferred_superseded") == 3
 
 
+def test_scan_code_reuses_one_windll():
+    # Ctrl+V のたびに WinDLL を作ると、ctypes の循環ゴミを GC が拾うときにプロセスが落ちることがあった
+    # (tests/test_rapture_fifo.py が GC のタイミング次第で Segmentation fault)。作るのは最大1回。
+    import ctypes
+    import safe_input
+    made = []
+    orig = ctypes.WinDLL.__init__
+
+    def counting(self, *a, **k):
+        made.append(a)
+        orig(self, *a, **k)
+    ctypes.WinDLL.__init__ = counting
+    try:
+        safe_input._scan_user32 = None
+        for _ in range(20):
+            safe_input._scan_code(0x56)
+    finally:
+        ctypes.WinDLL.__init__ = orig
+    assert len(made) <= 1, made
+
+
 def main():
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
     failed = 0

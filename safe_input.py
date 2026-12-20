@@ -166,9 +166,18 @@ def parse_keys(spec):
     return mods, _NAMED_KEYS[key_name]
 
 
+_scan_user32 = None
+
+
 def _scan_code(vk: int) -> int:
+    # WinDLL は1回だけ作って使い回す。呼ぶたびに作ると(Ctrl+V 1回で4個)、ctypes の
+    # 循環ゴミが溜まり、GC が拾うタイミングでプロセスが access violation で落ちることがあった
+    # (2026-12-20: tests/test_rapture_fifo.py が GC のタイミング次第で Segmentation fault)。
+    global _scan_user32
     try:
-        return int(ctypes.WinDLL("user32").MapVirtualKeyW(vk, 0)) & 0xFFFF
+        if _scan_user32 is None:
+            _scan_user32 = ctypes.WinDLL("user32")
+        return int(_scan_user32.MapVirtualKeyW(vk, 0)) & 0xFFFF
     except (OSError, AttributeError):
         return 0
 

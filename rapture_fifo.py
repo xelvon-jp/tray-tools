@@ -405,6 +405,12 @@ class RaptureFifoController(QObject):
         if verb == "stop":
             self.stop()
             return "OK"
+        if verb == "notice":
+            # 付箋の最後の確認が前面に出られなかったとき、チップで知らせる(任意の合図。無視してよい)。
+            if (self.active and self.chip is not None and len(args) > 1
+                    and args[1].strip() == "end_dialog_unfocused"):
+                self.chip.show_done("付箋で確認してください（FIFO 全部貼りました）")
+            return "OK"
         if verb == "refresh":
             # 別の連番の知らせは無視する(対象は始めたときに固定してある)。
             if self.active and (not path or os.path.normcase(path) == os.path.normcase(self.manifest_path or "")):

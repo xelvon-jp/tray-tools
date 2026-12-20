@@ -302,11 +302,11 @@ def test_manifest_order_and_fifo_roundtrip_and_defaults():
     data = core.build_manifest(session, "traytools.rapture.1.2", "C:/x",
                                fifo=core.build_fifo_section(True, 3, 7, {4, 1}))
     assert data["order"] == [1, 3, 4]                                  # 有効なコマの id(撮った順)
-    assert data["fifo"] == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4]}
+    assert data["fifo"] == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4], "restart_seq": 0}
     path = core.manifest_path_for("o.1.2", TMP)
     core.write_manifest_atomic(path, data)
     m = core.read_manifest(path)
-    assert m.order == [1, 3, 4] and m.fifo == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4]}
+    assert m.order == [1, 3, 4] and m.fifo == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4], "restart_seq": 0}
     # 付箋がモード中でなければ fifo 節は無い。order が無い(古い付箋)ときは id 順の有効なコマ
     plain = core.build_manifest(session, "traytools.rapture.1.2", "C:/x")
     assert "fifo" not in plain
@@ -326,7 +326,7 @@ def test_manifest_order_and_fifo_roundtrip_and_defaults():
         assert core.parse_manifest(broken).fifo is None
     broken = dict(plain)
     broken["fifo"] = {"active": 1, "next": "3", "sel_seq": -4, "pasted": "x"}
-    assert core.parse_manifest(broken).fifo == {"active": True, "next": None, "sel_seq": 0, "pasted": []}
+    assert core.parse_manifest(broken).fifo == {"active": True, "next": None, "sel_seq": 0, "pasted": [], "restart_seq": 0}
 
 
 def test_next_after_rules():

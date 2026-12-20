@@ -122,6 +122,9 @@ DEFAULT_SETTINGS = {
     #     コピーしていれば普通に貼れる) / "pass"=通す(最後の画像がもう一度貼られる)
     #   frame_px … FIFO 貼り付けモード中の付箋の外周の色枠の太さ(論理px。0〜8。0 で枠なし。表示だけで保存・コピーには入らない)
     #   min_opacity_in_mode … モード中の付箋の不透明度の下限(0.2〜1.0。色枠を見失わないため。ホイールでもこれより下げられない)
+    #   end_prompt … 最後まで貼ったときの確認。"dialog"=モーダルのダイアログを出す(既定) / "off"=出さない(次なしのまま) / "exit"=出さずに終える
+    #   end_dialog_delay_ms … 最後の Ctrl+V を送り直してからダイアログを出すまでの待ち(200〜1500。貼り先への着地を待つ)
+    #   end_dialog_guard_ms … ダイアログが出てから入力を受け付けない時間(0〜2000。押しっぱなしの誤選択防止)
     "rapture_fifo": {
         "paste_as": "image",
         "start_from": "first",
@@ -135,6 +138,9 @@ DEFAULT_SETTINGS = {
         "done_ctrl_v": "swallow",
         "frame_px": 4,
         "min_opacity_in_mode": 0.6,
+        "end_prompt": "dialog",
+        "end_dialog_delay_ms": 400,
+        "end_dialog_guard_ms": 400,
     },
     # 出力デバイスの登録。並び順がそのまま切り替え(audio_toggle)の巡回順になる。
     # 各要素は {label, id, icon, color, match_name}。icon は headphone / speaker /

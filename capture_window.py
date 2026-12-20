@@ -35,6 +35,7 @@ from PySide6.QtGui import (
     qGray,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QColorDialog,
     QDialog,
     QHBoxLayout,
@@ -60,6 +61,7 @@ import bg_remove_launch
 import google_lens
 import ocr_win
 import rapture_fifo_core
+import rapture_fifo_dialog
 import rapture_ipc
 import rapture_ext
 import rapture_session
@@ -376,6 +378,11 @@ class CaptureWindow(QWidget):
         self._fifo_sel_seq = 0            # 付箋が next を変えるたびに +1(本体が一覧を読んで新しい選択だけ採用する)
         self._fifo_cfg = rapture_fifo_core.load_config(None)
         self._fifo_sync_wanted = False    # 表示を next に合わせたいが、描き込み中などで待っている
+        self._fifo_restart_seq = 0        # 「先頭からもう一度」のたびに +1(本体が貼った印を消す合図)
+        self._end_last_sent = None        # 最後の確認で扱い済みの通知の sent_at(同じ貼り付けでは二度出さない)
+        self._end_token = 0               # 新しい通知が来るたびに +1(待っているタイマーを無効にする)
+        self._end_dialog = None           # 出ている最中の確認ダイアログ
+        self._end_win32 = None            # テストで差し替える Win32Foreground
         # 第4段階(rapture_ext.py): 撮り直し(差し替え)の取り消し用の控え・スマホ送信中の印。
         self._replaced_bytes = rapture_session.ByteStash(max(5, cfg["undo_keep"]))
         self._replace_serial = 0
@@ -805,7 +812,8 @@ class CaptureWindow(QWidget):
             return None
         live = {f.frame_id for f in self.session.active()}
         return rapture_fifo_core.build_fifo_section(
-            True, self._fifo["next"], self._fifo_sel_seq, self._fifo["pasted"] & live)
+            True, self._fifo["next"], self._fifo_sel_seq, self._fifo["pasted"] & live,
+            restart_seq=self._fifo_restart_seq)
 
     def _write_manifest(self, closed: bool = False, hint: bool = True):
         """連番の一覧(マニフェスト)を書く。撮った・除外した・戻した・閉じた・次に貼るコマを選んだときに呼ぶ。
@@ -927,6 +935,9 @@ class CaptureWindow(QWidget):
             self._fifo_layout_changed()
             self._write_manifest()
             self._fifo_sync_display()
+            sent = payload.get("sent_at")
+            if isinstance(sent, (int, float)) and not isinstance(sent, bool):
+                self._end_last_sent = float(sent)   # 入った時点までの貼り付けでは確認を出さない
             return
         self._fifo["pasted"] = pasted
         self._fifo["unreadable"] = unreadable
@@ -939,12 +950,105 @@ class CaptureWindow(QWidget):
                 self._write_manifest()
             self._fifo_sync_display()
         self.update()
+        self._end_consider(payload, nxt)
+
+    # ---------------- 最後まで貼ったときの確認(§5) ----------------
+    def _end_consider(self, payload, nxt):
+        """通知を見て、確認ダイアログ(または end_prompt=exit の終了)を予約する。出すのは「貼り付けで最後に
+        達したとき」だけ: next=null で、sent_at(最後の Ctrl+V を送り直した時刻)が扱い済みより新しいもの。
+        撮り足し・選び直し・最後のコマの除外・同じ通知の再送では sent_at が進まないので出ない。"""
+        sent = payload.get("sent_at")
+        sent = float(sent) if isinstance(sent, (int, float)) and not isinstance(sent, bool) else None
+        pending = payload.get("pending")
+        pending = pending if isinstance(pending, int) and not isinstance(pending, bool) else 0
+        if nxt is not None:
+            self._end_token += 1   # 次がある=続いている。待っているものは取り消す
+            if sent is not None and (self._end_last_sent is None or sent > self._end_last_sent):
+                self._end_last_sent = sent
+            return
+        if sent is None or (self._end_last_sent is not None and sent <= self._end_last_sent):
+            return
+        if pending > 0:
+            self._end_token += 1   # 順番待ちが残っている。0 になった通知(より新しい sent_at)を待つ
+            return
+        self._end_last_sent = sent
+        mode = self._fifo_cfg["end_prompt"]
+        if mode == "off":
+            return
+        self._end_token += 1
+        delay = self._fifo_cfg["end_dialog_delay_ms"] / 1000.0
+        self._end_arm(self._end_token, sent + delay - time.time())
+
+    def _end_arm(self, token: int, wait_s: float):
+        QTimer.singleShot(max(0, int(wait_s * 1000)), lambda: self._end_fire(token))
+
+    def _end_fire(self, token: int):
+        try:
+            if token != self._end_token or self._fifo is None or self._fifo["next"] is not None:
+                return   # 新しい通知・選び直し・撮り足し・モード終了
+            if self._end_dialog is not None:
+                return   # 二重には出さない
+            if self._fifo_busy() or QApplication.activeModalWidget() is not None:
+                self._end_arm(token, self._fifo_cfg["end_dialog_delay_ms"] / 1000.0)   # 済んでから改めて待つ
+                return
+            if self._fifo_cfg["end_prompt"] == "exit":
+                self._end_apply(rapture_fifo_dialog.CHOICE_EXIT)
+                return
+            self._end_show()
+        except RuntimeError:
+            pass   # 待っている間に付箋が閉じられた
+
+    def _end_show(self):
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()   # 最小化・一時非表示のままでは親の中央に出せない
+        done = self._fifo_pasted_count()
+        total = len(self.session.active())
+        win = self._end_win32
+        if win is None:
+            win = self._end_win32 = rapture_fifo_dialog.Win32Foreground()
+
+        def created(dialog):
+            self._end_dialog = dialog
+
+        def unfocused():
+            rapture_ipc.send_to_main("rapture_fifo", ["notice", "end_dialog_unfocused"])
+
+        try:
+            choice = rapture_fifo_dialog.run_end_dialog(
+                self, guard_ms=self._fifo_cfg["end_dialog_guard_ms"], win=win,
+                message=f"最後の1枚まで貼りました（{done}/{total}）。",
+                on_unfocused=unfocused, toast=show_toast, on_created=created)
+        finally:
+            self._end_dialog = None
+        self._end_apply(choice)
+
+    def _end_apply(self, choice: str):
+        if self._fifo is None:
+            return   # ダイアログ中に fifo_ended で終わった
+        if choice == rapture_fifo_dialog.CHOICE_EXIT:
+            if not rapture_ipc.send_to_main("rapture_fifo", ["stop"]):
+                self.clear_fifo_marks()
+        elif choice == rapture_fifo_dialog.CHOICE_RESTART:
+            active = self.session.active()
+            if not active:
+                return
+            self._fifo["pasted"] = set()
+            self._fifo["next"] = active[0].frame_id
+            self._fifo["unreadable"] = None
+            self._fifo_sel_seq += 1
+            self._fifo_restart_seq += 1
+            self._write_manifest()
+            self._fifo_sync_display()
+            self.update()
 
     def clear_fifo_marks(self):
         """モードを抜ける(本体の fifo_ended・自分で止めたとき)。色枠・モード帯が消える。"""
         was = self._fifo is not None
         self._fifo = None
         self._fifo_sync_wanted = False
+        self._end_token += 1
+        if self._end_dialog is not None:
+            self._end_dialog.force_close()   # ダイアログ中の fifo_ended は「このまま」扱いで閉じる
         if was:
             self._fifo_layout_changed()
             self._write_manifest()   # fifo 節を一覧から外す
@@ -989,6 +1093,9 @@ class CaptureWindow(QWidget):
             self._fifo_sync_display()
 
     def closeEvent(self, event):
+        self._end_token += 1
+        if self._end_dialog is not None:
+            self._end_dialog.force_close()
         # 閉じたことを一覧に残す(FIFO は付箋が閉じても続けられる)。
         try:
             self._write_manifest(closed=True)

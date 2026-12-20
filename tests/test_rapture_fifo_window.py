@@ -156,7 +156,7 @@ def test_menu_actions_send_start_and_stop_to_main():
     assert window._fifo == {"next": 1, "pasted": set(), "unreadable": None}
     assert window.session.current_id == 1
     m = manifest_of(window)
-    assert m.fifo == {"active": True, "next": 1, "sel_seq": 1, "pasted": []} and m.order == [1, 2, 3]
+    assert m.fifo == {"active": True, "next": 1, "sel_seq": 1, "pasted": [], "restart_seq": 0} and m.order == [1, 2, 3]
     # FIFO の対象のとき、一覧を書き直すと本体へ知らせる(ヒント)
     SENT.clear()
     capture(window, 3)

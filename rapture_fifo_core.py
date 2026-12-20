@@ -43,7 +43,14 @@ DEFAULT_CONFIG = {
     # モード中の付箋の外周の色枠の太さ(論理px。0〜8。0 で枠なし)と、モード中の不透明度の下限。
     "frame_px": 4,
     "min_opacity_in_mode": 0.6,
+    # 最後まで貼ったときの確認(付箋プロセスのモーダルダイアログ。§5): "dialog"=出す(既定) / "off"=出さずに
+    # 「次なし」のまま / "exit"=出さずに終える。ダイアログは最後の Ctrl+V を送り直してから
+    # end_dialog_delay_ms(200〜1500)待って出し、出てから end_dialog_guard_ms(0〜2000)は入力を受け付けない。
+    "end_prompt": "dialog",
+    "end_dialog_delay_ms": 400,
+    "end_dialog_guard_ms": 400,
 }
+END_PROMPT_CHOICES = ("dialog", "off", "exit")
 
 DONE_CTRL_V_CHOICES = ("swallow", "pass")
 PASTE_AS_CHOICES = ("image", "image_and_file", "path")
@@ -93,6 +100,14 @@ def load_config(section) -> dict:
     min_op = raw.get("min_opacity_in_mode")
     if not isinstance(min_op, bool) and isinstance(min_op, (int, float)) and 0.2 <= float(min_op) <= 1.0:
         cfg["min_opacity_in_mode"] = float(min_op)
+    if raw.get("end_prompt") in END_PROMPT_CHOICES:
+        cfg["end_prompt"] = raw["end_prompt"]
+    delay = raw.get("end_dialog_delay_ms")
+    if not isinstance(delay, bool) and isinstance(delay, int) and 200 <= delay <= 1500:
+        cfg["end_dialog_delay_ms"] = delay
+    guard = raw.get("end_dialog_guard_ms")
+    if not isinstance(guard, bool) and isinstance(guard, int) and 0 <= guard <= 2000:
+        cfg["end_dialog_guard_ms"] = guard
     return cfg
 
 
@@ -138,13 +153,15 @@ def manifest_path_for(session_id: str, base=None) -> Path:
     return Path(base or manifest_dir()) / f"{_safe_name(session_id)}.json"
 
 
-def build_fifo_section(active: bool, next_id, sel_seq: int, pasted=()) -> dict:
+def build_fifo_section(active: bool, next_id, sel_seq: int, pasted=(), restart_seq: int = 0) -> dict:
     """マニフェストの "fifo" 節。付箋がモード中のときだけ書く(本体は next / sel_seq を読む)。"""
     return {
         "active": bool(active),
         "next": next_id if isinstance(next_id, int) and not isinstance(next_id, bool) else None,
         "sel_seq": int(sel_seq),
         "pasted": sorted(int(i) for i in pasted),
+        # 「先頭からもう一度」(最後の確認)のたびに +1。本体は新しい値を見たら貼った印・最後に貼ったコマを消す。
+        "restart_seq": int(restart_seq),
     }
 
 
@@ -295,6 +312,7 @@ def _parse_fifo(raw):
         "next": _int(raw.get("next")),
         "sel_seq": sel_seq,
         "pasted": pasted,
+        "restart_seq": max(0, _int(raw.get("restart_seq"), 0)),
     }
 
 
@@ -417,6 +435,7 @@ class RaptureFifoCursor:
         self.missing = set()   # 見つからなくて飛ばしたコマの id
         self.last_id = None    # 最後に貼った(または飛ばした)コマ
         self.sel_seen = 0      # 採用済みの付箋の sel_seq
+        self.restart_seen = 0  # 採用済みの付箋の restart_seq(「先頭からもう一度」)
         self.rewound = False   # 先頭へ戻された直後(fifo.next ではなく先頭から)
         self._sel = None       # (sel_seq, next) まだ貼って確定していない付箋の選択
         self.update(frames, closed, order, fifo)
@@ -433,6 +452,13 @@ class RaptureFifoCursor:
         live = [f.frame_id for f in self.frames if not f.excluded]
         self.order = list(order) if order is not None else live
         self.fifo = fifo if isinstance(fifo, dict) else None
+        if self.fifo is not None and self.fifo.get("restart_seq", 0) > self.restart_seen:
+            # 付箋が「先頭からもう一度」を選んだ: 貼った印・最後に貼ったコマを消す(next は付箋の選択=先頭)。
+            self.restart_seen = self.fifo["restart_seq"]
+            self.pasted.clear()
+            self.missing.clear()
+            self.last_id = None
+            self.rewound = False
         liveset = set(live)
         self.pasted &= liveset
         self.missing &= liveset

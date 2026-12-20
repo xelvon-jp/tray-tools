@@ -3,7 +3,9 @@
 #   - 設定の読み出し(型・範囲違いは既定へ戻る)・settings.py の既定値との一致
 #   - マニフェスト: 作る→書く→読むの往復・原子的な書き込み・壊れたものの扱い・
 #     専用フォルダ以外のパスを拒む・古いものの掃除・待ち受け名から探す
-#   - RaptureFifoCursor: 撮った順・除外/あとから足されたコマ/見つからないコマ・巻き戻し/飛ばす/移る・
+#   - 段階B(付箋が正本): マニフェストの order / fifo(next・sel_seq)の往復と検証・next_after・
+#     付箋の選択(sel_seq)が新しいときだけ採用する貼る対象の決め方・行き違いのルール
+#   - RaptureFifoCursor: 撮った順・除外/あとから足されたコマ/見つからないコマ・巻き戻し/飛ばす・
 #     終わり方の判定・状態表示・メモリだけで答える can_paste
 #
 #   & "$env:USERPROFILE\.venvs\tray-tools\Scripts\python.exe" tests\test_rapture_fifo_core.py
@@ -229,9 +231,11 @@ def test_cursor_restored_frame_before_position_is_not_pasted():
     assert cur.peek().frame_id == 3                  # 通り過ぎた 1 は貼らない(巻き戻しで貼れる)
 
 
-def test_cursor_missing_skip_rewind_seek():
+def test_cursor_missing_skip_rewind():
+    # 段階B: 本体は独自の位置(pos_id)・seek を持たない。最後に貼った(飛ばした)コマの並びの次が次。
     session = make_session(4)
     cur = core.RaptureFifoCursor(frames_of(session))
+    assert not hasattr(cur, "seek") and not hasattr(cur, "pos_id")
     cur.mark_missing(cur.peek())
     assert cur.peek().frame_id == 2 and cur.pasted == set() and cur.missing == {1}
     assert cur.skip() and cur.peek().frame_id == 3
@@ -239,22 +243,18 @@ def test_cursor_missing_skip_rewind_seek():
     assert cur.pasted == {3}
     cur.rewind()
     assert cur.peek().frame_id == 1 and cur.pasted == set() and cur.missing == set()
-    assert cur.seek(3) and cur.peek().frame_id == 3
-    cur.mark_pasted(cur.peek())
-    assert cur.seek(2)                               # 戻ると、その位置以降の印が消える
-    assert cur.pasted == set() and cur.peek().frame_id == 2
-    session.exclude(4)
-    cur.update(frames_of(session))
-    assert not cur.seek(4) and not cur.seek(99)      # 除外済み・無いコマには移れない
     while cur.has_next():
         cur.skip()
     assert not cur.skip()                            # もう飛ばすものが無い
 
 
-def test_cursor_start_id_and_finish_rules():
+def test_cursor_start_at_and_finish_rules():
     session = make_session(3)
-    cur = core.RaptureFifoCursor(frames_of(session), start_id=2)
-    assert cur.peek().frame_id == 2 and cur.remaining == 2
+    cur = core.RaptureFifoCursor(frames_of(session))
+    assert cur.start_at(2) and cur.peek().frame_id == 2 and cur.remaining == 2   # 古い付箋の「このコマから」
+    assert cur.start_at(1) and cur.peek().frame_id == 1
+    assert not cur.start_at(99)
+    cur.start_at(2)
     cur.mark_pasted(cur.peek())
     cur.mark_pasted(cur.peek())
     assert cur.done
@@ -275,7 +275,9 @@ def test_cursor_status_text_and_payload():
     assert cur.status_text("10:15:00") == "Rapture　[10:15:00]　0/3 貼付け済　次は ① -001"
     cur.mark_pasted(cur.peek())
     assert cur.status_text() == "Rapture　1/3 貼付け済　次は ② -002"
-    assert cur.progress_payload("sid") == {"session_id": "sid", "pasted": [1], "next": 2}
+    assert cur.progress_payload("sid") == {
+        "session_id": "sid", "mode": True, "last": 1, "pasted": [1], "skipped": [], "next": 2,
+        "based_on_sel_seq": 0}
     cur.mark_pasted(cur.peek())
     cur.mark_pasted(cur.peek())
     assert "次の1枚を撮ると続けて貼れます" in cur.status_text()
@@ -283,6 +285,170 @@ def test_cursor_status_text_and_payload():
     cur.closed = True
     assert cur.status_text().endswith("全部貼付け済")
     assert "まだ1枚もありません" in core.RaptureFifoCursor([]).status_text()
+
+
+# --- 段階B: 付箋が正本(order / fifo / sel_seq) ----------------------------------
+def fifo_manifest(session, next_id, sel_seq, order=None, active=True):
+    data = core.build_manifest(session, "traytools.rapture.123.45", "C:/x",
+                               fifo=core.build_fifo_section(active, next_id, sel_seq, [1]))
+    if order is not None:
+        data["order"] = order
+    return core.parse_manifest(data)
+
+
+def test_manifest_order_and_fifo_roundtrip_and_defaults():
+    session = make_session(4)
+    session.exclude(2)
+    data = core.build_manifest(session, "traytools.rapture.1.2", "C:/x",
+                               fifo=core.build_fifo_section(True, 3, 7, {4, 1}))
+    assert data["order"] == [1, 3, 4]                                  # 有効なコマの id(撮った順)
+    assert data["fifo"] == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4]}
+    path = core.manifest_path_for("o.1.2", TMP)
+    core.write_manifest_atomic(path, data)
+    m = core.read_manifest(path)
+    assert m.order == [1, 3, 4] and m.fifo == {"active": True, "next": 3, "sel_seq": 7, "pasted": [1, 4]}
+    # 付箋がモード中でなければ fifo 節は無い。order が無い(古い付箋)ときは id 順の有効なコマ
+    plain = core.build_manifest(session, "traytools.rapture.1.2", "C:/x")
+    assert "fifo" not in plain
+    old = dict(plain)
+    del old["order"]
+    assert core.parse_manifest(old).order == [1, 3, 4] and core.parse_manifest(old).fifo is None
+    # order の検証: 無い id・除外済み・重複・型違いは落とす。並びは付箋の指定に従う(id の大小に頼らない)
+    weird = dict(plain)
+    weird["order"] = [4, 2, 99, 4, "x", True, 1, 3]
+    assert core.parse_manifest(weird).order == [4, 1, 3]
+    weird["order"] = "x"
+    assert core.parse_manifest(weird).order == [1, 3, 4]
+    # fifo 節の検証
+    for bad in ("x", [], 5, None):
+        broken = dict(plain)
+        broken["fifo"] = bad
+        assert core.parse_manifest(broken).fifo is None
+    broken = dict(plain)
+    broken["fifo"] = {"active": 1, "next": "3", "sel_seq": -4, "pasted": "x"}
+    assert core.parse_manifest(broken).fifo == {"active": True, "next": None, "sel_seq": 0, "pasted": []}
+
+
+def test_next_after_rules():
+    frames = frames_of(make_session(5))
+    assert core.next_after([1, 2, 3], None, frames) == 1
+    assert core.next_after([1, 2, 3], 1, frames) == 2
+    assert core.next_after([1, 2, 3], 3, frames) is None            # 最後の次は無い
+    assert core.next_after([], None, frames) is None
+    # 最後に貼ったコマが除外されて order に無いとき: frames 上の位置で、それより後ろの最初のコマ
+    assert core.next_after([1, 3, 4, 5], 2, frames) == 3
+    assert core.next_after([1, 3], 5, frames) is None
+    assert core.next_after([1, 3], 77, frames) is None              # 知らない id は貼り直さない
+    # 並びは order に従う(frame_id の大小は使わない)
+    assert core.next_after([3, 1, 2], 3, frames) == 1 and core.next_after([3, 1, 2], 1, frames) == 2
+
+
+def test_cursor_sel_seq_wins_only_when_newer():
+    session = make_session(5)
+    cur = core.RaptureFifoCursor()
+    m = fifo_manifest(session, 1, 1)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 1 and cur.source() == "sel" and cur.sel_known == 1
+    cur.mark_pasted(cur.peek(), 1)                                   # 貼れた: 選択を採用済みに
+    # 付箋が進めた(sel_seq は同じまま next だけ変わった) → 付箋の next ではなく、並びの次
+    m = fifo_manifest(session, 3, 1)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 2 and cur.source() == "local"
+    # 付箋が 4 を選んだ(sel_seq が新しい) → 付箋の選択が勝つ
+    m = fifo_manifest(session, 4, 2)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 4 and cur.source() == "sel"
+    cur.mark_pasted(cur.peek(), 2)
+    m = fifo_manifest(session, 4, 2)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 5 and cur.source() == "local"      # 並びの次(4,5 と続けて貼れる)
+    cur.mark_pasted(cur.peek(), 2)
+    assert cur.peek() is None and cur.done                           # 全部貼った
+    # 全部貼った後に、付箋が 2 を選び直した → もう一度貼れ、その次は並びの次
+    m = fifo_manifest(session, 2, 3)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 2 and not cur.done
+    cur.mark_pasted(cur.peek(), 3)
+    m = fifo_manifest(session, 2, 3)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 3
+
+
+def test_cursor_selection_not_adopted_until_pasted_and_newer_selection_kept():
+    session = make_session(5)
+    cur = core.RaptureFifoCursor()
+    m = fifo_manifest(session, 3, 5)
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    # 送れなかった(貼れなかった)ので採用しない: 読み直しても同じ選択がまた勝つ
+    cur.update(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 3 and cur.sel_known == 5
+    # 貼っている間(3 を決めた時点の sel_seq=5)に、付箋が 2 を選び直した(sel_seq=6)→ 6 は次の Ctrl+V のために残る
+    m6 = fifo_manifest(session, 2, 6)
+    cur.update(m6.frames, m6.closed, m6.order, m6.fifo)
+    cur.mark_pasted(session_frame(m6, 3), 5)
+    assert cur.last_id == 3 and cur.peek().frame_id == 2 and cur.source() == "sel" and cur.sel_known == 6
+    # 付箋の選択が「次なし」(最後のコマの除外など)
+    m7 = fifo_manifest(session, None, 7)
+    cur.update(m7.frames, m7.closed, m7.order, m7.fifo)
+    assert cur.peek() is None and cur.done
+    # 選ばれたコマが除外されていたら、付箋の選択は使わず並びの次へ倒す
+    session.exclude(5)
+    m8 = fifo_manifest(session, 5, 8)
+    cur.update(m8.frames, m8.closed, m8.order, m8.fifo)
+    assert cur.source() == "local" and cur.peek().frame_id == 4
+
+
+def session_frame(manifest, frame_id):
+    return next(f for f in manifest.frames if f.frame_id == frame_id)
+
+
+def test_cursor_first_target_uses_fifo_next_then_order_start_and_rewind():
+    session = make_session(4)
+    # まだ何も貼っていない & 付箋がモード中(fifo.active): 付箋の next(sel_seq が 0 でも)
+    m = fifo_manifest(session, 3, 0)
+    cur = core.RaptureFifoCursor(m.frames, m.closed, m.order, m.fifo)
+    assert cur.peek().frame_id == 3 and cur.source() == "start"
+    # 先頭へ戻された直後は fifo.next ではなく並びの先頭
+    cur.rewind()
+    assert cur.peek().frame_id == 1
+    # 付箋が fifo を持たない(トレイから始めた・古い付箋)ときは並びの先頭
+    cur2 = core.RaptureFifoCursor(frames_of(session))
+    assert cur2.peek().frame_id == 1
+    # 並びを付箋が決めている(frame_id の大小に頼らない)
+    m2 = fifo_manifest(session, None, 0, order=[4, 2, 1, 3], active=False)
+    cur3 = core.RaptureFifoCursor(m2.frames, m2.closed, m2.order, m2.fifo)
+    assert cur3.peek().frame_id == 4
+    cur3.mark_pasted(cur3.peek())
+    assert cur3.peek().frame_id == 2
+    # 貼った後に最後のコマが除外されても、frames 上の位置で次へ進む
+    session.exclude(2)
+    m3 = core.parse_manifest(core.build_manifest(session, "traytools.rapture.1.2", "C:/x"))
+    cur4 = core.RaptureFifoCursor(m3.frames, m3.closed, m3.order)
+    cur4.mark_pasted(session_frame(m3, 1))
+    cur4.update(m3.frames, m3.closed, m3.order)
+    assert cur4.peek().frame_id == 3
+
+
+def test_new_config_keys():
+    assert core.DEFAULT_CONFIG["done_ctrl_v"] == "swallow" and core.DEFAULT_CONFIG["frame_px"] == 4
+    assert core.DEFAULT_CONFIG["min_opacity_in_mode"] == 0.6
+    assert core.load_config({"done_ctrl_v": "pass"})["done_ctrl_v"] == "pass"
+    assert core.load_config({"done_ctrl_v": "x"})["done_ctrl_v"] == "swallow"
+    for ok in (0, 8):
+        assert core.load_config({"frame_px": ok})["frame_px"] == ok
+    for bad in (-1, 9, True, "4", 1.5):
+        assert core.load_config({"frame_px": bad})["frame_px"] == 4, bad
+    assert core.load_config({"min_opacity_in_mode": 1})["min_opacity_in_mode"] == 1.0
+    assert core.load_config({"min_opacity_in_mode": 0.2})["min_opacity_in_mode"] == 0.2
+    for bad in (0.1, 1.1, True, "x"):
+        assert core.load_config({"min_opacity_in_mode": bad})["min_opacity_in_mode"] == 0.6, bad
+    # settings.json からの読み出し(無い・壊れているときは既定)
+    p = TMP / "s.json"
+    p.write_text(json.dumps({"rapture_fifo": {"frame_px": 2}}), encoding="utf-8")
+    assert core.read_config(p)["frame_px"] == 2
+    assert core.read_config(TMP / "nope.json") == core.DEFAULT_CONFIG
+    p.write_text("{bad", encoding="utf-8")
+    assert core.read_config(p) == core.DEFAULT_CONFIG
 
 
 def test_can_paste_state_only_does_not_touch_files():

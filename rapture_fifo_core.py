@@ -6,10 +6,12 @@
 #   load_config        … settings.json の "rapture_fifo" 節の読み出し(型・範囲違いは既定へ戻す)
 #   マニフェスト       … 付箋が書き(唯一の書き手)、本体が読むだけの一覧ファイル
 #                         %LOCALAPPDATA%\traytools\rapture_sessions\<セッションID>.json
-#   RaptureFifoCursor  … 「次に貼るコマ」を指す位置。除外・あとから足されたコマ・見つからない
-#                         コマに追従する(貼る順は撮った順)
+#   RaptureFifoCursor  … 本体が持つ「最後に貼ったコマ」と、付箋の選択(sel_seq)を読んで
+#                         「次に貼るコマ」を決める。**付箋の表示が正本**(段階B)。本体は独自の
+#                         位置(pos_id)を持たず、マニフェストの fifo.next / sel_seq / order を読む
 #
-# 仕様は docs/specs/rapture_sequence_spec.md の第3段階(§3.3 マニフェスト・§4 Rapture FIFO)。
+# 仕様は docs/specs/rapture_sequence_spec.md の第3段階(§3.3 マニフェスト・§4 Rapture FIFO)と
+# docs/specs/rapture_fifo_mode_spec.md(付箋が正本の FIFO)。
 import json
 import os
 import re
@@ -35,8 +37,15 @@ DEFAULT_CONFIG = {
     "log_enabled": True,
     # 貼り付けの300ms・1500ms後に前面窓・クリップボードの様子を diag 行で残す(壊れ画像の切り分け用)。
     "diag": True,
+    # 全部貼った後の Ctrl+V: "swallow"=握り潰して何も貼らない(既定。クリップボードが私たちの載せたままのとき) /
+    # "pass"=現行どおり通す(最後の画像がもう一度貼られる)
+    "done_ctrl_v": "swallow",
+    # モード中の付箋の外周の色枠の太さ(論理px。0〜8。0 で枠なし)と、モード中の不透明度の下限。
+    "frame_px": 4,
+    "min_opacity_in_mode": 0.6,
 }
 
+DONE_CTRL_V_CHOICES = ("swallow", "pass")
 PASTE_AS_CHOICES = ("image", "image_and_file", "path")
 START_FROM_CHOICES = ("first", "current")
 
@@ -76,7 +85,25 @@ def load_config(section) -> dict:
         cfg["log_enabled"] = raw["log_enabled"]
     if isinstance(raw.get("diag"), bool):
         cfg["diag"] = raw["diag"]
+    if raw.get("done_ctrl_v") in DONE_CTRL_V_CHOICES:
+        cfg["done_ctrl_v"] = raw["done_ctrl_v"]
+    frame_px = raw.get("frame_px")
+    if not isinstance(frame_px, bool) and isinstance(frame_px, int) and 0 <= frame_px <= 8:
+        cfg["frame_px"] = frame_px
+    min_op = raw.get("min_opacity_in_mode")
+    if not isinstance(min_op, bool) and isinstance(min_op, (int, float)) and 0.2 <= float(min_op) <= 1.0:
+        cfg["min_opacity_in_mode"] = float(min_op)
     return cfg
+
+
+def read_config(settings_path) -> dict:
+    """settings.json のパスから "rapture_fifo" 節を読んで検証済みの設定にする。読めなければ既定。"""
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        data = {}
+    return load_config(data.get("rapture_fifo") if isinstance(data, dict) else None)
 
 
 # ---------------------------------------------------------------
@@ -111,9 +138,20 @@ def manifest_path_for(session_id: str, base=None) -> Path:
     return Path(base or manifest_dir()) / f"{_safe_name(session_id)}.json"
 
 
-def build_manifest(session, pipe_name, save_folder="", closed=False, now=None) -> dict:
-    """RaptureSession(frames を持つもの)からマニフェストの dict を作る。除外したコマも残す(excluded=True)。"""
+def build_fifo_section(active: bool, next_id, sel_seq: int, pasted=()) -> dict:
+    """マニフェストの "fifo" 節。付箋がモード中のときだけ書く(本体は next / sel_seq を読む)。"""
     return {
+        "active": bool(active),
+        "next": next_id if isinstance(next_id, int) and not isinstance(next_id, bool) else None,
+        "sel_seq": int(sel_seq),
+        "pasted": sorted(int(i) for i in pasted),
+    }
+
+
+def build_manifest(session, pipe_name, save_folder="", closed=False, now=None, fifo=None) -> dict:
+    """RaptureSession(frames を持つもの)からマニフェストの dict を作る。除外したコマも残す(excluded=True)。
+    order は貼る順(有効なコマの id)。fifo は付箋がモード中のときの build_fifo_section の結果。"""
+    data = {
         "version": MANIFEST_VERSION,
         "session_id": session_id_for(session.stem, pipe_name),
         "stem": str(session.stem),
@@ -133,7 +171,11 @@ def build_manifest(session, pipe_name, save_folder="", closed=False, now=None) -
             }
             for f in session.frames
         ],
+        "order": [int(f.frame_id) for f in session.frames if not f.excluded],
     }
+    if fifo is not None:
+        data["fifo"] = fifo
+    return data
 
 
 def write_manifest_atomic(path, data: dict) -> None:
@@ -172,6 +214,8 @@ class Manifest:
     closed: bool
     updated_at: float
     frames: list = field(default_factory=list)
+    order: list = field(default_factory=list)   # 貼る順(有効なコマの id)。マニフェストに無ければ id 順
+    fifo: "dict | None" = None                  # {"active","next","sel_seq","pasted"}。付箋がモード中のときだけ
 
 
 def is_image_path(path) -> bool:
@@ -210,6 +254,21 @@ def parse_manifest(data) -> "Manifest | None":
             height=_int(item.get("h"), 0),
         ))
     frames.sort(key=lambda f: f.frame_id)
+    live = [f.frame_id for f in frames if not f.excluded]
+    order = live
+    order_raw = data.get("order")
+    if isinstance(order_raw, list):
+        # 付箋が並びを持っているときは、その並びに従う(frame_id の大小に頼らない)。
+        # 無いコマ・除外済みのコマ・重複は落とす。
+        liveset = set(live)
+        picked, seen_ids = [], set()
+        for i in order_raw:
+            i = _int(i)
+            if i is not None and i in liveset and i not in seen_ids:
+                seen_ids.add(i)
+                picked.append(i)
+        order = picked
+    fifo = _parse_fifo(data.get("fifo"))
     updated = data.get("updated_at")
     return Manifest(
         session_id=str(data.get("session_id") or ""),
@@ -218,7 +277,25 @@ def parse_manifest(data) -> "Manifest | None":
         closed=bool(data.get("closed")),
         updated_at=float(updated) if isinstance(updated, (int, float)) and not isinstance(updated, bool) else 0.0,
         frames=frames,
+        order=order,
+        fifo=fifo,
     )
+
+
+def _parse_fifo(raw):
+    """マニフェストの "fifo" 節を検証して dict にする。形が違えば None(付箋がモード中でない扱い)。"""
+    if not isinstance(raw, dict):
+        return None
+    sel_seq = _int(raw.get("sel_seq"), 0)
+    if sel_seq < 0:
+        sel_seq = 0
+    pasted = [i for i in (raw.get("pasted") or []) if _int(i) is not None] if isinstance(raw.get("pasted"), list) else []
+    return {
+        "active": bool(raw.get("active")),
+        "next": _int(raw.get("next")),
+        "sel_seq": sel_seq,
+        "pasted": pasted,
+    }
 
 
 def read_manifest(path) -> "Manifest | None":
@@ -295,59 +372,128 @@ def stem_time_label(stem: str) -> str:
 
 
 # ---------------------------------------------------------------
-# 位置(カーソル)
+# 貼る対象の決め方(付箋の表示が正本。本体は独自の位置を持たない)
 # ---------------------------------------------------------------
+def next_after(order, last_id, frames=()):
+    """貼る順 order(frame_id のリスト)の中で、last_id の次のコマ id。無ければ None。
+
+    last_id が None(まだ何も貼っていない)なら先頭。last_id が order に無い(除外された)ときは、
+    frames(撮った順の FrameInfo)の上での位置より後ろにある、order の最初のコマ。
+    frame_id の大小は使わない(将来、付箋が order を並べ替えても本体は変えなくてよい)。"""
+    order = list(order)
+    if not order:
+        return None
+    if last_id is None:
+        return order[0]
+    if last_id in order:
+        index = order.index(last_id)
+        return order[index + 1] if index + 1 < len(order) else None
+    pos = {f.frame_id: i for i, f in enumerate(frames)}
+    if last_id not in pos:
+        return None
+    last_pos = pos[last_id]
+    for fid in order:
+        if pos.get(fid, -1) > last_pos:
+            return fid
+    return None
+
+
 class RaptureFifoCursor:
-    """「次に貼るコマ」を指す位置。撮った順(frame_id の昇順)に進む。
+    """本体が持つ「最後に貼ったコマ」と、付箋の選択(マニフェストの fifo.sel_seq)の読み取り。
 
-    位置は frame_id で持つ(pos_id: これ以上のコマが貼る候補)。コマの一覧は貼る途中で
-    あとから変わる(撮り足す・除外・除外の取り消し)ので、添字ではなく id で持つと追従できる。
-    除外したコマは候補から外れ、除外を取り消して戻ってきたコマは、位置より前なら貼らない
-    (既に通り過ぎている)。can_paste に使う has_next はメモリだけで答え、ファイルを触らない
-    (キーボードフックのスレッドから呼ばれるため)。"""
+    **次に貼るコマの決め方**(Ctrl+V のたびにマニフェストを読み直して update する):
+      - 付箋の sel_seq が、本体が採用済みの値(sel_seen)より新しければ、付箋が選んだコマ(fifo.next)。
+      - そうでなければ「最後に貼ったコマの、並び(order)の次」。まだ何も貼っていなければ fifo.next、
+        無ければ並びの先頭。
+    付箋の選択は、貼れた(または飛ばした)ときに採用済みにする(送れなかったときは次の Ctrl+V でも
+    同じ選択を使う)。has_next / peek はメモリだけで答え、ファイルを触らない。"""
 
-    def __init__(self, frames=(), closed=False, start_id=None):
-        self.frames = list(frames)
+    def __init__(self, frames=(), closed=False, order=None, fifo=None):
+        self.frames = []
         self.closed = bool(closed)
-        self.pos_id = 0 if start_id is None else int(start_id)
+        self.order = []
+        self.fifo = None
         self.pasted = set()    # 貼ったコマの id(帯の「貼った分の印」)
         self.missing = set()   # 見つからなくて飛ばしたコマの id
+        self.last_id = None    # 最後に貼った(または飛ばした)コマ
+        self.sel_seen = 0      # 採用済みの付箋の sel_seq
+        self.rewound = False   # 先頭へ戻された直後(fifo.next ではなく先頭から)
+        self._sel = None       # (sel_seq, next) まだ貼って確定していない付箋の選択
+        self.update(frames, closed, order, fifo)
 
     # --- 一覧 ---
     def active(self) -> list:
         return [f for f in self.frames if not f.excluded]
 
-    def update(self, frames, closed=None) -> None:
-        """マニフェストを読み直した結果を反映する。位置・貼った印は保つ(除外されたコマの印は消える)。"""
+    def update(self, frames, closed=None, order=None, fifo=None) -> None:
+        """マニフェストを読み直した結果を反映する。貼った印・最後に貼ったコマは保つ(除外されたコマの印は消える)。"""
         self.frames = list(frames)
         if closed is not None:
             self.closed = bool(closed)
-        live = {f.frame_id for f in self.active()}
-        self.pasted &= live
-        self.missing &= live
+        live = [f.frame_id for f in self.frames if not f.excluded]
+        self.order = list(order) if order is not None else live
+        self.fifo = fifo if isinstance(fifo, dict) else None
+        liveset = set(live)
+        self.pasted &= liveset
+        self.missing &= liveset
+        if self.fifo is not None and self.fifo.get("sel_seq", 0) > self.sel_seen:
+            self._sel = (self.fifo["sel_seq"], self.fifo.get("next"))
+        else:
+            self._sel = None
 
     # --- 参照 ---
+    def source(self) -> str:
+        """次の決め方の理由: "sel"=付箋の選択 / "local"=最後に貼ったコマの並びの次 / "start"=まだ何も貼っていない開始位置。"""
+        if self._sel is not None and (self._sel[1] is None or self._sel[1] in self.order):
+            return "sel"
+        return "start" if self.last_id is None else "local"
+
+    def next_id(self):
+        if self._sel is not None:
+            nid = self._sel[1]
+            if nid is None:
+                return None            # 付箋が「次なし」を選んだ(最後のコマの除外など)
+            if nid in self.order:
+                return nid
+        if self.last_id is None:
+            if not self.rewound and self.fifo is not None and self.fifo.get("active"):
+                nid = self.fifo.get("next")
+                return nid if nid in self.order else None
+            return self.order[0] if self.order else None
+        return next_after(self.order, self.last_id, self.frames)
+
     def peek(self):
         """次に貼るコマ。無ければ None。"""
-        for frame in self.frames:
-            if not frame.excluded and frame.frame_id >= self.pos_id:
-                return frame
-        return None
+        nid = self.next_id()
+        if nid is None:
+            return None
+        return next((f for f in self.frames if f.frame_id == nid and not f.excluded), None)
 
     def has_next(self) -> bool:
         return self.peek() is not None
 
     @property
+    def sel_known(self) -> int:
+        """付箋の sel_seq のうち、本体が読んだ最新の値(通知の based_on_sel_seq)。"""
+        return max(self.sel_seen, self._sel[0] if self._sel is not None else 0)
+
+    @property
     def total(self) -> int:
-        return len(self.active())
+        return len(self.order)
 
     @property
     def pasted_count(self) -> int:
         return len(self.pasted)
 
+    def position(self) -> int:
+        """次のコマの並びの中の位置(1始まり)。次が無ければ 0。"""
+        nid = self.next_id()
+        return self.order.index(nid) + 1 if nid is not None and nid in self.order else 0
+
     @property
     def remaining(self) -> int:
-        return sum(1 for f in self.active() if f.frame_id >= self.pos_id)
+        pos = self.position()
+        return self.total - pos + 1 if pos else 0
 
     @property
     def done(self) -> bool:
@@ -359,48 +505,76 @@ class RaptureFifoCursor:
         return bool(auto_finish) and self.closed and self.done
 
     # --- 操作 ---
-    def mark_pasted(self, frame) -> None:
+    def _commit_sel(self, upto=None) -> None:
+        """付箋の選択を採用済みにする。upto があれば、その sel_seq まで(貼っている間にもっと新しい選択が
+        読まれていたら、それは次の Ctrl+V のために残す)。"""
+        if self._sel is None:
+            if upto is not None:
+                self.sel_seen = max(self.sel_seen, upto)
+            return
+        limit = self._sel[0] if upto is None else upto
+        self.sel_seen = max(self.sel_seen, limit)
+        if self._sel[0] <= limit:
+            self._sel = None
+
+    def mark_pasted(self, frame, sel_upto=None) -> None:
         self.pasted.add(frame.frame_id)
         self.missing.discard(frame.frame_id)
-        self.pos_id = frame.frame_id + 1
+        self.last_id = frame.frame_id
+        self.rewound = False
+        self._commit_sel(sel_upto)
 
-    def mark_missing(self, frame) -> None:
+    def mark_missing(self, frame, sel_upto=None) -> None:
         """ファイルが見つからないコマを飛ばす(貼った印は付けない)。"""
         self.missing.add(frame.frame_id)
-        self.pos_id = frame.frame_id + 1
+        self.last_id = frame.frame_id
+        self.rewound = False
+        self._commit_sel(sel_upto)
 
     def skip(self) -> bool:
-        """貼らずに1つ飛ばす。飛ばせたら True。"""
+        """貼らずに1つ飛ばす(トレイ・ホットキーから。段階 C で付箋への依頼に置き換わる)。飛ばせたら True。"""
         frame = self.peek()
         if frame is None:
             return False
-        self.pos_id = frame.frame_id + 1
+        self.last_id = frame.frame_id
+        self.rewound = False
+        self._commit_sel()
         return True
 
     def rewind(self) -> None:
         """先頭へ戻す(貼った印も消す)。"""
-        self.pos_id = 0
+        self.last_id = None
+        self.rewound = True
         self.pasted.clear()
         self.missing.clear()
+        self._commit_sel()
 
-    def seek(self, frame_id) -> bool:
-        """「次はここから貼る」。有効なコマでなければ False。その位置以降の貼った印は消える。"""
-        target = next((f for f in self.active() if f.frame_id == frame_id), None)
-        if target is None:
+    def start_at(self, frame_id) -> bool:
+        """古い付箋(マニフェストに fifo 節が無い)から「このコマから」と言われたとき用。
+        有効なコマでなければ False。"""
+        if frame_id not in self.order:
             return False
-        self.pos_id = target.frame_id
-        self.pasted = {i for i in self.pasted if i < target.frame_id}
-        self.missing = {i for i in self.missing if i < target.frame_id}
+        index = self.order.index(frame_id)
+        self.last_id = self.order[index - 1] if index > 0 else None
+        self.rewound = True   # last が無いときは並びの先頭 = 指定のコマ(index==0 のとき)
+        if index > 0:
+            self.rewound = False
         return True
 
     # --- 表示 ---
-    def progress_payload(self, session_id: str) -> dict:
-        """付箋へ送る「貼った分の印」。"""
+    def progress_payload(self, session_id: str, skipped=()) -> dict:
+        """付箋へ送る「貼った」通知(§2.4)。next は本体が手元の計算で「次に貼るつもりのコマ」。
+        based_on_sel_seq: この next を決めたとき本体が読んでいた付箋の sel_seq。付箋の sel_seq が
+        同じときだけ、付箋は表示を next へ進める(貼っている間に選び直されたら動かさない)。"""
         nxt = self.peek()
         return {
             "session_id": session_id,
+            "mode": True,
+            "last": self.last_id,
             "pasted": sorted(self.pasted),
+            "skipped": [int(i) for i in skipped],
             "next": nxt.frame_id if nxt is not None else None,
+            "based_on_sel_seq": self.sel_known,
         }
 
     def status_text(self, target_label: str = "") -> str:
@@ -413,7 +587,7 @@ class RaptureFifoCursor:
             if self.closed:
                 return f"{head}　全部貼付け済"
             return f"{head}　次の1枚を撮ると続けて貼れます"
-        return f"{head}　次は {_circled(self.pasted_count + 1)} -{nxt.number:03d}"
+        return f"{head}　次は {_circled(self.position())} -{nxt.number:03d}"
 
 
 _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
@@ -422,3 +596,6 @@ _CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 def _circled(n: int) -> str:
     """1〜20 は ①〜⑳。それ以上は (21) の形(clipboard_history.circled と同じ見た目)。"""
     return _CIRCLED[n - 1] if 1 <= n <= len(_CIRCLED) else f"({n})"
+
+
+circled = _circled

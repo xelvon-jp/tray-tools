@@ -105,8 +105,8 @@ DEFAULT_SETTINGS = {
     # 黙って既定に戻る(rapture_fifo_core.load_config)。
     #   paste_as … 貼る形。"image"=画像(既定) / "image_and_file"=画像+ファイル(CF_HDROP も載せる) /
     #     "path"=ファイルのパスの文字列
-    #   start_from … 付箋のメニューから始めたときの開始位置。"first"=先頭から(既定) / "current"=付箋で見ているコマから
-    #     (帯の「ここから順に貼る」は常にそのコマから)
+    #   start_from … 付箋の「FIFO 貼り付けモードを開始」で始めたときの最初の「次」。"first"=先頭へ表示を移す(既定) /
+    #     "current"=付箋で見ているコマから
     #   auto_finish … 付箋が閉じていて全部貼り終えたら自動でオフにする(付箋が開いている間は終えない。撮れば続く)
     #   session_keep_days … 連番の一覧(%LOCALAPPDATA%\traytools\rapture_sessions)を残す日数(1〜365)。
     #     一覧は索引だけなので、消しても画像は失われない
@@ -118,6 +118,10 @@ DEFAULT_SETTINGS = {
     #     クリップボードを掴んでいる間に貼り先が読んで取りこぼすのを避ける。0 で待たない(従来)
     #   log_enabled … 診断ログ rapture_fifo.log(アプリのフォルダ。256KB で世代退避)を書く
     #   diag … 貼り付けの300ms・1500ms後に前面窓・クリップボードの様子を diag 行で残す(壊れ画像の切り分け用。log_enabled が前提)
+    #   done_ctrl_v … 全部貼った後の Ctrl+V。"swallow"=何も貼らない(既定。クリップボードが私たちの載せたままのとき。別の物を
+    #     コピーしていれば普通に貼れる) / "pass"=通す(最後の画像がもう一度貼られる)
+    #   frame_px … FIFO 貼り付けモード中の付箋の外周の色枠の太さ(論理px。0〜8。0 で枠なし。表示だけで保存・コピーには入らない)
+    #   min_opacity_in_mode … モード中の付箋の不透明度の下限(0.2〜1.0。色枠を見失わないため。ホイールでもこれより下げられない)
     "rapture_fifo": {
         "paste_as": "image",
         "start_from": "first",
@@ -128,6 +132,9 @@ DEFAULT_SETTINGS = {
         "clip_settle_ms": 150,
         "log_enabled": True,
         "diag": True,
+        "done_ctrl_v": "swallow",
+        "frame_px": 4,
+        "min_opacity_in_mode": 0.6,
     },
     # 出力デバイスの登録。並び順がそのまま切り替え(audio_toggle)の巡回順になる。
     # 各要素は {label, id, icon, color, match_name}。icon は headphone / speaker /

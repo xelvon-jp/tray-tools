@@ -76,6 +76,7 @@ from PySide6.QtWidgets import QApplication
 
 import settings as settings_module
 import capture_grab
+import pipe_sender
 import rapture_timing
 from capture_window import CaptureWindow
 from toast import show_toast
@@ -251,6 +252,16 @@ def send(pipe_name: str, command: str, args=None) -> None:
         pipe.write((payload + "\n").encode("utf-8"))
 
 
+def post(pipe_name: str, command: str, args=None, coalesce_key=None) -> None:
+    """send() の非同期版。キューに積んですぐ戻る(呼び出しスレッドを待たせない)。
+
+    本体のメインスレッドから付箋へ書くときはこちらを使う。同期の send() は、付箋の GUI が
+    同時に本体へ書いていると互いに読み手になれず双方が止まる(pipe_sender.py 冒頭の説明)。
+    届いたかどうかは分からない(付箋が居なければ黙って捨てる)。"""
+    payload = json.dumps({"command": command, "args": args or []}, ensure_ascii=False)
+    pipe_sender.post(pipe_name, payload, coalesce_key)
+
+
 def _send_with_retry(pipe_name: str, command: str, args=None) -> None:
     try:
         send(pipe_name, command, args)
@@ -278,13 +289,13 @@ def send_to_latest(command: str, args=None):
     まだ待ち受けが立っておらず1つ前の付箋が選ばれうる。付箋が1枚のときは
     「付箋がありません」になるだけで実害が無く、2枚以上並べる使い方では
     撮る前に付箋を見るぶんの間が空くため、待ち合わせは入れていない。"""
-    for name in list_sticky_pipes():
-        try:
-            _send_with_retry(name, command, args)
-            return name
-        except FileNotFoundError:
-            continue  # 一覧を取った直後に閉じられた付箋。次に新しいものへ回す
-    return None
+    # 書き込みは pipe_sender のワーカーが行う(本体のメインスレッドを付箋の読み取り待ちで
+    # 止めない)。宛先の存在はパイプ一覧で確かめる。一覧に出ていれば生きているプロセス。
+    names = list_sticky_pipes()
+    if not names:
+        return None
+    post(names[0], command, args)
+    return names[0]
 
 
 # ---------------------------------------------------------------

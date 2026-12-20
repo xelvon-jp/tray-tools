@@ -10,34 +10,32 @@
 # 付箋から本体を勝手に起こすのは不意打ちなので、居なければ False を返して終わる。
 import json
 import os
-import time
+import pipe_sender
 
 PIPE_DIR = "\\\\.\\pipe"
 # 本体の待ち受け(main.SINGLE_INSTANCE_KEY)。capture_process.MAIN_PIPE_NAME と同じ値。
 MAIN_PIPE_NAME = "traytools.single-instance"
-BUSY_RETRY_SECONDS = 0.05
-
-
-def _write(pipe_name: str, command: str, args) -> None:
-    payload = json.dumps({"command": command, "args": [str(a) for a in (args or [])]},
-                         ensure_ascii=False)
-    with open(f"{PIPE_DIR}\\{pipe_name}", "wb") as pipe:
-        pipe.write((payload + "\n").encode("utf-8"))
 
 
 def send_to_main(command: str, args=None) -> bool:
-    """本体へコマンドを1つ送る。送れたら True。本体が居ない・取り込み中のまま届かないときは False。
-    応答は読まない(一方通行)。例外は投げない。"""
-    for attempt in range(2):
-        try:
-            _write(MAIN_PIPE_NAME, command, args)
-            return True
-        except FileNotFoundError:
-            return False  # 本体が動いていない
-        except OSError:
-            if attempt == 0:
-                time.sleep(BUSY_RETRY_SECONDS)  # 取り込み中。1度だけ出し直す
-    return False
+    """本体へコマンドを1つ送る予約をして、すぐ戻る(GUI スレッドを待たせない)。
+
+    戻り値は「本体が居て、送りに出せたか」。居なければ False。実際の書き込みは
+    pipe_sender のワーカーが行う(本体が付箋へ同時に書いていても詰まらない)。
+    応答は読まない(一方通行)。例外は投げない。
+    進捗の再読込(rapture_fifo の refresh)は最新だけ送れば足りるので、溜まったら古いものを捨てる。"""
+    if not main_is_running():
+        return False
+    try:
+        key = None
+        if command == "rapture_fifo" and args and str(args[0]) == "refresh":
+            key = ("refresh", tuple(str(a) for a in args[1:]))
+        payload = json.dumps({"command": command, "args": [str(a) for a in (args or [])]},
+                             ensure_ascii=False)
+        pipe_sender.post(MAIN_PIPE_NAME, payload, key)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def main_is_running() -> bool:

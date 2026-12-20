@@ -366,10 +366,18 @@ class RaptureFifoController(QObject):
             gen = self._gen
         self._after_one(gen)
 
-    def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip) -> None:
+    def _finish_deferred(self, gen, frame, t0, t_loaded, t_clip, serial=None) -> None:
         """クリップボードへ載せて clip_settle_ms 待った後: Ctrl+V を送って貼った印を付ける。"""
         if gen != self._gen:
             return   # 待っている間に止められた・位置を動かされた(待ちは破棄済み)
+        if serial is not None and serial != self._put_serial:
+            # 待っている間に、同じコマ(まだ貼った印が付いていないので peek が同じ)を載せ直す
+            # 貼り付けが重なって走った。本体のメインスレッドが長く止まった後などに、溜まった
+            # 待ちが一斉に解けると、同じコマを何度も貼ってしまう。最後に載せた1回だけが送る。
+            # 古い待ちは貼らずに終える(順番待ちはそのまま次へ進める)。
+            self._log("deferred_superseded", no=frame.number)
+            self._end_one(gen, True)
+            return
         ok = False
         try:
             ok = self._send_and_mark(frame, t0, t_loaded, t_clip) is not False
@@ -440,7 +448,8 @@ class RaptureFifoController(QObject):
         if settle > 0 and gen is not None:
             # 載せた直後は別のプロセス(クリップボード履歴など)が掴んでいることがある。
             # 画面を止めずに待ってから送る(止めると貼り先が私たちから読めなくなる)。
-            self._later(settle, lambda: self._finish_deferred(gen, frame, t0, t_loaded, t_clip))
+            serial = self._put_serial
+            self._later(settle, lambda: self._finish_deferred(gen, frame, t0, t_loaded, t_clip, serial))
             return _DEFERRED
         return self._send_and_mark(frame, t0, t_loaded, t_clip)
 
@@ -548,9 +557,16 @@ class RaptureFifoController(QObject):
                 self._send_to_sticky(self.manifest.pipe, command, args)
             else:
                 import capture_process
-                capture_process.send(self.manifest.pipe, command, args)
-        except Exception:  # noqa: BLE001  付箋が居ない・取り込み中。印が出ないだけ
-            pass
+                # 非同期: 付箋が同時に本体へ書いていても本体のメインスレッドを止めない
+                # (同期 send は互いの読み取りを待ち合うデッドロックを起こした)。
+                # 同種の通知(progress等)は最新だけで足りるので、溜まったら古いものを捨てる。
+                capture_process.post(self.manifest.pipe, command, args,
+                                     coalesce_key=(self.manifest.pipe, command))
+        except Exception as e:  # noqa: BLE001  付箋が居ない・壊れた。印が出ないだけ(貼る位置は進める)
+            try:
+                self._log("to_sticky_failed", command=command, error=type(e).__name__)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _ensure_chip(self) -> None:
         if self.chip is None:
@@ -583,7 +599,7 @@ class RaptureFifoController(QObject):
                         self._send_to_sticky(pipe, "fifo_ended", [])
                     else:
                         import capture_process
-                        capture_process.send(pipe, "fifo_ended", [])
+                        capture_process.post(pipe, "fifo_ended", [])
                 except Exception:  # noqa: BLE001
                     continue
         except Exception:  # noqa: BLE001

@@ -17,6 +17,11 @@
 #   $env:PYTHONUTF8 = 1
 #   & $py R:\claude\tray-tools\tests\gui\fifo_paste_gui.py --intervals 100,300,700 --repeats 3 --probe-clipboard
 #   & $py R:\claude\tray-tools-gui\tests\gui\fifo_paste_gui.py --intervals 300 --repeats 1 --count 9 --label settle150
+# 30枚×揺らぎ(実機に近い。1ケースずつ結果を見る):
+#   & $py ...\fifo_paste_gui.py --count 30 --jitter-ms 600,1000 --repeats 1 --seed 1 --label run1
+# 壊れた画像(赤×の枠)の判定: 貼られた各図形を CopyPicture で画面表示どおりのビットマップにして、期待画像(縮小)との
+#   平均絶対差を見る。正常は 2〜4、別の絵(赤×の枠など)は 100 超(BROKEN_DIFF=15 で判定)。幅・高さの不一致も壊れ扱い。
+#   壊れた図形の描画は out\shots_*\ に保存する。--no-render-check で省略。
 # 出力: 表(標準出力)と JSON(--out。既定は tests\gui\out\fifo_gui_<日時>.json)。
 import argparse
 import ctypes
@@ -45,13 +50,14 @@ winmm = ctypes.WinDLL("winmm")
 MAIN_PIPE = r"\\.\pipe\traytools.single-instance"
 DEFAULT_MAIN_LOG = r"R:\claude\tray-tools\rapture_fifo.log"
 SHEET_NAME = "FIFOGUI_TEST"
-FRAMES = 9
-IMG_H = 160
+FRAMES = 9            # 試験セッションの枚数(--count で上書き。最大 MAX_FRAMES)
+MAX_FRAMES = 30
+IMG_H = 777           # 実機のセッション(691x777 RGBA)に合わせる
 
 
 def img_width(k: int) -> int:
-    """k 枚目(1始まり)の画像の幅(px)。枚ごとに違う=貼られた図形の幅で何枚目か分かる。"""
-    return 200 + 30 * k
+    """k 枚目(1始まり)の画像の幅(px)。691 を中心に 1px ずつ違う=貼られた図形の幅で何枚目か分かる。"""
+    return 676 + k
 
 
 # ---------------------------------------------------------------- Win32
@@ -365,23 +371,44 @@ def last_fifo_state(log_path) -> str:
 
 
 # ---------------------------------------------------------------- 試験用セッション
-def make_session(tmp: Path):
+def make_image(k: int, w: int):
+    """写真っぽい 691x777 RGBA。低周波の色むら+ごく弱い粒状ノイズ(PNG で 100〜160KB 程度)+枚ごとの番号。"""
+    import numpy as np
     from PIL import Image, ImageDraw, ImageFont
-    tmp.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(k)
+    low = rng.normal(0, 1, (IMG_H // 64 + 2, w // 64 + 2, 3))
+    base = Image.fromarray((low * 10 + 128).clip(0, 255).astype("uint8")).resize((w, IMG_H), Image.BICUBIC)
+    a = np.asarray(base).astype(np.float32) + rng.normal(0, 0.1, (IMG_H, w, 3))
+    img = Image.fromarray(a.round().clip(0, 255).astype("uint8")).convert("RGBA")
     try:
-        font = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 110)
+        font = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 300)
     except OSError:
         font = ImageFont.load_default()
+    ImageDraw.Draw(img).text((w // 2, IMG_H // 2), str(k), fill=(255, 255, 255, 255), font=font, anchor="mm",
+                             stroke_width=8, stroke_fill=(0, 0, 0, 255))
+    return img
+
+
+EXP_THUMBS = {}   # k -> 期待する画像の縮小(壊れた枠の判定用)
+BROKEN_DIFF = 15.0   # 期待画像との平均絶対差(0〜255)がこれ以上なら「壊れ」。正常は 2 前後、赤×の枠は 100 超(実測)
+
+
+def thumb(im):
+    from PIL import Image
+    import numpy as np
+    return np.asarray(im.convert("RGB").resize((48, 54), Image.BILINEAR)).astype(float)
+
+
+def make_session(tmp: Path):
+    tmp.mkdir(parents=True, exist_ok=True)
     stem = datetime.now().strftime("guitest_%Y%m%d_%H%M%S")
     frames = []
     for k in range(1, FRAMES + 1):
         w = img_width(k)
-        img = Image.new("RGB", (w, IMG_H), ((k * 53) % 200 + 40, (k * 97) % 200 + 40, (k * 31) % 200 + 40))
-        d = ImageDraw.Draw(img)
-        d.rectangle([2, 2, w - 3, IMG_H - 3], outline=(255, 255, 255), width=4)
-        d.text((w // 2, IMG_H // 2), str(k), fill=(255, 255, 255), font=font, anchor="mm")
         path = tmp / f"{stem}-{k:03d}.png"
-        img.save(path)
+        im = make_image(k, w)
+        im.save(path)
+        EXP_THUMBS[k] = thumb(im)
         frames.append({"id": k, "number": k, "path": str(path), "w": w, "h": IMG_H,
                        "captured_at": time.time(), "excluded": False})
     sid = f"{stem}.0.0"
@@ -452,6 +479,35 @@ class ExcelRig:
             return [float(self.ws.Shapes.Item(i).Width) for i in range(1, self.ws.Shapes.Count + 1)]
         return com_retry(go)
 
+    def shapes_info(self) -> list:
+        """各図形の (名前, 種類, 幅pt, 高さpt, 左上のセル行)。壊れた画像の判定に使う。"""
+        def go():
+            out = []
+            for i in range(1, self.ws.Shapes.Count + 1):
+                sh = self.ws.Shapes.Item(i)
+                try:
+                    row = int(sh.TopLeftCell.Row)
+                except Exception:   # noqa: BLE001
+                    row = -1
+                out.append({"name": str(sh.Name), "type": int(sh.Type), "w": float(sh.Width),
+                            "h": float(sh.Height), "row": row})
+            return out
+        return com_retry(go)
+
+    def render_shape(self, i: int):
+        """i 番目(1始まり)の図形を画面表示どおりのビットマップにして返す(クリップボード経由。Excel の見た目そのもの)。"""
+        from PIL import ImageGrab
+
+        def go():
+            self.ws.Shapes.Item(i).CopyPicture(1, 2)   # xlScreen, xlBitmap
+        com_retry(go)
+        for _ in range(10):
+            time.sleep(0.15)
+            im = ImageGrab.grabclipboard()
+            if im is not None and hasattr(im, "convert"):
+                return im
+        return None
+
     def cleanup(self):
         try:
             if self.ws is not None:
@@ -469,10 +525,7 @@ class ExcelRig:
             print(f"[後片付け] Excel: {e}", file=sys.stderr)
 
 
-def decode_widths(widths: list) -> list:
-    """図形の幅(pt)から、貼られた画像の番号(1..9)を判別する。幅の倍率(0.75 など)は最も合うものを使う。"""
-    if not widths:
-        return []
+def best_scale(widths: list) -> float:
     best = None
     for scale in (0.75, 1.0, 0.5, 1.5, 2.0):
         err = 0.0
@@ -480,7 +533,14 @@ def decode_widths(widths: list) -> list:
             err += min(abs(w - img_width(k) * scale) for k in range(1, FRAMES + 1))
         if best is None or err < best[0]:
             best = (err, scale)
-    scale = best[1]
+    return best[1]
+
+
+def decode_widths(widths: list, ref_widths=None) -> list:
+    """図形の幅(pt)から、貼られた画像の番号(1..FRAMES)を判別する。幅の倍率(0.75 など)は最も合うものを使う。"""
+    if not widths:
+        return []
+    scale = best_scale(ref_widths or widths)
     out = []
     for w in widths:
         k = min(range(1, FRAMES + 1), key=lambda k: abs(w - img_width(k) * scale))
@@ -490,15 +550,16 @@ def decode_widths(widths: list) -> list:
 
 # ---------------------------------------------------------------- 1ケース
 def run_case(rig: ExcelRig, mpath: Path, log_path, interval_ms: int, count: int, probe, poll_count: bool,
-             rng: random.Random, restore_hwnd, label_rep: int) -> dict:
-    res = {"interval_ms": interval_ms, "count": count, "rep": label_rep, "sent": 0, "aborted": None}
+             rng: random.Random, restore_hwnd, label_rep: int, jitter=None, shot_dir=None) -> dict:
+    res = {"interval_ms": interval_ms, "jitter_ms": list(jitter) if jitter else None, "count": count,
+           "rep": label_rep, "sent": 0, "aborted": None}
     rig.reset()
     tail = LogTail(log_path)
     if not send_main("rapture_fifo", ["start", str(mpath)]):
         res["aborted"] = "本体のコマンドの口に届きません(tray-tools が動いていない)"
         return res
     lines = tail.wait_for(" start ", 5.0)
-    if not any(" start " in ln and "frames=9" in ln for ln in lines):
+    if not any(" start " in ln and f"frames={FRAMES}" in ln for ln in lines):
         res["aborted"] = "FIFO が始まったログが出ません"
         send_main("rapture_fifo", ["stop"])
         return res
@@ -528,9 +589,10 @@ def run_case(rig: ExcelRig, mpath: Path, log_path, interval_ms: int, count: int,
             dialogs += [(i, d) for d in dismiss_excel_dialogs(rig.pid)]
             sent_times.append(press_ctrl_v(rng))
             res["sent"] += 1
-            t_next = sent_times[-1] + interval_ms / 1000.0
+            gap_ms = rng.uniform(jitter[0], jitter[1]) if jitter else interval_ms
+            t_next = sent_times[-1] + gap_ms / 1000.0
             if poll_count:
-                mid = sent_times[-1] + min(interval_ms / 1000.0 * 0.7, 2.0)
+                mid = sent_times[-1] + min(gap_ms / 1000.0 * 0.7, 2.0)
                 d = mid - time.time()
                 if d > 0:
                     time.sleep(d)
@@ -542,7 +604,34 @@ def run_case(rig: ExcelRig, mpath: Path, log_path, interval_ms: int, count: int,
         time.sleep(1.5)   # 最後の貼り付けが終わるのを待つ
         dialogs += [(count, d) for d in dismiss_excel_dialogs(rig.pid)]
         all_lines += tail.read_new()
-        widths = rig.widths()
+        info = rig.shapes_info()
+        widths = [x["w"] for x in info]
+        broken = []   # (図形の順番, 番号, 理由, 差)
+        diffs = []
+        if shot_dir is not None:
+            for idx, x in enumerate(info, 1):
+                k = decode_widths([x["w"]], widths)[0]
+                scale = best_scale(widths)
+                if abs(x["w"] - img_width(k) * scale) > 0.6 or abs(x["h"] - IMG_H * scale) > 0.8:
+                    broken.append((idx, k, f"size {x['w']:.1f}x{x['h']:.1f}", None))
+                    continue
+                try:
+                    im = rig.render_shape(idx)
+                except Exception as e:   # noqa: BLE001
+                    broken.append((idx, k, f"render_error {e}", None))
+                    continue
+                if im is None:
+                    broken.append((idx, k, "render_none", None))
+                    continue
+                import numpy as np
+                diff = float(np.abs(thumb(im) - EXP_THUMBS[k]).mean()) if im.size[0] > 0 else 999.0
+                diffs.append(round(diff, 1))
+                if diff >= BROKEN_DIFF:
+                    broken.append((idx, k, "render_diff", round(diff, 1)))
+                    try:
+                        im.save(Path(shot_dir) / f"broken_rep{label_rep}_shape{idx}_no{k}.png")
+                    except Exception:   # noqa: BLE001
+                        pass
     finally:
         send_main("rapture_fifo", ["stop"])
         all_lines += tail.wait_for(" stop ", 3.0)
@@ -550,6 +639,9 @@ def run_case(rig: ExcelRig, mpath: Path, log_path, interval_ms: int, count: int,
     res["excel_dialogs"] = dialogs
     res["step_counts"] = step_counts
     decoded = decode_widths(widths)
+    res["shapes_info"] = info
+    res["broken"] = broken
+    res["render_diffs"] = diffs
     res["shapes"] = len(widths)
     res["decoded"] = decoded
     parsed = [p for p in (parse_log_line(ln) for ln in all_lines) if p]
@@ -579,28 +671,36 @@ def run_case(rig: ExcelRig, mpath: Path, log_path, interval_ms: int, count: int,
     return res
 
 
+def case_label(r: dict) -> str:
+    return f"{r['jitter_ms'][0]}-{r['jitter_ms'][1]}" if r.get("jitter_ms") else str(r["interval_ms"])
+
+
 def table(results: list) -> str:
-    rows = ["interval_ms  rep  送信  tray貼付  Excel図形  抜け(枚)  抜けた回          tray drop/失敗",
-            "-" * 92]
+    rows = ["間隔(ms)      rep  送信  tray貼付  Excel図形  抜け  壊れ  壊れた枚(番号)          key_drop/失敗",
+            "-" * 100]
     for r in results:
         if r.get("aborted"):
-            rows.append(f"{r['interval_ms']:>10}  {r['rep']:>3}  中止: {r['aborted']}")
+            rows.append(f"{case_label(r):>10}  {r['rep']:>3}  中止: {r['aborted']}")
             continue
-        rows.append(f"{r['interval_ms']:>10}  {r['rep']:>3}  {r['sent']:>4}  {r['tray_paste']:>7}  {r['shapes']:>8}  "
-                    f"{len(r['missing_frames']):>7}  {str(r['missing_frames']):<16}  {r['tray_key_drop']}/{r['tray_other_fail']}"
+        brk = ",".join(f"{k}" for _, k, _, _ in r.get("broken", []))
+        rows.append(f"{case_label(r):>10}  {r['rep']:>3}  {r['sent']:>4}  {r['tray_paste']:>7}  {r['shapes']:>8}  "
+                    f"{len(r['missing_frames']):>4}  {len(r.get('broken', [])):>4}  {('[' + brk + ']'):<20}  "
+                    f"{r['tray_key_drop']}/{r['tray_other_fail']}"
                     + (f"  Excel警告{len(r['excel_dialogs'])}件" if r.get("excel_dialogs") else ""))
+        if r.get("missing_frames"):
+            rows.append(f"{'':>10}       抜けた番号: {r['missing_frames']}")
     # 間隔ごとの集計
     rows += ["", "間隔ごとの取りこぼし率(tray が貼った回数に対する Excel に貼れなかった枚数)"]
     by = {}
     for r in results:
         if r.get("aborted"):
             continue
-        a = by.setdefault(r["interval_ms"], [0, 0, 0])
+        a = by.setdefault(case_label(r), [0, 0, 0])
         a[0] += r["tray_paste"]
         a[1] += len(r["missing_frames"])
         a[2] += 1
-    for iv, (p, m, n) in sorted(by.items()):
-        rows.append(f"  {iv:>5}ms: {m}/{p} 枚抜け ({100.0 * m / p:.1f}%)  [{n}ケース]" if p else f"  {iv:>5}ms: データなし")
+    for iv, (p, m, n) in by.items():
+        rows.append(f"  {iv:>9}ms: {m}/{p} 枚抜け ({100.0 * m / p:.1f}%)  [{n}ケース]" if p else f"  {iv:>9}ms: データなし")
     probes = [(r, p) for r in results for p in r.get("probe", [])]
     if probes:
         miss = [p for _, p in probes if p["missing"]]
@@ -624,7 +724,10 @@ def table(results: list) -> str:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--intervals", default="100,300,700,1500,4000", help="Ctrl+V の送信間隔(ms)。カンマ区切り")
-    ap.add_argument("--count", type=int, default=9, help="1ケースで送る回数(1〜9)")
+    ap.add_argument("--count", type=int, default=9, help="1ケースで送る回数(1〜30)。セッションの枚数も同じ")
+    ap.add_argument("--jitter-ms", default=None,
+                    help="送信間隔を 下限,上限(ms) の一様乱数にする(例 600,1000)。指定すると --intervals は使わない")
+    ap.add_argument("--no-render-check", action="store_true", help="壊れた画像の判定(図形を描画して期待画像と比べる)を省く")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--probe-clipboard", action="store_true", help="クリップボードを開いているプロセスを監視する")
     ap.add_argument("--poll-count", choices=("auto", "on", "off"), default="auto",
@@ -635,7 +738,9 @@ def main():
     ap.add_argument("--force", action="store_true", help="FIFO が入っていそうでも続ける")
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
-    args.count = max(1, min(FRAMES, args.count))
+    global FRAMES
+    args.count = max(1, min(MAX_FRAMES, args.count))
+    FRAMES = args.count
     log_path = args.log or (DEFAULT_MAIN_LOG if os.path.exists(DEFAULT_MAIN_LOG)
                             else str(Path(__file__).resolve().parents[2] / "rapture_fifo.log"))
     if not Path(MAIN_PIPE).exists():
@@ -646,7 +751,17 @@ def main():
         return 2
 
     rng = random.Random(args.seed)
-    intervals = [int(x) for x in args.intervals.split(",") if x.strip()]
+    jitter = None
+    if args.jitter_ms:
+        lo, hi = (int(x) for x in args.jitter_ms.split(","))
+        jitter = (min(lo, hi), max(lo, hi))
+        intervals = [(lo + hi) // 2]
+    else:
+        intervals = [int(x) for x in args.intervals.split(",") if x.strip()]
+    out_default = Path(__file__).resolve().parent / "out"
+    shot_dir = None if args.no_render_check else out_default / f"shots_{datetime.now():%Y%m%d_%H%M%S}"
+    if shot_dir is not None:
+        shot_dir.mkdir(parents=True, exist_ok=True)
     restore_hwnd = user32.GetForegroundWindow()
     print(f"元の前面窓: {exe_of(pid_of(restore_hwnd))} 「{title_of(restore_hwnd)[:40]}」")
     tmp = Path(tempfile.gettempdir()) / f"fifo_gui_{datetime.now():%H%M%S}"
@@ -662,11 +777,12 @@ def main():
             probe.start()
         for iv in intervals:
             for rep in range(1, args.repeats + 1):
-                poll = args.poll_count == "on" or (args.poll_count == "auto" and iv >= 700)
+                poll = args.poll_count == "on" or (args.poll_count == "auto" and iv >= 700 and not jitter)
                 print(f"-- interval={iv}ms rep={rep} 開始 ...", flush=True)
-                r = run_case(rig, mpath, log_path, iv, args.count, probe, poll, rng, restore_hwnd, rep)
+                r = run_case(rig, mpath, log_path, iv, args.count, probe, poll, rng, restore_hwnd, rep,
+                             jitter=jitter, shot_dir=shot_dir)
                 results.append(r)
-                print(f"   送信{r['sent']} tray貼付{r.get('tray_paste')} 図形{r.get('shapes')} 抜け{r.get('missing_frames')} {r.get('aborted') or ''}", flush=True)
+                print(f"   送信{r['sent']} tray貼付{r.get('tray_paste')} 図形{r.get('shapes')} 抜け{r.get('missing_frames')} 壊れ{[(a, b) for a, b, _, _ in r.get('broken', [])]} key_drop{r.get('tray_key_drop')} {r.get('aborted') or ''}", flush=True)
                 # ケースの合間は元の前面窓へ戻して、陽太さんの作業を邪魔しない
                 if restore_hwnd and user32.IsWindow(restore_hwnd):
                     bring_to_front(restore_hwnd)

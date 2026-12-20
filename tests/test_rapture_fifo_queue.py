@@ -60,10 +60,11 @@ class Clock:
 class Rig:
     """本物の FifoPasteHook(偽 keyboard・偽クロック)+ 司令塔。貼り付けの要求は自分で処理する(処理中を作るため)。"""
 
-    def __init__(self, frames=9, queue_max=3, min_interval=0, log=True, send_ok=True, settle=0):
+    def __init__(self, frames=9, queue_max=3, min_interval=0, log=True, send_ok=True, settle=0, diag=False):
         self.clock = Clock()
         self.env = base.Env(frames, {"rapture_fifo": {"queue_max": queue_max, "min_interval_ms": min_interval,
-                                                      "clip_settle_ms": settle, "log_enabled": log}})
+                                                      "clip_settle_ms": settle, "log_enabled": log,
+                                                      "diag": diag}})
         env = self.env
         self.log_path = TMP / f"fifo{len(list(TMP.iterdir()))}.log"
         self.later = []         # (待ち ms, 関数)

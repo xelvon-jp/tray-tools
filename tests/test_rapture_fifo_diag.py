@@ -54,7 +54,7 @@ class FakeWin:
 
 
 def rig(frames=4, **kw):
-    r = q.Rig(frames=frames, **kw)
+    r = q.Rig(frames=frames, diag=True, **kw)
     r.fake = FakeWin()
     r.ctrl._diag_win = r.fake
     return r
@@ -100,8 +100,7 @@ def test_two_lines_per_paste():
 
 
 def test_diag_false_adds_nothing():
-    r = q.Rig(frames=2)
-    r.ctrl.config["diag"] = False
+    r = q.Rig(frames=2, diag=False)
     r.fake = FakeWin()
     r.ctrl._diag_win = r.fake
     paste_one(r)
@@ -150,7 +149,7 @@ def test_open_by_and_log_disabled():
     fire(r, 300)
     assert "clip_open_by=ditto.exe" in diag_lines(r)[0]
     r.ctrl.stop()
-    z = q.Rig(frames=2, log=False)
+    z = q.Rig(frames=2, log=False, diag=True)
     z.fake = FakeWin()
     z.ctrl._diag_win = z.fake
     paste_one(z)

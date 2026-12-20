@@ -99,9 +99,16 @@ STRIP_CELL_COLOR = QColor(160, 160, 160, 120)
 STRIP_CURRENT_COLOR = QColor(255, 255, 255, 255)
 STRIP_MISSING_COLOR = QColor(200, 70, 70, 200)
 STRIP_LATEST_COLOR = QColor(90, 180, 255, 255)
-# Rapture FIFO の印: 貼り終えたコマ=緑、次に貼るコマ=青の▲。
+# Rapture FIFO 貼り付けモード: 貼り終えたコマ=緑、次に貼るコマ(=表示中)=青。
 FIFO_PASTED_COLOR = QColor(60, 190, 120, 230)
 FIFO_NEXT_COLOR = QColor(90, 180, 255, 255)
+# モード中の外周の色枠・モード帯・左上バッジの色(次があるとき青、全部貼ったら緑)。表示だけで保存には混ざらない。
+FIFO_ACTIVE_COLOR = QColor(0x3B, 0x82, 0xF6, 255)
+FIFO_DONE_COLOR = QColor(0x22, 0xA0, 0x62, 255)
+FIFO_WARN_TEXT_COLOR = QColor(255, 230, 90, 255)
+FIFO_ERROR_TEXT_COLOR = QColor(255, 120, 120, 255)
+FIFO_BAND_HEIGHT = 22        # 画像の下・コマ送り帯の上のモード帯の高さ(論理px)
+FIFO_BAND_FONT = QFont("Meiryo", 9)
 THUMB_ROW_BG_COLOR = QColor(0, 0, 0, 175)
 THUMB_FRAME_COLOR = QColor(255, 255, 255, 255)
 THUMB_CURRENT_COLOR = QColor(90, 180, 255, 255)
@@ -363,7 +370,12 @@ class CaptureWindow(QWidget):
         # Rapture FIFO(撮った順に Ctrl+V で貼る)。付箋は一覧(マニフェスト)を書く側で、貼る役は本体。
         self._pipe_name = None            # この付箋の待ち受け名(capture_process が張ったあとで渡す)
         self._manifest_path = None        # 書いたマニフェストのパス
-        self._fifo_marks = None           # None=この付箋は FIFO の対象でない / {"pasted": {id}, "next": id|None}
+        # None=この付箋は FIFO 貼り付けモードでない / {"next": id|None, "pasted": {id}, "unreadable": id|None}。
+        # **付箋の表示が正本**: モード中、表示中のコマ=次に貼るコマ(next=None は全部貼った状態)。
+        self._fifo = None
+        self._fifo_sel_seq = 0            # 付箋が next を変えるたびに +1(本体が一覧を読んで新しい選択だけ採用する)
+        self._fifo_cfg = rapture_fifo_core.load_config(None)
+        self._fifo_sync_wanted = False    # 表示を next に合わせたいが、描き込み中などで待っている
         # 第4段階(rapture_ext.py): 撮り直し(差し替え)の取り消し用の控え・スマホ送信中の印。
         self._replaced_bytes = rapture_session.ByteStash(max(5, cfg["undo_keep"]))
         self._replace_serial = 0
@@ -396,12 +408,20 @@ class CaptureWindow(QWidget):
     def _strip_height_now(self) -> int:
         return self._rapture_cfg["strip_height"] if self._strip_visible() else 0
 
+    def _mode_band_height_now(self) -> int:
+        """FIFO 貼り付けモード中だけ、画像の下・コマ送り帯の上に出すモード帯の高さ。1枚でも出す。"""
+        return FIFO_BAND_HEIGHT if self._fifo is not None and not self.close_on_escape else 0
+
     def _image_area_height(self) -> int:
         base = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
         return int(base.height() * self.zoom_factor)
 
+    def _mode_band_rect(self) -> QRect:
+        return QRect(0, self._image_area_height(), self.width(), self._mode_band_height_now())
+
     def _strip_rect(self) -> QRect:
-        return QRect(0, self._image_area_height(), self.width(), self._strip_height_now())
+        return QRect(0, self._image_area_height() + self._mode_band_height_now(),
+                     self.width(), self._strip_height_now())
 
     def _row_height(self) -> int:
         return self._rapture_cfg["thumb_height"] + THUMB_LABEL_HEIGHT + THUMB_ROW_PAD * 2
@@ -463,11 +483,13 @@ class CaptureWindow(QWidget):
     def _drop_unsaved_undo(self):
         self._undo_log.discard_if(lambda item: item[1] == rapture_session.UNSAVED)
 
-    def _show_frame(self, frame_id, image: QImage = None, reset_zoom: bool = False) -> bool:
+    def _show_frame(self, frame_id, image: QImage = None, reset_zoom: bool = False,
+                    select: bool = True) -> bool:
         """そのコマを表示する。ズームは保つ(撮った直後だけ reset_zoom で 1.0 へ)。
 
         フル画像がメモリに無ければ、まずサムネを引き伸ばして出し、キー入力が止まってから
-        _flush_full で読み直す。"""
+        _flush_full で読み直す。FIFO 貼り付けモード中は、表示を変えた=次に貼るコマを選んだことになる
+        (select=True。本体が自分で表示を合わせるときなどは select=False)。"""
         frame = self.session.get(frame_id)
         if frame is None:
             return False
@@ -487,6 +509,8 @@ class CaptureWindow(QWidget):
         else:
             self._show_placeholder(frame)
         self._apply_zoom(1.0 if reset_zoom else self.zoom_factor)
+        if select and self._fifo is not None:
+            self._fifo_select_frame(frame_id)
         return True
 
     def _show_placeholder(self, frame):
@@ -563,6 +587,10 @@ class CaptureWindow(QWidget):
     def _step_frame(self, delta: int):
         if not self.session.active():
             return
+        if self._fifo is not None and self._unsaved_view:
+            # 未保存の撮り直しを見ているとき: 元(次に貼るコマ)へ戻るだけ。選び直しにはしない。
+            self._fifo_return_from_unsaved()
+            return
         target = self.session.step(delta)
         if target is None and self._unsaved_view:
             target = self.session.current()   # 端でも、保存していない絵からは元のコマへ戻れる
@@ -577,6 +605,11 @@ class CaptureWindow(QWidget):
     def _badge_text(self):
         if self._unsaved_view:
             return "未保存"
+        if self._fifo is not None:
+            count = len(self.session.active())
+            if self._fifo["next"] is None:
+                return f"済 {self._fifo_pasted_count()}/{count}"
+            return f"次 {self.session.index_of(self._fifo['next']) + 1}/{count}"
         if self._strip_visible():
             position, count = self.session.position()
             return f"{position}/{count}"
@@ -637,9 +670,21 @@ class CaptureWindow(QWidget):
                     show_toast(f"Rapture\n除外できませんでした(ファイルはそのままです)\n{reason}")
                     return
         previous_current = self.session.current_id
+        following = None
+        was_next = self._fifo is not None and self._fifo["next"] == frame_id
+        if was_next:
+            # 次に貼るコマを除外したら、並びの後ろのコマが次(後ろが無ければ次なし=全部貼った状態)。
+            active_before = self.session.active()
+            at = self.session.index_of(frame_id)
+            following = active_before[at + 1].frame_id if at + 1 < len(active_before) else None
         new_current = self.session.exclude(frame_id)
         if new_current is None:
             return
+        if self._fifo is not None:
+            if was_next:
+                self._fifo["next"] = following
+                self._fifo_sel_seq += 1
+            self._fifo["pasted"].discard(frame_id)
         if data is not None:
             self._excluded_bytes.put(frame_id, data)
         self._undo_log.push("exclude", (frame_id, mode))
@@ -647,7 +692,7 @@ class CaptureWindow(QWidget):
         if was_latest:
             self._refresh_last_saved()
         if self.session.current_id != previous_current and not self._unsaved_view:
-            self._show_frame(self.session.current_id)
+            self._show_frame(self.session.current_id, select=False)   # 次は上で決めた(表示から決め直さない)
         else:
             self._apply_zoom(self.zoom_factor)
         self._write_manifest()
@@ -754,58 +799,194 @@ class CaptureWindow(QWidget):
     def _session_id(self):
         return rapture_fifo_core.session_id_for(self.session_stem, self._pipe_name)
 
-    def _write_manifest(self, closed: bool = False):
-        """連番の一覧(マニフェスト)を書く。撮った・除外した・戻した・閉じたときに呼ぶ。
-        書けなくても付箋の動作は止めない(FIFO が古い一覧を使うだけ)。FIFO の対象のときは
-        本体へ「書き直した」と知らせる。"""
+    def _fifo_section(self):
+        """マニフェストの fifo 節。モード中だけ書く(本体は next / sel_seq を読む)。"""
+        if self._fifo is None:
+            return None
+        live = {f.frame_id for f in self.session.active()}
+        return rapture_fifo_core.build_fifo_section(
+            True, self._fifo["next"], self._fifo_sel_seq, self._fifo["pasted"] & live)
+
+    def _write_manifest(self, closed: bool = False, hint: bool = True):
+        """連番の一覧(マニフェスト)を書く。撮った・除外した・戻した・閉じた・次に貼るコマを選んだときに呼ぶ。
+        書けなくても付箋の動作は止めない(FIFO が古い一覧を使うだけ)。モード中は本体へ
+        「書き直した」と知らせる(任意のヒント。本体は貼る直前に一覧を読み直す)。"""
         if not self._pipe_name or not self.session.frames:
             return
         try:
             path = rapture_fifo_core.manifest_path_for(self._session_id())
             data = rapture_fifo_core.build_manifest(
                 self.session, self._pipe_name,
-                (self.capture_settings or {}).get("save_folder", ""), closed=closed)
+                (self.capture_settings or {}).get("save_folder", ""), closed=closed,
+                fifo=self._fifo_section())
             rapture_fifo_core.write_manifest_atomic(path, data)
             self._manifest_path = str(path)
         except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切らない
             print(f"[rapture] 連番の一覧を書けません: {e}", file=sys.stderr)
+            if self._fifo is not None:
+                show_toast("Rapture\n次に貼るコマを本体へ伝えられませんでした")
             return
-        if self._fifo_marks is not None:
-            rapture_ipc.send_to_main("rapture_fifo", ["refresh", self._manifest_path])
+        if self._fifo is not None and hint:
+            if not rapture_ipc.send_to_main("rapture_fifo", ["refresh", self._manifest_path]) and not closed:
+                # 本体が止まっていると分かった(再起動・終了)。モードの表示を消して知らせる。
+                show_toast("Rapture\ntray-tools 本体が動いていないため、FIFO 貼り付けモードを終えました")
+                self.clear_fifo_marks()
+
+    # --- FIFO 貼り付けモード(付箋の表示が正本) ---
+    def _fifo_pasted_count(self) -> int:
+        if self._fifo is None:
+            return 0
+        return len(self._fifo["pasted"] & {f.frame_id for f in self.session.active()})
+
+    def _fifo_layout_changed(self):
+        """モード帯の有無で窓の高さが変わる(画像の位置・大きさは変えない)。"""
+        self._apply_zoom(self.zoom_factor)
+        if self._fifo is not None:
+            floor = self._fifo_cfg["min_opacity_in_mode"]
+            if self.windowOpacity() < floor:
+                self.setWindowOpacity(floor)   # 色枠・モード帯を見失わない
+        self.update()
+
+    def _fifo_busy(self) -> bool:
+        """表示を勝手に動かしてはいけない最中(描き込み・OCR・スポイト・帯をなぞり中・撮影中・未保存の絵を見ている)。"""
+        return bool(self._capturing or self._ocr_selecting or self._measure_mode is not None
+                    or self._drawing or self._scrubbing or self._unsaved_view)
+
+    def _fifo_select_frame(self, frame_id):
+        """ユーザーが表示を変えた=次に貼るコマに選んだ。変わったときだけ sel_seq を進めて一覧を書く。"""
+        if self._fifo is None:
+            return
+        frame = self.session.get(frame_id)
+        if frame is None or frame.excluded:
+            return
+        if self._fifo["next"] == frame_id:
+            self._fifo["unreadable"] = None
+            self.update()
+            return
+        self._fifo["next"] = frame_id
+        self._fifo["unreadable"] = None
+        self._fifo_sel_seq += 1
+        self._write_manifest()
+        self.update()
+
+    def _fifo_sync_display(self):
+        """表示を次に貼るコマへ合わせる(次なしのときは動かさない)。描き込み中などは終わるまで待つ。"""
+        if self._fifo is None:
+            return
+        nid = self._fifo["next"]
+        frame = self.session.get(nid) if nid is not None else None
+        if frame is None or frame.excluded:
+            return
+        if self._fifo_busy():
+            if not self._unsaved_view and not self._fifo_sync_wanted:
+                self._fifo_sync_wanted = True
+                QTimer.singleShot(300, self._fifo_sync_retry)
+            return
+        if self.session.current_id != nid:
+            self._show_frame(nid, select=False)
+        self.update()
+
+    def _fifo_sync_retry(self):
+        self._fifo_sync_wanted = False
+        try:
+            self._fifo_sync_display()
+        except RuntimeError:
+            pass   # 待っている間に付箋が閉じられた
+
+    def _fifo_return_from_unsaved(self):
+        """未保存の撮り直しの表示から、次に貼るコマ(モード外なら元のコマ)へ戻る。選び直しにはしない。"""
+        self._unsaved_view = False
+        nid = self._fifo["next"] if self._fifo is not None else None
+        target = self.session.get(nid) if nid is not None else None
+        if target is None or target.excluded:
+            target = self.session.current()
+        if target is not None:
+            self._show_frame(target.frame_id, select=False)
 
     def apply_fifo_progress(self, payload):
-        """本体から届いた「貼った分の印」。別の連番の印は無視する。"""
+        """本体から届いた「貼った」通知。別の連番のものは無視する。
+        貼った印を反映し、付箋の sel_seq が通知の based_on_sel_seq と同じときだけ表示を next へ進める
+        (貼っている間にユーザーが選び直していたら、表示は動かさない)。モードに入っていない付箋が
+        受けたら(トレイから始めたとき)モードに入る。"""
         if not isinstance(payload, dict):
             return
         if payload.get("session_id") not in (None, self._session_id()):
             return
-        pasted = {i for i in (payload.get("pasted") or []) if isinstance(i, int)}
+        pasted = {i for i in (payload.get("pasted") or []) if isinstance(i, int) and not isinstance(i, bool)}
         nxt = payload.get("next")
-        self._fifo_marks = {"pasted": pasted, "next": nxt if isinstance(nxt, int) else None}
+        nxt = nxt if isinstance(nxt, int) and not isinstance(nxt, bool) else None
+        based = payload.get("based_on_sel_seq")
+        based = based if isinstance(based, int) and not isinstance(based, bool) else None
+        unreadable = payload.get("unreadable")
+        unreadable = unreadable if isinstance(unreadable, int) and not isinstance(unreadable, bool) else None
+        if self._fifo is None:
+            # 本体から始めた(トレイ)。本体が決めた次をそのまま正とし、sel_seq も本体が読んだ値に合わせる。
+            self._fifo_cfg = rapture_fifo_core.read_config(self.settings_path)
+            self._fifo_sel_seq = based or 0
+            self._fifo = {"next": nxt, "pasted": pasted, "unreadable": unreadable}
+            self._fifo_layout_changed()
+            self._write_manifest()
+            self._fifo_sync_display()
+            return
+        self._fifo["pasted"] = pasted
+        self._fifo["unreadable"] = unreadable
+        target = self.session.get(nxt) if nxt is not None else None
+        valid = nxt is None or (target is not None and not target.excluded)
+        if based is not None and based == self._fifo_sel_seq and valid:
+            changed = self._fifo["next"] != nxt
+            self._fifo["next"] = nxt
+            if changed:
+                self._write_manifest()
+            self._fifo_sync_display()
         self.update()
 
     def clear_fifo_marks(self):
-        self._fifo_marks = None
-        self.update()
+        """モードを抜ける(本体の fifo_ended・自分で止めたとき)。色枠・モード帯が消える。"""
+        was = self._fifo is not None
+        self._fifo = None
+        self._fifo_sync_wanted = False
+        if was:
+            self._fifo_layout_changed()
+            self._write_manifest()   # fifo 節を一覧から外す
+        else:
+            self.update()
 
-    def _fifo_toggle(self, start_frame_id=None):
-        """メニューから: この連番を順に貼る(FIFO)を入れる/切る。start_frame_id を渡すと、
-        入っていなければそのコマから始め、入っていれば「次はここから貼る」にする。"""
-        if self._fifo_marks is not None and start_frame_id is None:
+    def _fifo_toggle(self):
+        """右クリック: FIFO 貼り付けモードを開始/終了する。開始は、一覧に fifo.next と sel_seq を書いてから
+        本体へ start を送り、表示を最初の「次」へ移す(設定 start_from。既定は先頭へ)。"""
+        if self._fifo is not None:
             if not rapture_ipc.send_to_main("rapture_fifo", ["stop"]):
-                self.clear_fifo_marks()   # 本体が居ないので終わりの知らせは来ない。印だけ消す
+                self.clear_fifo_marks()   # 本体が居ないので終わりの知らせは来ない。表示だけ消す
             return
-        self._write_manifest()
-        if not self._manifest_path:
+        active = self.session.active()
+        if not active:
             show_toast("Rapture\n貼る連番がまだありません")
             return
-        frame_id = start_frame_id if start_frame_id is not None else self.session.current_id
-        command = "seek" if self._fifo_marks is not None else "start"
-        # 4つ目は「どのコマから」を本体が決めてよいか(menu)・この指定のとおりにするか(explicit)。
-        args = [command, self._manifest_path, str(frame_id) if frame_id is not None else "",
-                "explicit" if start_frame_id is not None else "menu"]
+        self._fifo_cfg = rapture_fifo_core.read_config(self.settings_path)
+        current = self.session.current()
+        if (self._fifo_cfg["start_from"] == "current" and current is not None
+                and not current.excluded and not self._unsaved_view):
+            first_next = current.frame_id
+        else:
+            first_next = active[0].frame_id
+        self._fifo = {"next": first_next, "pasted": set(), "unreadable": None}
+        self._fifo_sel_seq += 1
+        self._write_manifest(hint=False)   # 本体へは下の start で知らせる
+        if not self._manifest_path:
+            self._fifo = None
+            show_toast("Rapture\n貼る連番がまだありません")
+            return
+        args = ["start", self._manifest_path, str(first_next), "menu"]
         if not rapture_ipc.send_to_main("rapture_fifo", args):
+            self._fifo = None
+            self._write_manifest()
             show_toast("Rapture\ntray-tools 本体が動いていないため、順に貼れません")
+            return
+        self._fifo_layout_changed()
+        if self._unsaved_view:
+            self._fifo_return_from_unsaved()
+        else:
+            self._fifo_sync_display()
 
     def closeEvent(self, event):
         # 閉じたことを一覧に残す(FIFO は付箋が閉じても続けられる)。
@@ -826,14 +1007,12 @@ class CaptureWindow(QWidget):
         active = self.session.active()
         menu = QMenu(self)
         frame = active[index] if index is not None and 0 <= index < len(active) else None
-        act_show = act_exclude = act_open = act_fifo = None
+        act_show = act_exclude = act_open = None
         if frame is not None:
-            act_show = menu.addAction("このコマを表示")
+            act_show = menu.addAction(
+                "このコマを次に貼る" if self._fifo is not None else "このコマを表示")
             act_exclude = menu.addAction("このコマを除外")
             act_exclude.setEnabled(self._can_exclude())
-            act_fifo = menu.addAction(
-                "次はここから貼る（FIFO）" if self._fifo_marks is not None
-                else "ここから順に貼る（FIFO）")
         act_undo = menu.addAction("除外を取り消す")
         last = self._undo_log.peek()
         act_undo.setEnabled(last is not None and last[0] == "exclude")
@@ -847,11 +1026,9 @@ class CaptureWindow(QWidget):
             ext_actions[chosen]()
             return
         if chosen == act_show:
-            self._show_frame(frame.frame_id)
+            self._show_frame(frame.frame_id)   # モード中は表示を変えた=次に貼るコマの選択
         elif chosen == act_exclude:
             self._exclude_frame(frame.frame_id)
-        elif act_fifo is not None and chosen == act_fifo:
-            self._fifo_toggle(frame.frame_id)
         elif chosen == act_undo:
             self.undo()
         elif chosen == act_open:
@@ -960,7 +1137,7 @@ class CaptureWindow(QWidget):
             self._image_cache.discard(frame.frame_id)
             if self.session.latest() is frame:
                 self._last_saved_image = new_image.copy()
-            self._show_frame(frame.frame_id, image=new_image, reset_zoom=True)
+            self._show_frame(frame.frame_id, image=new_image, reset_zoom=True, select=False)
             self._write_manifest_safely()   # FIFO が読む一覧(大きさ・撮影時刻)を更新
             show_toast(f"Rapture\n{Path(frame.path).name} を差し替えました\n(Ctrl+Z で戻せます)")
         except Exception as e:  # noqa: BLE001  Qt のスロットから投げ切ると常駐アプリごと落ちる
@@ -996,7 +1173,7 @@ class CaptureWindow(QWidget):
             self._thumbs[frame_id] = self._make_thumb(image)
         if self.session.latest() is frame:
             self._refresh_last_saved()
-        self._show_frame(frame_id, image=image)
+        self._show_frame(frame_id, image=image, select=False)
         self._write_manifest_safely()
         show_toast(f"Rapture\n{Path(frame.path).name} を差し替え前へ戻しました")
         return True
@@ -1008,9 +1185,9 @@ class CaptureWindow(QWidget):
             return "撮影中は詰められません"
         if self._phone_busy:
             return "スマホへ送る画面を閉じてから詰めてください"
-        if self._fifo_marks is not None:
+        if self._fifo is not None:
             # FIFO 貼り付け中は本体がファイル名で貼る。リネーム途中に読むとコマが飛ばされる
-            return "FIFO 貼り付け中は詰められません\n(先に FIFO を止めてください)"
+            return "FIFO 貼り付けモード中は詰められません\n(先にモードを終了してください)"
         return None
 
     def _compact_available(self) -> bool:
@@ -1162,7 +1339,7 @@ class CaptureWindow(QWidget):
         count = len(active)
         current = -1 if self._unsaved_view else self.session.index_of(self.session.current_id)
         top, height = rect.top() + 1, max(1, rect.height() - 2)
-        marks = self._fifo_marks
+        marks = self._fifo
         painter.setPen(Qt.NoPen)
         for x0, x1, first, last in rapture_session.strip_segments(rect.width(), count):
             if first <= current <= last:
@@ -1177,12 +1354,8 @@ class CaptureWindow(QWidget):
             painter.fillRect(QRect(x0, top, x1 - x0, height), color)
             if marks is not None and marks["next"] is not None and any(
                     active[i].frame_id == marks["next"] for i in range(first, last + 1)):
-                # 次に貼るコマは、区切りの上辺に青い▲
-                cx = (x0 + x1) // 2
-                painter.setBrush(FIFO_NEXT_COLOR)
-                painter.drawPolygon(QPolygon([QPoint(cx - 3, rect.top()), QPoint(cx + 3, rect.top()),
-                                              QPoint(cx, rect.top() + 4)]))
-                painter.setBrush(Qt.NoBrush)
+                # 次に貼るコマ(=表示中)は、白に変えて上辺に青い太線(青▲は表示中と重複するので廃止)
+                painter.fillRect(QRect(x0, rect.top(), x1 - x0, min(3, rect.height())), FIFO_NEXT_COLOR)
         # いちばん新しいコマは右端の細い印で示す
         painter.fillRect(QRect(rect.right() - 1, rect.top(), 2, rect.height()), STRIP_LATEST_COLOR)
 
@@ -1204,19 +1377,15 @@ class CaptureWindow(QWidget):
             if index == self._hover_index:
                 painter.setPen(QPen(THUMB_FRAME_COLOR, 2))
             elif index == current and not self._unsaved_view:
-                painter.setPen(QPen(THUMB_CURRENT_COLOR, 2))
+                painter.setPen(QPen(THUMB_CURRENT_COLOR, 3 if self._fifo is not None else 2))
             else:
                 painter.setPen(Qt.NoPen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(target.adjusted(0, 0, -1, -1))
-            marks = self._fifo_marks
-            if marks is not None:
-                fid = active[index].frame_id
-                if fid in marks["pasted"]:
-                    # 貼り終えたコマは右上に緑の印
-                    painter.fillRect(QRect(target.right() - 9, target.top(), 10, 10), FIFO_PASTED_COLOR)
-                elif fid == marks["next"]:
-                    painter.fillRect(QRect(target.right() - 9, target.top(), 10, 10), FIFO_NEXT_COLOR)
+            marks = self._fifo
+            if marks is not None and active[index].frame_id in marks["pasted"]:
+                # 貼り終えたコマは右上に緑の印(次に貼るコマ=表示中は青い太枠で示す)
+                painter.fillRect(QRect(target.right() - 9, target.top(), 10, 10), FIFO_PASTED_COLOR)
         painter.setFont(THUMB_LABEL_FONT)
         painter.setPen(THUMB_FRAME_COLOR)
         label_rect = QRect(THUMB_ROW_PAD, band.bottom() - THUMB_LABEL_HEIGHT - 1,
@@ -1224,8 +1393,10 @@ class CaptureWindow(QWidget):
         hover = self._hover_index
         if hover is not None and 0 <= hover < len(active):
             frame = active[hover]
-            painter.drawText(label_rect, Qt.AlignCenter,
-                             f"{hover + 1}/{len(active)}  -{frame.number:03d}")
+            label = f"{hover + 1}/{len(active)}  -{frame.number:03d}"
+            if self._fifo is not None:
+                label += "（クリックで次に貼るコマにします）"
+            painter.drawText(label_rect, Qt.AlignCenter, label)
         if hidden_left:
             painter.drawText(label_rect, Qt.AlignLeft | Qt.AlignVCenter, f"‹ {hidden_left}")
         if hidden_right:
@@ -1285,6 +1456,8 @@ class CaptureWindow(QWidget):
         # バッジはウィジェットへの直接描画で済ませる。保存/コピーが使う render_annotated() は
         # base_image と actions_history からしか絵を作らないため、これで保存画像には混ざらない。
         painter.resetTransform()
+        self._draw_fifo_frame(painter)
+        self._draw_fifo_band(painter)
         self._draw_strip(painter)
         self._draw_session_badge(painter)
         self._draw_thumb_row(painter)
@@ -1319,10 +1492,70 @@ class CaptureWindow(QWidget):
         )
 
         painter.setPen(Qt.NoPen)
-        painter.setBrush(BADGE_BG_COLOR)
+        painter.setBrush(self._fifo_color() if self._fifo is not None and not self._unsaved_view
+                         else BADGE_BG_COLOR)
         painter.drawRoundedRect(rect, BADGE_RADIUS, BADGE_RADIUS)
         painter.setPen(BADGE_TEXT_COLOR)
         painter.drawText(rect, Qt.AlignCenter, text)
+
+    # --- FIFO 貼り付けモードの見た目(paintEvent の上乗せだけ。保存・コピー・OCR・スマホ送信・撮り直しは
+    #     元の画像(base_image)から作るので、ここで描いたものは絶対に混ざらない) ---
+    def _fifo_color(self) -> QColor:
+        return FIFO_DONE_COLOR if self._fifo is not None and self._fifo["next"] is None else FIFO_ACTIVE_COLOR
+
+    def _draw_fifo_frame(self, painter: QPainter):
+        """画像の外周に内側へ frame_px の色枠(窓は広げない)。小さな付箋でも画像が埋まらないよう太さを抑える。"""
+        if self._fifo is None:
+            return
+        height = self._image_area_height()
+        thick = min(int(self._fifo_cfg["frame_px"]), self.width() // 4, height // 4)
+        if thick <= 0:
+            return
+        color = self._fifo_color()
+        w = self.width()
+        painter.fillRect(QRect(0, 0, w, thick), color)
+        painter.fillRect(QRect(0, height - thick, w, thick), color)
+        painter.fillRect(QRect(0, thick, thick, height - thick * 2), color)
+        painter.fillRect(QRect(w - thick, thick, thick, height - thick * 2), color)
+
+    def _fifo_band_text(self, width: int):
+        """モード帯の (文面, 文字色)。"""
+        fifo = self._fifo
+        count = len(self.session.active())
+        nid = fifo["next"]
+        if fifo["unreadable"] is not None:
+            frame = self.session.get(fifo["unreadable"])
+            pos = self.session.index_of(fifo["unreadable"]) + 1
+            label = rapture_fifo_core.circled(pos) if pos > 0 else (f"-{frame.number:03d}" if frame else "コマ")
+            text = f"● {label} を読めません。←→で選び直すか 1つ飛ばす" if width >= 220 else f"● {label} を読めません"
+            return text, FIFO_ERROR_TEXT_COLOR
+        if nid is None:
+            n = self._fifo_pasted_count()
+            if width >= 320:
+                return f"● FIFO 全部貼りました（{n}/{count}）　撮るか、付箋で選ぶと続きます", BADGE_TEXT_COLOR
+            return f"● FIFO 全部貼りました（{n}/{count}）", BADGE_TEXT_COLOR
+        frame = self.session.get(nid)
+        pos = self.session.index_of(nid) + 1
+        number = frame.number if frame is not None else 0
+        circ = rapture_fifo_core.circled(pos)
+        if self._unsaved_view:
+            return f"次 {circ}（表示は未保存の撮り直し。貼るのは保存済みの {circ}）", FIFO_WARN_TEXT_COLOR
+        if width >= 220:
+            return f"● FIFO 貼り付け中　次 {circ}/{count}　-{number:03d}", BADGE_TEXT_COLOR
+        return f"● FIFO 次 {circ}/{count}", BADGE_TEXT_COLOR
+
+    def _draw_fifo_band(self, painter: QPainter):
+        """画像の下・コマ送り帯の上のモード帯。有効なコマが1枚でも出す。"""
+        if self._fifo is None or not self._mode_band_height_now():
+            return
+        rect = self._mode_band_rect()
+        painter.fillRect(rect, self._fifo_color())
+        text, color = self._fifo_band_text(rect.width())
+        painter.setFont(FIFO_BAND_FONT)
+        painter.setPen(color)
+        inner = rect.adjusted(6, 0, -6, 0)
+        shown = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(1, inner.width()))
+        painter.drawText(inner, Qt.AlignLeft | Qt.AlignVCenter, shown)
 
     def _to_image_coords(self, pos) -> QPointF:
         """ウインドウローカル座標(ズーム後の見た目座標)を、元画像座標系に変換する。"""
@@ -1332,14 +1565,19 @@ class CaptureWindow(QWidget):
     # マウス操作: Ctrl+左ドラッグ=ペン描画 / 移動はタイトルバーのドラッグ(OS任せ)
     # ---------------------------------------------------------------
     def mousePressEvent(self, event):
+        # モード帯の上は何もしない(描き込みの始点にもしない)。
+        if (self._mode_band_height_now() and event.button() == Qt.LeftButton
+                and self._mode_band_rect().contains(event.position().toPoint())):
+            return
         # 帯・サムネ列の上の左クリックは、コマを選ぶ操作(下のどのモードよりも優先)。
+        # 帯をなぞる操作は、途中は表示だけ変えて、離したときに(FIFO 貼り付けモード中は)次に貼るコマに選ぶ。
         if event.button() == Qt.LeftButton and not self._capturing:
             hit = self._strip_hit(event.position().toPoint())
             if hit is not None:
                 kind, index = hit
-                if index is not None:
-                    self._show_active_index(index)
                 self._scrubbing = kind == "strip"
+                if index is not None:
+                    self._show_active_index(index, select=kind != "strip")
                 return
         # OCR の範囲指定中は、左ドラッグが矩形の指定になる(描画より優先)。
         if self._ocr_selecting and event.button() == Qt.LeftButton:
@@ -1379,7 +1617,7 @@ class CaptureWindow(QWidget):
             count = len(self.session.active())
             index = rapture_session.strip_cell_index(event.position().x(), rect.width(), count)
             self._hover_index = self._row_center = index
-            self._show_active_index(index)
+            self._show_active_index(index, select=False)
             return
         if hit is not None:
             self._hide_row_timer.stop()
@@ -1412,6 +1650,8 @@ class CaptureWindow(QWidget):
     def mouseReleaseEvent(self, event):
         if self._scrubbing and event.button() == Qt.LeftButton:
             self._scrubbing = False
+            if self._fifo is not None and not self._unsaved_view and self.session.current_id is not None:
+                self._fifo_select_frame(self.session.current_id)   # 離したところが次に貼るコマ
             return
         if (self._ocr_selecting and event.button() == Qt.LeftButton
                 and self._ocr_drag_start is not None):
@@ -1458,7 +1698,10 @@ class CaptureWindow(QWidget):
             self._apply_zoom(self.zoom_factor * factor)
         else:
             step = OPACITY_STEP if delta > 0 else -OPACITY_STEP
-            new_opacity = min(1.0, max(MIN_OPACITY, self.windowOpacity() + step))
+            floor = MIN_OPACITY
+            if self._fifo is not None:
+                floor = max(floor, self._fifo_cfg["min_opacity_in_mode"])   # モード中は色枠を見失わない下限
+            new_opacity = min(1.0, max(floor, self.windowOpacity() + step))
             self.setWindowOpacity(new_opacity)
 
     def _apply_zoom(self, new_zoom):
@@ -1468,17 +1711,22 @@ class CaptureWindow(QWidget):
         # 帯は画像の下に足す(画像の位置は動かない)。撮る範囲は画像の大きさで決まるので、
         # 帯の分だけ窓が伸びても撮影範囲は変わらない。
         self.setFixedSize(int(base_size.width() * new_zoom),
-                          int(base_size.height() * new_zoom) + self._strip_height_now())
+                          int(base_size.height() * new_zoom) + self._mode_band_height_now()
+                          + self._strip_height_now())
         self.update()
 
-    def _show_active_index(self, index: int):
-        """有効なコマの中の位置で指定してそのコマを表示する(現在と同じなら何もしない)。"""
+    def _show_active_index(self, index: int, select: bool = True):
+        """有効なコマの中の位置で指定してそのコマを表示する(現在と同じなら何もしない)。
+        FIFO 貼り付けモード中は、表示を変えた=次に貼るコマの選択(select=False は帯をなぞっている途中で、
+        離したときに選ぶ)。表示中のコマを押したときも、次がそのコマでなければ(全部貼った後など)選ぶ。"""
         active = self.session.active()
         if not 0 <= index < len(active):
             return
         frame = active[index]
         if frame.frame_id != self.session.current_id or self._unsaved_view:
-            self._show_frame(frame.frame_id)
+            self._show_frame(frame.frame_id, select=select)
+        elif select and self._fifo is not None:
+            self._fifo_select_frame(frame.frame_id)
 
     # ---------------------------------------------------------------
     # キーボード: Ctrl+Z でアンドゥ / Ctrl+S で保存 / Ctrl+C でコピー
@@ -1599,8 +1847,24 @@ class CaptureWindow(QWidget):
             show_toast(f"Rapture\n{number}枚目を保存しました\n{path.name}")
             # 比較用の控えは必ずディープコピーで持つ(QImageは暗黙的共有)。
             self._last_saved_image = new_image.copy()
-            # 何を見ていても、撮った絵(いちばん新しいコマ)へ飛ぶ。ズームは 1.0 に戻す。
-            self._show_frame(frame.frame_id, image=new_image, reset_zoom=True)
+            keep_next = None
+            if self._fifo is not None:
+                nxt = self.session.get(self._fifo["next"]) if self._fifo["next"] is not None else None
+                if nxt is not None and not nxt.excluded:
+                    keep_next = nxt   # 貼っている途中の撮り足し: 次に貼るコマは変えない
+                else:
+                    # 全部貼った後の撮り足し: 新しいコマが次(表示も新しいコマ)
+                    self._fifo["next"] = frame.frame_id
+                    self._fifo["unreadable"] = None
+                    self._fifo_sel_seq += 1
+            if keep_next is not None:
+                position = self.session.index_of(keep_next.frame_id) + 1
+                show_toast(f"Rapture\n撮りました（-{number:03d}）\n次に貼るのは"
+                           f" {rapture_fifo_core.circled(position)} のままです")
+                self._show_frame(keep_next.frame_id, reset_zoom=True, select=False)
+            else:
+                # 何を見ていても、撮った絵(いちばん新しいコマ)へ飛ぶ。ズームは 1.0 に戻す。
+                self._show_frame(frame.frame_id, image=new_image, reset_zoom=True, select=False)
             self._write_manifest()   # Rapture FIFO が読む一覧へ足す
         except Exception as e:
             # Qtのスロット内で例外を投げ切ると常駐アプリごと落ちる。保存はOSError、
@@ -1959,9 +2223,8 @@ class CaptureWindow(QWidget):
         # 撮った連番を、別のアプリで Ctrl+V を押すたびに1枚ずつ貼る(本体が貼る。FIFO)。
         act_fifo = None
         if self.session.frames and not self.close_on_escape:
-            act_fifo = menu.addAction("この連番を順に貼る（FIFO）")
-            act_fifo.setCheckable(True)
-            act_fifo.setChecked(self._fifo_marks is not None)
+            act_fifo = menu.addAction(
+                "FIFO 貼り付けモードを終了" if self._fifo is not None else "FIFO 貼り付けモードを開始")
         act_save = menu.addAction("保存 (Ctrl+S)")
         act_open_folder = menu.addAction("保存フォルダを開く")
         current_frame = self.session.current()

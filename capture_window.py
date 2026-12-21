@@ -78,6 +78,8 @@ class _OcrBridge(QObject):
 PEN_WIDTH_CHOICES = [1, 2, 3, 5, 8, 12]
 HIGHLIGHTER_WIDTH_MULTIPLIER = 4
 HIGHLIGHTER_ALPHA = 90
+# 付箋のタスクバーのボタン用のアプリID(中クリックの再起動コマンドを付箋だけに効かせる)
+TASKBAR_APP_ID = "traytools.rapture"
 MIN_ZOOM = 0.2
 MAX_ZOOM = 5.0
 ZOOM_STEP = 1.1
@@ -1526,6 +1528,27 @@ class CaptureWindow(QWidget):
         if not self._aligned_once:
             self._aligned_once = True
             QTimer.singleShot(0, self._align_to_target_pos)
+        self._apply_taskbar_identity()
+
+    def _apply_taskbar_identity(self):
+        """タスクバーのボタンを中クリックしたとき、新しい撮影が始まるようにする。
+        Windows は中クリックで「そのアプリの新しい窓」を起動するので、窓に再起動コマンド
+        (本体へ撮影開始を頼む呼び出し)を書いておく。失敗しても付箋は普通に使える。
+        ピン留めされたボタンでは、ピン留め側のショートカットが優先される。"""
+        if getattr(self, "_taskbar_identity_done", False) or sys.platform != "win32":
+            return
+        self._taskbar_identity_done = True
+        try:
+            import filer_shell
+            import traytools_send
+            here = Path(__file__).resolve().parent
+            icon = here / "icons" / "rapture.ico"
+            command = (f'"{traytools_send.pythonw_executable()}" '
+                       f'"{here / "traytools_send.py"}" feature capture')
+            filer_shell.set_taskbar_identity(
+                int(self.winId()), TASKBAR_APP_ID, command, str(icon), "Rapture")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _align_to_target_pos(self):
         frame_offset = self.geometry().topLeft() - self.frameGeometry().topLeft()

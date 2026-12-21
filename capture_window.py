@@ -1534,11 +1534,48 @@ class CaptureWindow(QWidget):
     # ---------------------------------------------------------------
     # 描画
     # ---------------------------------------------------------------
+    def _scaled_base_pixmap(self):
+        """ズーム中の表示用画像。画面の実ピクセルの大きさに、面積平均(縮小)や補間(拡大)で
+        一度だけ作り直して使い回す(描くたびに間引きで縮めると文字が潰れるため)。
+        等倍(ズーム 1.0 で画像の dpr が窓と同じ)なら None を返して、そのまま描く。"""
+        base = self.base_pixmap
+        win_dpr = self.devicePixelRatioF() or 1.0
+        base_dpr = base.devicePixelRatio() or 1.0
+        zoom = self.zoom_factor
+        if abs(zoom - 1.0) < 1e-6 and abs(win_dpr - base_dpr) < 1e-6:
+            return None
+        logical_w = base.width() / base_dpr
+        logical_h = base.height() / base_dpr
+        target_w = max(1, round(logical_w * zoom * win_dpr))
+        target_h = max(1, round(logical_h * zoom * win_dpr))
+        key = (base.cacheKey(), target_w, target_h, win_dpr)
+        cached = getattr(self, "_scaled_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        image = base.toImage()
+        # 大きく縮めるときは、半分ずつ縮めてから仕上げる(一気に縮めるより文字の線が残る)
+        while image.width() >= target_w * 2 and image.height() >= target_h * 2:
+            image = image.scaled(max(target_w, image.width() // 2),
+                                 max(target_h, image.height() // 2),
+                                 Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        image = image.scaled(target_w, target_h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        pixmap = QPixmap.fromImage(image)
+        pixmap.setDevicePixelRatio(win_dpr)
+        self._scaled_cache = (key, pixmap)
+        return pixmap
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.scale(self.zoom_factor, self.zoom_factor)
-        painter.drawPixmap(0, 0, self.base_pixmap)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        scaled = self._scaled_base_pixmap()
+        if scaled is not None:
+            # 縮小・拡大時は、あらかじめ高品質に作り直した画像をそのまま(等倍で)貼る
+            painter.drawPixmap(0, 0, scaled)
+            painter.scale(self.zoom_factor, self.zoom_factor)
+        else:
+            painter.scale(self.zoom_factor, self.zoom_factor)
+            painter.drawPixmap(0, 0, self.base_pixmap)
 
         for action in self.actions_history:
             draw_action(painter, action)

@@ -26,7 +26,7 @@ from clipboard_history_window import PALETTES, build_style, format_time, resolve
 LIST_WIDTH = 400
 SIDE_WIDTH = 290
 WIDTH = LIST_WIDTH + SIDE_WIDTH
-HEIGHT = 500
+HEIGHT = 530
 MAX_ROWS = 100          # 小窓で並べる件数の上限(それより古いものは検索か大きい窓で)
 TEXT_ROW = 50
 IMAGE_ROW = 70

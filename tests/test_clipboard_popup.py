@@ -36,6 +36,23 @@ def test_sentence_breaks():
     assert tr("clauses", once) == once                  # 二度掛けても増えない
 
 
+def test_wrap_long_sentences():
+    long = ("来週の定例会議では、先月から続けている基地局の評価作業について、各担当から進み具合を報告してもらったうえで、"
+            "残っている課題の優先順位を決め、年度末までの予定をご確認いただく流れを考えています。短い文。")
+    got = tr("wrap", long).split("\n")
+    assert "".join(got) == long and all(len(x) <= 80 for x in got) and got[-1] == "短い文。", got
+    assert got[0].endswith("、"), got                                  # 読点が優先
+    plain = "この資料は基地局の評価作業の進み具合と残っている課題の一覧をまとめたものを関係する担当の方々へ共有してからご確認いただく" * 2
+    got = tr("wrap", plain).split("\n")
+    assert "".join(got) == plain and all(8 <= len(x) <= 80 for x in got[:-1]), got
+    assert got[0][-1] in "をにはがでともへのてばや", got                  # 読点が無ければ文節の終わり
+    assert tr("wrap", "あ" * 80) == "あ" * 80 and len(tr("wrap", "漢" * 200).split("\n")) == 3
+    url = "https://example.com/" + "a1/" * 60
+    assert url in tr("wrap", "資料はこちらです " + url + " を見てください。").split("\n")
+    once = tr("wrap", long + plain)
+    assert tr("wrap", once) == once
+
+
 def test_join_keeps_structure():
     assert tr("join", "長い文が途中で\r\n折り返された。\r\n\r\n次の段落") == "長い文が途中で折り返された。\n\n次の段落"
     assert tr("join", "hello\nworld") == "hello world"
@@ -118,7 +135,7 @@ def test_transform_page():
     assert [e.text for e in ctrl.history.entries()] == ["一つ。二つ。"]     # 履歴は変わらない
     _ctrl, _clip, popup, _sends, raw = make("a\r\nb")
     key(popup, Qt.Key_Right)
-    key(popup, Qt.Key_7)
+    key(popup, Qt.Key_8)
     assert raw == ["a\nb"]                                  # LF は Qt を通さずに載せる
 
 

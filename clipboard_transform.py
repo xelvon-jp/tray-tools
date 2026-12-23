@@ -28,6 +28,48 @@ def break_clauses(text: str) -> str:
     return _break_after(text, "、。！？")
 
 
+WRAP = 80                       # 1行の文字数の上限(全角も半角も1文字)
+_KANA = r"[ぁ-ゖ]"
+_HEAD = r"[一-龥々〆ァ-ヺA-Za-z0-9０-９Ａ-Ｚａ-ｚ「『（(【〔［]"     # 文節の頭に来やすい文字
+# 切る所。上ほど優先する。どれも「この直後で切る」位置を表す
+_CUTS = tuple(re.compile(p) for p in (
+    r"(?<=[、，；：])(?![、，」』）)】〕］])|(?<=[,:])(?= )",                   # 読点など
+    # 助詞などのあと(「お」「ご」が付く言葉は、その前で切る)
+    rf"(?<=[をにはがでともへのてばや])(?={_HEAD}|[おご][一-龥])|(?<=[」』）)】〕］])(?={_HEAD})|(?<= )(?=\S)",
+    rf"(?<={_KANA})(?<![おご])(?={_HEAD})",                                   # ひらがなの終わり
+))
+# どこでも切ってよい所。半角の並び(英単語・数字・URL)の途中と、行頭・行末に来ない文字の所は除く
+_ANYWHERE = re.compile(r"(?:(?<![!-~])|(?![!-~]))(?<![（(「『【〔［])"
+                       r"(?![、，。．！？!?」』）)】〕］ーぁぃぅぇぉっゃゅょァィゥェォッャュョ])")
+
+
+def _cut_point(line: str, limit: int) -> int:
+    """line を limit 文字以内で切る位置。短すぎる行ができないよう、まず後ろ半分から探す。"""
+    for low in (limit // 2, 8):
+        for rx in _CUTS:
+            spots = [m.start() for m in rx.finditer(line) if low <= m.start() <= limit]
+            if spots:
+                return spots[-1]
+    spots = [m.start() for m in _ANYWHERE.finditer(line) if m.start() > 0]
+    inside = [s for s in spots if s <= limit]
+    # 長い URL や英数字の並びは、途中で切らずに終わりまで延ばす
+    return inside[-1] if inside else min(spots, default=len(line))
+
+
+def wrap_sentences(text: str, limit: int = WRAP) -> str:
+    """文ごとに改行し、limit 文字を超える行だけ、読点や文節の終わりで折る。"""
+    out = []
+    for line in break_sentences(text).split("\n"):
+        while len(line) > limit:
+            at = _cut_point(line, limit)
+            if at >= len(line):
+                break
+            out.append(line[:at].rstrip())
+            line = line[at:].lstrip()
+        out.append(line)
+    return "\n".join(out)
+
+
 _ITEM = re.compile(r"^\s*([-*+・●■□◆◇○※>#|]|\d+[.)．）]|[（(]\d+[)）])")
 
 
@@ -77,6 +119,7 @@ def _same(text: str) -> str:
 TRANSFORMS = (
     ("sentences", "「。」で改行", "文ごとに1行", break_sentences, "\r\n"),
     ("clauses", "「、」と「。」で改行", "読点でも区切る", break_clauses, "\r\n"),
+    ("wrap", "「。」で改行＋80字で折る", "読点・文節で", wrap_sentences, "\r\n"),
     ("join", "途中の改行をつなぐ", "空行と箇条書きは残す", join_lines, "\r\n"),
     ("noblank", "空行を消す", "", drop_blank_lines, "\r\n"),
     ("trim", "行の前後の空白を消す", "", trim_lines, "\r\n"),

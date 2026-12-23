@@ -963,6 +963,9 @@ class EditorWindow(QMainWindow):
         #   "discard"=そのまま閉じる(未保存の編集は失われる) /
         #   "cancel"=閉じない)
         self.ask_session_save_failed = None
+        # ask_close_unsaved: 未保存のタブを1つ閉じるときの行き先
+        #   (引数は文書の名前。戻り値は "save" / "discard" / "cancel")
+        self.ask_close_unsaved = None
         # ask_hardlink_save: 保存先がハードリンクのときの行き先
         #   (引数は保存先。戻り値は "shared"=共有したまま上書き /
         #   "separate"=このファイルだけ切り離して保存 /
@@ -1175,7 +1178,9 @@ class EditorWindow(QMainWindow):
         # 信号の接続もビューごと(_connect_view)。
         self._tabs = QTabWidget()
         self._tabs.setTabsClosable(True)
-        self._tabs.tabCloseRequested.connect(self.close_tab)
+        self._tabs.setMovable(True)
+        self._tabs.tabCloseRequested.connect(self.request_close_tab)
+        self._tabs.tabBar().tabMoved.connect(self._on_tab_moved)
         self._tabs.currentChanged.connect(self._on_current_tab_changed)
         self._add_view()
         # Ctrl+Tab / Ctrl+Shift+Tab でタブを切り替える。
@@ -1514,6 +1519,58 @@ class EditorWindow(QMainWindow):
         if not self._views:
             self._add_view()
 
+    def _on_tab_moved(self, source, target):
+        """タブが動いたとき、ビューの並びも合わせる(ドラッグでも、
+        閉じたタブを元の位置へ戻すときでも、ここだけが直す)。"""
+        self._views[:] = [self._tabs.widget(i)
+                          for i in range(self._tabs.count())]
+        self._schedule_session_save()
+
+    def request_close_tab(self, index=None):
+        """利用者の操作でタブを1つ閉じる。未保存なら、保存するかを
+        聞く(窓ごと閉じるときは、次に開くと全部戻るので聞かない)。
+
+        「保存しない」で閉じた内容も、閉じたタブの控えには残る
+        (Ctrl+Shift+T で戻せる)。閉じたら True。"""
+        if index is None:
+            index = self._tabs.currentIndex()
+        if not 0 <= index < len(self._views):
+            return False
+        view = self._views[index]
+        empty_untitled = (view.doc.path is None
+                          and view.edit.document().isEmpty())
+        if view.is_modified() and not empty_untitled:
+            self._activate_view(view)
+            choice = self._ask_close_unsaved_choice(view.doc.display_name)
+            if choice == "cancel" or (choice == "save" and not self.save()):
+                return False
+        if view in self._views:
+            self.close_tab(self._views.index(view))
+        return view not in self._views
+
+    def _ask_close_unsaved_choice(self, name):
+        """未保存のタブを閉じるときの行き先。"save" / "discard" /
+        "cancel"。差し替え口(ask_close_unsaved)があればそちらを使う。"""
+        if self.ask_close_unsaved is not None:
+            return self.ask_close_unsaved(name)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"「{name}」は保存されていません。\n保存しますか？")
+        save_button = box.addButton(
+            "保存(&S)", QMessageBox.ButtonRole.AcceptRole)
+        discard_button = box.addButton(
+            "保存しない(&N)", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = box.addButton(
+            "キャンセル", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_button)
+        box.setEscapeButton(cancel_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_button:
+            return "save"
+        return "discard" if clicked is discard_button else "cancel"
+
     def close_tab(self, index=None):
         """タブを閉じる。確認は出さない(控えが書ける限り)。
 
@@ -1562,7 +1619,7 @@ class EditorWindow(QMainWindow):
         """「閉じる」(Ctrl+W)。タブが複数あれば今のタブを閉じ、
         1つだけなら窓を閉じる(タブが無かった頃の動きと同じ)。"""
         if len(self._views) > 1:
-            self.close_tab(self._tabs.currentIndex())
+            self.request_close_tab(self._tabs.currentIndex())
         else:
             self.close()
 
@@ -1615,8 +1672,8 @@ class EditorWindow(QMainWindow):
     def _move_view_to_index(self, view, index):
         """ビューを、タブの並びの指定位置へ移す。
 
-        _views とタブ欄の両方を動かす。閉じたときの位置へ開き
-        直すためのもの。"""
+        閉じたときの位置へ開き直すためのもの。_views の並びは
+        _on_tab_moved が合わせる。"""
         try:
             current = self._views.index(view)
         except ValueError:
@@ -1628,8 +1685,6 @@ class EditorWindow(QMainWindow):
             self._tabs.tabBar().moveTab(current, index)
         except Exception:  # noqa: BLE001  タブ欄だけ動かなくても致命傷ではない
             return
-        self._views.pop(current)
-        self._views.insert(index, view)
 
     def _reopen_entry(self, entry):
         """記録1件を新しいタブへ戻す。戻せたらそのビュー、戻せな

@@ -516,6 +516,64 @@ def test_keymap_reopen_closed_tab_without_conflict():
             close_window(window)
 
 
+def test_request_close_asks_when_dirty():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a.txt")
+        Path(path).write_bytes("あ\n".encode("utf-8"))
+        window = make_window(tmp, path)
+        asked = []
+        try:
+            # 変更が無ければ聞かない。
+            window.ask_close_unsaved = lambda name: asked.append(name)
+            assert window.request_close_tab()
+            assert asked == []
+            # キャンセルなら閉じない。
+            assert window.open_path(path)
+            type_text(window, "い")
+            window.ask_close_unsaved = lambda name: "cancel"
+            count = window.tab_count()
+            assert not window.request_close_tab()
+            assert window.tab_count() == count and window.is_dirty()
+            # 保存しないで閉じても、開き直せる。
+            window.ask_close_unsaved = lambda name: "discard"
+            assert window.request_close_tab()
+            assert Path(path).read_text(encoding="utf-8") == "あ\n"
+            window.reopen_closed_tab()
+            assert window.text() == "いあ\n"
+            # 保存して閉じる。
+            window.ask_close_unsaved = lambda name: "save"
+            assert window.request_close_tab()
+            assert Path(path).read_text(encoding="utf-8") == "いあ\n"
+        finally:
+            close_window(window)
+
+
+def test_tabs_can_be_reordered():
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for name in "abc":
+            path = os.path.join(tmp, name + ".txt")
+            Path(path).write_bytes(name.encode())
+            paths.append(path)
+        window = make_window(tmp, paths[0])
+        try:
+            for path in paths[1:]:
+                assert window.open_path(path)
+            assert window._tabs.isMovable()
+            last = window.tab_count() - 1
+            window._tabs.tabBar().moveTab(last, 0)
+            assert window.text() == "c"
+            assert window._views[0].doc.path == paths[2]
+            for index, view in enumerate(window._views):
+                assert window._tabs.widget(index) is view
+            window._tabs.setCurrentIndex(1)
+            window._tabs.tabBar().moveTab(0, 2)
+            assert window._tabs.widget(
+                window._tabs.currentIndex()) is window._current_view()
+        finally:
+            close_window(window)
+
+
 def main():
     tests = [(name, fn) for name, fn in globals().items()
              if name.startswith("test_") and callable(fn)]

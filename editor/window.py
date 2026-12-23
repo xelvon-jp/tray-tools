@@ -240,6 +240,7 @@ import text_encoding
 from editor import ai_target as aitmod
 from editor import colors as colormod
 from editor import convert as convmod
+from editor import wordnav
 from editor import document as docmod
 from editor import ext_settings as extmod
 from editor import macro_py
@@ -1034,6 +1035,25 @@ class EditorWindow(QMainWindow):
             "delete_selection": self._cmd_delete_selection,
             "cut_to_end": self._cmd_cut_to_end,
             "delete_line": self._cmd_delete_line,
+            "move_third_up": self._cmd_move_third_up,
+            "move_third_down": self._cmd_move_third_down,
+            "goto_last_edit": self._cmd_goto_last_edit,
+            "goto_matching_bracket": self._cmd_goto_matching_bracket,
+            "duplicate_line": self._cmd_duplicate_line,
+            "convert_hiragana": lambda _args: self._convert_selection(
+                convmod.to_hiragana),
+            "convert_katakana": lambda _args: self._convert_selection(
+                convmod.to_katakana),
+            "convert_kana_half": lambda _args: self._convert_selection(
+                convmod.kana_to_half),
+            "convert_ascii_half": lambda _args: self._convert_selection(
+                convmod.ascii_to_half),
+            "convert_ascii_full": lambda _args: self._convert_selection(
+                convmod.ascii_to_full),
+            "convert_katakana_half": lambda _args: self._convert_selection(
+                convmod.katakana_to_half),
+            "convert_katakana_full": lambda _args: self._convert_selection(
+                convmod.katakana_to_full),
             "indent_lines": self._cmd_indent_lines,
             "unindent_lines": self._cmd_unindent_lines,
             "insert_line_above": self._cmd_insert_line_above,
@@ -1125,6 +1145,7 @@ class EditorWindow(QMainWindow):
         self._current_line_pref = bool(
             section.get("highlight_current_line", True))
         self._wide_cursor_pref = bool(section.get("wide_cursor"))
+        self._auto_indent_pref = bool(section.get("auto_indent", True))
         # 配色は「プリセット+上書き」(editor/colors.py)。プリセット名の
         # 正本は color_preset で、旧キー color_scheme は移行前の設定を
         # 読むための受け(書き込みは color_preset のみ)。
@@ -1361,6 +1382,7 @@ class EditorWindow(QMainWindow):
         view.edit.set_show_invisibles(self._invisibles_pref)
         view.edit.set_current_line_enabled(self._current_line_pref)
         view.edit.setCursorWidth(3 if self._wide_cursor_pref else 1)
+        view.edit.auto_indent = self._auto_indent_pref
         view.highlighter = LineHighlighter(
             view.edit.document(), self._highlight_rx)
         view.outline_pane.setVisible(self._outline_pane_pref)
@@ -1812,6 +1834,7 @@ class EditorWindow(QMainWindow):
         edit.set_show_invisibles(self._invisibles_pref)
         edit.set_current_line_enabled(self._current_line_pref)
         edit.setCursorWidth(3 if self._wide_cursor_pref else 1)
+        edit.auto_indent = self._auto_indent_pref
         self._apply_color_scheme_to_view(view)
         self._apply_wrap_to_view(view)
         self._connect_edit(view, edit)
@@ -2342,6 +2365,14 @@ class EditorWindow(QMainWindow):
         self._action("行を削除(&D)",
                      lambda: self.execute_command("delete_line"),
                      "delete_line", edit_menu)
+        self._action("行の二重化",
+                     lambda: self.execute_command("duplicate_line"),
+                     "duplicate_line", edit_menu)
+        self._act_auto_indent = QAction("自動字下げ", self)
+        self._act_auto_indent.setCheckable(True)
+        self._act_auto_indent.setChecked(self._auto_indent_pref)
+        self._act_auto_indent.toggled.connect(self.set_auto_indent)
+        edit_menu.addAction(self._act_auto_indent)
         edit_menu.addSeparator()
         self._action("行を並べ替え（昇順）(&S)",
                      lambda: self.execute_command(
@@ -2364,6 +2395,27 @@ class EditorWindow(QMainWindow):
         self._action("半角 → 全角(&F)",
                      lambda: self.execute_command("convert_fullwidth"),
                      None, convert_menu)
+        self._action("全角ひらがなに(&I)",
+                     lambda: self.execute_command("convert_hiragana"),
+                     "convert_hiragana", convert_menu)
+        self._action("全角カタカナに(&K)",
+                     lambda: self.execute_command("convert_katakana"),
+                     "convert_katakana", convert_menu)
+        self._action("半角カタカナに(&J)",
+                     lambda: self.execute_command("convert_kana_half"),
+                     "convert_kana_half", convert_menu)
+        self._action("英数字・記号だけ半角に(&A)",
+                     lambda: self.execute_command("convert_ascii_half"),
+                     "convert_ascii_half", convert_menu)
+        self._action("英数字・記号だけ全角に(&B)",
+                     lambda: self.execute_command("convert_ascii_full"),
+                     "convert_ascii_full", convert_menu)
+        self._action("カタカナだけ半角に(&C)",
+                     lambda: self.execute_command("convert_katakana_half"),
+                     "convert_katakana_half", convert_menu)
+        self._action("カタカナだけ全角に(&D)",
+                     lambda: self.execute_command("convert_katakana_full"),
+                     "convert_katakana_full", convert_menu)
         self._action("大文字 → 小文字(&L)",
                      lambda: self.execute_command("convert_lower"),
                      None, convert_menu)
@@ -2393,6 +2445,12 @@ class EditorWindow(QMainWindow):
                      None, convert_menu)
         self._action("指定行へ移動(&G)…", self.ask_goto_line,
                      "goto_line", edit_menu)
+        self._action("最後に編集した所へ",
+                     lambda: self.execute_command("goto_last_edit"),
+                     "goto_last_edit", edit_menu)
+        self._action("対応する括弧へ移動",
+                     lambda: self.execute_command("goto_matching_bracket"),
+                     "goto_matching_bracket", edit_menu)
         self._action("次の編集行へ(&N)",
                      lambda: self.execute_command("next_edited_line"),
                      "next_edited_line", edit_menu)
@@ -2788,6 +2846,14 @@ class EditorWindow(QMainWindow):
 
     def current_line_highlight(self) -> bool:
         return self._edit.current_line_enabled()
+
+    def set_auto_indent(self, enabled):
+        """改行したとき、前の行の字下げを引き継ぐか。"""
+        self._auto_indent_pref = bool(enabled)
+        for view in self._views:
+            for edit in view.panes():
+                edit.auto_indent = self._auto_indent_pref
+        self._persist_settings({"auto_indent": self._auto_indent_pref})
 
     def set_wide_cursor(self, wide):
         wide = bool(wide)
@@ -3461,6 +3527,7 @@ class EditorWindow(QMainWindow):
             view.edit.set_line_newlines(None, doc.newline)
         # 読み込んだ内容が編集マークの基準になる。
         view.edit.clear_edited_lines()
+        view.edit.forget_last_edit()
         # ブックマークは前の文書の印なので、開き直したら消す。
         view.edit.clear_bookmarks()
         view.edit.document().setModified(modified)
@@ -4036,6 +4103,19 @@ class EditorWindow(QMainWindow):
         cursor.endEditBlock()
         self._edit.setTextCursor(cursor)
 
+    def _word_at_cursor(self):
+        """カーソル位置の単語。空白や記号の上なら空文字列。"""
+        cursor = self._edit.textCursor()
+        block = cursor.block()
+        span = wordnav.word_at(
+            block.text(), cursor.position() - block.position())
+        if span is None:
+            return ""
+        cursor.setPosition(block.position() + span[0])
+        cursor.setPosition(block.position() + span[1],
+                           QTextCursor.MoveMode.KeepAnchor)
+        return cursor.selectedText()
+
     def copy_word_at_cursor(self):
         """単語をコピー(キー割り当ての命令 copy_word、既定は F5)。
 
@@ -4047,9 +4127,7 @@ class EditorWindow(QMainWindow):
         if cursor.hasSelection():
             self._edit.copy()
             return
-        probe = QTextCursor(cursor)
-        probe.select(QTextCursor.SelectionType.WordUnderCursor)
-        text = probe.selectedText()
+        text = self._word_at_cursor()
         if text:
             QGuiApplication.clipboard().setText(text)
 
@@ -4269,10 +4347,29 @@ class EditorWindow(QMainWindow):
         return self._move_cursor(QTextCursor.MoveOperation.Right, args)
 
     def _cmd_move_word_left(self, args):
-        return self._move_cursor(QTextCursor.MoveOperation.WordLeft, args)
+        return self._move_word(args, forward=False)
 
     def _cmd_move_word_right(self, args):
-        return self._move_cursor(QTextCursor.MoveOperation.WordRight, args)
+        return self._move_word(args, forward=True)
+
+    def _move_word(self, args, forward):
+        """語の先頭単位の移動(区切りは editor/wordnav.py)。"""
+        count, extend, mode = self._count_and_mode(args)
+        cursor = self._edit.textCursor()
+        for _ in range(count):
+            if not wordnav.step(cursor, forward, mode):
+                break
+        self._edit.setTextCursor(cursor)
+        return {"count": count, "extend": extend}
+
+    def _count_and_mode(self, args):
+        try:
+            count = max(1, int(args.get("count", 1)))
+        except (TypeError, ValueError):
+            count = 1
+        extend = bool(args.get("extend"))
+        return count, extend, (QTextCursor.MoveMode.KeepAnchor if extend
+                               else QTextCursor.MoveMode.MoveAnchor)
 
     def _cmd_move_document_start(self, args):
         return self._move_cursor(QTextCursor.MoveOperation.Start, args)
@@ -4286,7 +4383,51 @@ class EditorWindow(QMainWindow):
     def _cmd_move_page_down(self, args):
         return self._move_page(args, forward=True)
 
-    def _move_page(self, args, forward):
+    def _cmd_move_third_up(self, args):
+        return self._move_page(args, forward=False, divide=3)
+
+    def _cmd_move_third_down(self, args):
+        return self._move_page(args, forward=True, divide=3)
+
+    def _cmd_goto_last_edit(self, args):
+        """最後に編集した所へ移動する(命令 goto_last_edit)。"""
+        position = self._edit.last_edit_position()
+        if position is None:
+            self.statusBar().showMessage("まだ編集していません", 4000)
+            return None
+        cursor = self._edit.textCursor()
+        cursor.setPosition(position)
+        self._edit.setTextCursor(cursor)
+        self._center_cursor(self._edit)
+        return {}
+
+    def _cmd_goto_matching_bracket(self, args):
+        """対応する括弧へ移動する(命令 goto_matching_bracket)。"""
+        cursor = self._edit.textCursor()
+        pair = wordnav.matching_bracket(
+            self._edit.document(), cursor.position())
+        if pair is None:
+            self.statusBar().showMessage("対応する括弧がありません", 4000)
+            return None
+        _count, extend, mode = self._count_and_mode(args)
+        cursor.setPosition(pair[1], mode)
+        self._edit.setTextCursor(cursor)
+        self._edit.ensureCursorVisible()
+        return {"extend": extend}
+
+    def _cmd_duplicate_line(self, args):
+        """カーソル行を下に複製し、同じ桁のまま下の行へ移る
+        (秀丸の「行の二重化」。命令 duplicate_line)。"""
+        cursor = self._edit.textCursor()
+        block = cursor.block()
+        column = cursor.position() - block.position()
+        cursor.setPosition(block.position() + block.length() - 1)
+        cursor.insertText("\n" + block.text())
+        cursor.setPosition(cursor.block().position() + column)
+        self._edit.setTextCursor(cursor)
+        return {}
+
+    def _move_page(self, args, forward, divide=1):
         """1画面分(見えている行数ぶん)の移動。count は画面の数。
         本文の page_step_lines で数えるので、再生時も押したときと
         同じ行数ぶん動く(窓の大きさが変われば行数も変わる)。"""
@@ -4301,7 +4442,8 @@ class EditorWindow(QMainWindow):
         operation = (QTextCursor.MoveOperation.Down if forward
                      else QTextCursor.MoveOperation.Up)
         cursor = self._edit.textCursor()
-        for _ in range(self._edit.page_step_lines() * count):
+        lines = max(1, self._edit.page_step_lines() // divide)
+        for _ in range(lines * count):
             cursor.movePosition(operation, mode)
         self._edit.setTextCursor(cursor)
         self._edit.ensureCursorVisible()
@@ -4432,9 +4574,10 @@ class EditorWindow(QMainWindow):
         「空行挿入」。命令 insert_line_above)。"""
         cursor = self._edit.textCursor()
         start = cursor.block().position()
+        indent = self._edit.indent_for_new_line(cursor.block().text())
         cursor.setPosition(start)
-        cursor.insertText("\n")
-        cursor.setPosition(start)
+        cursor.insertText(indent + "\n")
+        cursor.setPosition(start + len(indent))
         self._edit.setTextCursor(cursor)
         return {}
 

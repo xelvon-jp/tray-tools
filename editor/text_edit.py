@@ -52,6 +52,7 @@ from PySide6.QtWidgets import QPlainTextEdit, QStyle, QTextEdit, QWidget
 import rect_edit
 from editor import colors as colormod
 from editor import document as docmod
+from editor import wordnav
 
 # 移動キー → 命令名(keymap・マクロと共通の命令層の名前)。
 _MOVE_KEYS = {
@@ -200,6 +201,8 @@ class _TrackingState:
         # 時点のブロック数(増減の切り分け用)。
         self.edited_lines = set()
         self.edited_base_count = 1
+        # 最後に編集した位置(読み込みからまだ編集していなければ None)。
+        self.last_edit = None
         # ブックマーク(ブロック番号の組)と、同じくブロック数の控え。
         self.bookmarks = set()
         self.bookmarks_base_count = 1
@@ -230,6 +233,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._line_numbers = True
+        self.auto_indent = False    # 改行で字下げを引き継ぐか(窓が決める)
         self._wrap_column = None
         # タブの表示幅(半角の文字数)。None は既定の8文字
         # 触らない(距離を設定しない)。
@@ -694,6 +698,23 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         self._state.edited_base_count = self.document().blockCount()
         self._area.update()
 
+    def last_edit_position(self):
+        """最後に編集した位置。まだ編集していなければ None。"""
+        if self._state.last_edit is None:
+            return None
+        return min(self._state.last_edit,
+                   max(0, self.document().characterCount() - 1))
+
+    def forget_last_edit(self):
+        """読み込みは編集に数えないので、読み込んだ側が忘れさせる。"""
+        self._state.last_edit = None
+
+    def indent_for_new_line(self, text):
+        """新しい行の頭に入れる字下げ。自動字下げがオフなら空。"""
+        if not self.auto_indent:
+            return ""
+        return text[:len(text) - len(text.lstrip(" \t\u3000"))]
+
     def _track_edited_lines(self, position, chars_removed, chars_added):
         """文書の変化に、編集マークを追随させる。
 
@@ -718,6 +739,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         if chars_removed == 0 and chars_added == 0:
             return
         doc = self.document()
+        self._state.last_edit = position + chars_added
         new_count = doc.blockCount()
         old_count = self._state.edited_base_count
         self._state.edited_base_count = new_count
@@ -1192,6 +1214,26 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                         mods & (Qt.KeyboardModifier.AltModifier
                                 | Qt.KeyboardModifier.MetaModifier)):
                     ctrl_name = _CTRL_MOVE_KEYS.get(event.key())
+                if ctrl_name in ("move_word_left", "move_word_right"):
+                    # 語の区切りは秀丸に合わせた自前のもの(標準は
+                    # 日本語の並びを1語と数える)。命令も同じ関数を使う。
+                    shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                    self.move_key.emit(ctrl_name, shift)
+                    cursor = self.textCursor()
+                    wordnav.step(cursor, ctrl_name == "move_word_right",
+                                 QTextCursor.MoveMode.KeepAnchor if shift
+                                 else QTextCursor.MoveMode.MoveAnchor)
+                    self.setTextCursor(cursor)
+                    return
+                if mods & Qt.KeyboardModifier.ControlModifier and not (
+                        mods & (Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.MetaModifier)) \
+                        and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                    self.command_key.emit(
+                        "move_third_up" if event.key() == Qt.Key.Key_Up
+                        else "move_third_down",
+                        bool(mods & Qt.KeyboardModifier.ShiftModifier))
+                    return
                 if ctrl_name is not None:
                     # 単語単位・文書の端への移動は命令で表せる
                     # (控えだけ残し、動きは標準に任せる)。
@@ -1239,6 +1281,28 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         if plain and shift and event.key() in (
                 Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.command_key.emit("insert_line_above", False)
+            return
+        if plain and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cursor = self.textCursor()
+            start = QTextCursor(cursor)
+            start.setPosition(cursor.selectionStart())
+            indent = self.indent_for_new_line(
+                start.block().text()[:start.positionInBlock()])
+            if indent:
+                cursor.insertText("\n" + indent)
+                self.setTextCursor(cursor)
+                self.ensureCursorVisible()
+                return
+        if (mods == Qt.KeyboardModifier.ControlModifier
+                and event.key() in (Qt.Key.Key_Backspace,
+                                    Qt.Key.Key_Delete)):
+            cursor = self.textCursor()
+            if not cursor.hasSelection():
+                wordnav.step(cursor, event.key() == Qt.Key.Key_Delete,
+                             QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+            self.setTextCursor(cursor)
+            self.ensureCursorVisible()
             return
         super().keyPressEvent(event)
 
@@ -1310,6 +1374,21 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         # 窓側が知らせるために合図する。
         self.mouse_pressed.emit()
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):  # noqa: N802  Qt の上書き
+        """ダブルクリックで1語を選ぶ(区切りは Ctrl+左右と同じ)。"""
+        super().mouseDoubleClickEvent(event)
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        cursor = self.cursorForPosition(event.position().toPoint())
+        base = cursor.block().position()
+        span = wordnav.word_at(cursor.block().text(),
+                               cursor.position() - base)
+        if span is not None:
+            cursor.setPosition(base + span[0])
+            cursor.setPosition(base + span[1],
+                               QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(cursor)
 
     def page_step_lines(self):
         """PageUp / PageDown で動く行数(見えている範囲の高さぶん)。"""

@@ -248,3 +248,72 @@ def lead_full_to_half(line: str) -> str:
     組み直す(全角1個 → 半角2個)。行頭以外のスペースは触らない。"""
     units, rest = _lead_space_units(line)
     return " " * units + rest
+
+
+# ---------------------------------------------------------------
+# 種類をしぼった変換(秀丸の「その他変換」に合わせた分け方)
+# ---------------------------------------------------------------
+def _is_half_kana(ch) -> bool:
+    return 0xFF61 <= ord(ch) <= 0xFF9F
+
+
+def _is_kana_text(ch) -> bool:
+    """カタカナの変換で触る字(カナと、その濁点・長音)。、。「」・ は
+    カタカナではないので触らない。"""
+    return (0x30A1 <= ord(ch) <= 0x30FC and ch != "・") or ch in "\u309b\u309c"
+
+
+def _map_runs(text, belongs, func):
+    """belongs が真の字が続くところだけを func で変換する。"""
+    out = []
+    index = 0
+    while index < len(text):
+        end = index
+        kind = belongs(text[index])
+        while end < len(text) and belongs(text[end]) == kind:
+            end += 1
+        run = text[index:end]
+        out.append(func(run) if kind else run)
+        index = end
+    return "".join(out)
+
+
+def ascii_to_half(text: str) -> str:
+    """英数字・記号・空白だけを半角に。カタカナは触らない。"""
+    return _map_runs(
+        text, lambda ch: 0xFF01 <= ord(ch) <= 0xFF5E or ch in "\u3000￥￣",
+        lambda run: to_halfwidth(run).replace("￥", "\\").replace("￣", "~"))
+
+
+def ascii_to_full(text: str) -> str:
+    """英数字・記号・空白だけを全角に。カタカナは触らない。"""
+    return _map_runs(text, lambda ch: 0x20 <= ord(ch) <= 0x7E, to_fullwidth)
+
+
+def katakana_to_half(text: str) -> str:
+    """カタカナだけを半角に。"""
+    return _map_runs(text, _is_kana_text, to_halfwidth)
+
+
+def katakana_to_full(text: str) -> str:
+    """半角カタカナだけを全角に。"""
+    return _map_runs(text, _is_half_kana, to_fullwidth)
+
+
+def to_katakana(text: str) -> str:
+    """ひらがなと半角カタカナを、全角カタカナに。"""
+    return "".join(
+        chr(ord(ch) + 0x60) if "ぁ" <= ch <= "ゖ" or ch in "ゝゞ" else ch
+        for ch in katakana_to_full(text))
+
+
+def to_hiragana(text: str) -> str:
+    """全角・半角のカタカナを、ひらがなに(ひらがなに無い ヷ 等は残す)。"""
+    return "".join(
+        chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" or ch in "ヽヾ" else ch
+        for ch in katakana_to_full(text))
+
+
+def kana_to_half(text: str) -> str:
+    """ひらがなとカタカナを、半角カタカナに。"""
+    return katakana_to_half(to_katakana(text))

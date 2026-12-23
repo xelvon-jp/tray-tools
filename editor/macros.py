@@ -50,6 +50,18 @@
 #   convert_upper {}            選択範囲の英字を小文字 → 大文字
 #   convert_tab_to_space {}     対象行範囲のタブをスペースに広げる
 #   convert_space_to_tab {}     対象行範囲の行頭のスペースをタブに直す
+#   move_third_up {count, extend}  3分の1画面ぶん上へ移動（Ctrl+上）
+#   move_third_down {count, extend}  3分の1画面ぶん下へ移動（Ctrl+下）
+#   goto_last_edit {}  最後に編集した所へ移動
+#   goto_matching_bracket {extend}  対応する括弧へ移動
+#   duplicate_line {}  カーソル行を下に複製
+#   convert_hiragana {}  選択範囲を、カタカナ → ひらがな
+#   convert_katakana {}  選択範囲を、ひらがな・半角カナ → 全角カタカナ
+#   convert_kana_half {}  選択範囲を、ひらがな・カタカナ → 半角カタカナ
+#   convert_ascii_half {}  選択範囲を、英数字・記号・空白だけ半角に
+#   convert_ascii_full {}  選択範囲を、英数字・記号・空白だけ全角に
+#   convert_katakana_half {}  選択範囲を、カタカナだけ半角に
+#   convert_katakana_full {}  選択範囲を、カタカナだけ全角に
 #   indent_lines {}             選んでいる行を1段下げる
 #   unindent_lines {}           選んでいる行を1段戻す
 #   insert_line_above {}        今の行の上に空の行を入れる
@@ -96,6 +108,18 @@ KNOWN_COMMANDS = frozenset({
     "indent_lines",
     "unindent_lines",
     "insert_line_above",
+    "move_third_up",
+    "move_third_down",
+    "goto_last_edit",
+    "goto_matching_bracket",
+    "duplicate_line",
+    "convert_hiragana",
+    "convert_katakana",
+    "convert_kana_half",
+    "convert_ascii_half",
+    "convert_ascii_full",
+    "convert_katakana_half",
+    "convert_katakana_full",
     "find_next",
     "find_prev",
     "replace_next",
@@ -144,6 +168,8 @@ _COALESCE_COUNT = frozenset({
     "move_word_right",
     "move_page_up",
     "move_page_down",
+    "move_third_up",
+    "move_third_down",
 })
 
 

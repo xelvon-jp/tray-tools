@@ -351,10 +351,12 @@ THUMB_MAX_BYTES = 40 * 1024 * 1024
 def inside_pane(anchor: QRect, pane: QRect, size: QSize, area: QRect) -> tuple:
     """メニューを出す位置(左上の x, y)。操作している側の窓の中に出す。
 
-    反対側は別のフォルダなので、そちらへは出さない。ファイル名(左寄り)と
-    カーソル行を隠さないよう、窓の右寄り・カーソル行のすぐ下へ。下に入らな
-    ければカーソル行の上、それも無理なら画面に収まるところへ寄せる。"""
-    x = max(pane.left(), pane.right() - 12 - size.width())
+    反対側は別のフォルダなので、そちらへは出さない。横は、ファイル名の頭を
+    隠さないよう窓の左から3分の1の所から(幅が足りなければ左へ寄せる)。
+    縦はカーソル行のすぐ下。下に入らなければカーソル行の上、それも無理なら
+    画面に収まるところへ寄せる。"""
+    x = max(pane.left(), min(pane.left() + pane.width() // 3,
+                             pane.right() - 12 - size.width()))
     x = max(area.left(), min(x, area.right() - size.width()))
     bottom = min(area.bottom(), pane.bottom())
     y = anchor.bottom() + 3

@@ -541,6 +541,32 @@ def _set_window_properties(hwnd: int, values) -> None:
         release(store)
 
 
+def assoc_app_name(name: str) -> str:
+    """ファイル名の拡張子を、関連付けで開くアプリの名前(notepad.exe など)。
+    exe が分からないストアアプリは表示名(フォト など)。決まっていなければ ''。"""
+    ext = os.path.splitext(name)[1]
+    if not ext:
+        return ""
+    query = ctypes.WinDLL("shlwapi").AssocQueryStringW
+    query.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                      wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = ctypes.c_long
+
+    def ask(kind):
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        return buffer.value if query(0, kind, ext, "open", buffer, ctypes.byref(size)) == 0 else ""
+
+    exe = os.path.basename(ask(2))                  # ASSOCSTR_EXECUTABLE
+    if exe.lower() == "openwith.exe":               # 「アプリを選んでください」の窓＝未設定
+        return ""
+    if exe.lower().endswith(".exe") and exe.lower() not in (
+            "rundll32.exe", "dllhost.exe", "applicationframehost.exe"):
+        return exe
+    friendly = ask(4)                               # ASSOCSTR_FRIENDLYAPPNAME
+    return friendly if "%" not in friendly else ""
+
+
 def set_taskbar_identity(hwnd: int, app_id: str, command: str,
                          icon_path: str, display_name: str) -> None:
     """ピン留め用の再起動情報(アプリID・起動コマンド・アイコン・表示名)を

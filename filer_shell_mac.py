@@ -349,6 +349,10 @@ def list_drives(label_timeout: float = 1.0) -> list:
 # ---------------------------------------------------------------
 # タスクバー(Windows 専用。Mac では何もしない)
 # ---------------------------------------------------------------
+def assoc_app_name(name: str) -> str:
+    return ""
+
+
 def set_taskbar_identity(hwnd: int, app_id: str, command: str, *args, **kwargs) -> None:
     return None
 

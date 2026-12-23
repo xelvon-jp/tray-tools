@@ -11712,8 +11712,30 @@ def test_ext_menu_panel_keys_headings_and_place():
             x, y = filer_look.inside_pane(row, pane, size, area)
             got = QRect(x, y, 340, 500)
             assert pane.contains(got) and not got.intersects(other), got
-            assert x == pane.left() + 300, x          # 左から3分の1
+            assert x == pane.left() + pane.width() // 4, x     # 左から4分の1
             assert top == 380 or not got.intersects(row), got
+
+
+def test_ext_menu_names_the_associated_app():
+    import types
+    from unittest import mock
+
+    import filer
+
+    w = types.SimpleNamespace(default_apps={"pdf": '"C:/x/Sumatra PDF.exe" -r'})
+    files = lambda *names: [types.SimpleNamespace(name=n) for n in names]  # noqa: E731
+    apps = {".txt": "notepad.exe", ".log": "notepad.exe", ".jpg": "photo.exe"}
+
+    def label(*names):
+        items = [("T", "EDDy", 1), None, ("O", "関連付けで開く", 2)]
+        with mock.patch.object(filer.filer_shell, "assoc_app_name", lambda n: apps.get(os.path.splitext(n)[1].lower(), "")):
+            filer.FilerWindow._name_assoc_app(w, items, files(*names))
+        assert items[0] == ("T", "EDDy", 1) and items[2][0] == "O" and items[2][2] == 2
+        return items[2][1]
+
+    assert label("a.txt") == label("a.TXT", "b.log") == "関連付け（notepad.exe）で開く"
+    assert label("a.pdf") == "関連付け（Sumatra PDF.exe）で開く"          # 自分で決めた割り当てが先
+    assert label("a.zzz") == label("a.txt", "b.jpg") == "関連付けで開く"
 
 
 def test_theme_modern_keeps_classic_default():

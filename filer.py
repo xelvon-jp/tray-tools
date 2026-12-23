@@ -5293,6 +5293,7 @@ class FilerWindow(QWidget):
             hide_internal=({"VIEW", "PLAY"} if self.player_mode
                          else {"VIEW"} if self.viewer_mode else frozenset()))
         items = self._layer_items(lines, local, common)
+        self._name_assoc_app(items, targets or [kind_entry])
         if not items:
             self.cmd_open_assoc()
             return
@@ -5319,6 +5320,26 @@ class FilerWindow(QWidget):
             return
         ctx = self._menu_context(pane, targets)
         self.run_menu_choice(choice, kind, ctx, resolver)
+
+    def _name_assoc_app(self, items, entries) -> None:
+        """「関連付けで開く」に、実際に開くアプリの名前を足す(「関連付け(notepad.exe)で開く」)。
+        マークした中で開くアプリが分かれるときと、分からないときは、元のまま。"""
+        if not any(isinstance(i, tuple) and i[1] == "関連付けで開く" for i in items):
+            return
+        try:
+            names = set()
+            for file_name in {os.path.splitext(e.name)[1].lower(): e.name for e in entries}.values():
+                command = core.default_app_for(file_name, self.default_apps)
+                names.add(os.path.basename(filer_extmenu.split_command(command)[0]) if command
+                          else filer_shell.assoc_app_name(file_name))
+        except Exception:  # noqa: BLE001  名前が出ないだけ
+            _log_exception("assocName")
+            return
+        if len(names) != 1 or not (name := names.pop()):
+            return
+        for i, item in enumerate(items):
+            if isinstance(item, tuple) and item[1] == "関連付けで開く":
+                items[i] = (item[0], f"関連付け（{name}）で開く") + item[2:]
 
     @staticmethod
     def _layer_items(lines, local, common) -> list:

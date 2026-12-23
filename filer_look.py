@@ -352,10 +352,10 @@ def inside_pane(anchor: QRect, pane: QRect, size: QSize, area: QRect) -> tuple:
     """メニューを出す位置(左上の x, y)。操作している側の窓の中に出す。
 
     反対側は別のフォルダなので、そちらへは出さない。横は、ファイル名の頭を
-    隠さないよう窓の左から3分の1の所から(幅が足りなければ左へ寄せる)。
+    隠さないよう窓の左から4分の1の所から(幅が足りなければ左へ寄せる)。
     縦はカーソル行のすぐ下。下に入らなければカーソル行の上、それも無理なら
     画面に収まるところへ寄せる。"""
-    x = max(pane.left(), min(pane.left() + pane.width() // 3,
+    x = max(pane.left(), min(pane.left() + pane.width() // 4,
                              pane.right() - 12 - size.width()))
     x = max(area.left(), min(x, area.right() - size.width()))
     bottom = min(area.bottom(), pane.bottom())

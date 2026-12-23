@@ -77,6 +77,18 @@ def test_config():
     assert config["warn_before_seconds"] == 20
 
 
+def test_also_device():
+    import beep
+    names = ["2 - EX-LDGCQ321HD (AMD)", "ヘッドホン (Loop120 by Shokz)"]
+    assert beep.pick_device(names, names[0], "loop120") == 1
+    assert beep.pick_device(names, names[1], "loop120") is None   # 二重に鳴らさない
+    assert beep.pick_device(names[:1], names[0], "loop120") is None
+    assert beep.pick_device(names, names[0], "") is None
+    assert max(map(abs, beep.tone_samples("error", 8000))) <= 0.35
+    assert dg.load_config({"dictation_guard": {"also_device": " Loop120 "}}
+                          )["also_device"] == "Loop120"
+
+
 def test_real_query_does_not_fail():
     assert dg.is_capturing("no-such-app.exe") is False
 

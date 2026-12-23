@@ -160,6 +160,8 @@ DEFAULT_SETTINGS = {
         "process": "claude.exe",
         "limit_seconds": 120,
         "warn_before_seconds": 15,
+        # 既定の出力とは別に、この名前(一部でよい)の機器でも鳴らす。空なら使わない
+        "also_device": "",
     },
     # 外から呼ぶツール。空なら同梱のものを使う(presenter.html はこのフォルダにある)。
     # 別の場所に置いたものを使いたいときだけパスを書く。

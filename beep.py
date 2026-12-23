@@ -43,3 +43,89 @@ def play(kind: str = DEFAULT_KIND) -> bool:
     except RuntimeError as e:
         print(f"[tray-tools] 音を鳴らせません: {e}", file=sys.stderr)
         return False
+
+
+# ---------------------------------------------------------------
+# 決めた機器にも鳴らす(既定の出力がモニター等でも、耳元で気づけるように)
+# ---------------------------------------------------------------
+# (周波数, 長さ秒) の並び。周波数 0 は無音。
+_TONES = {
+    "error": ((880, 0.14), (0, 0.05), (660, 0.22)),
+    "ask": ((880, 0.12), (0, 0.06), (1175, 0.16)),
+}
+_TONE_DEFAULT = ((880, 0.18),)
+_playing = []       # 鳴り終わるまで捨てられないよう持っておく
+
+
+def tone_samples(kind, rate):
+    """合図の音の波形(-1〜1 の並び)。頭と尻は短くならして雑音を防ぐ。"""
+    import math
+    out = []
+    for freq, seconds in _TONES.get(kind, _TONE_DEFAULT):
+        count = int(rate * seconds)
+        edge = max(1, int(rate * 0.008))
+        for i in range(count):
+            gain = min(1.0, i / edge, (count - i) / edge)
+            out.append(0.35 * gain * math.sin(2 * math.pi * freq * i / rate)
+                       if freq else 0.0)
+    return out
+
+
+def pick_device(names, default_name, wanted):
+    """追加で鳴らす機器の番号。無い・すでに既定の出力なら None。
+
+    wanted は名前の一部でよい(「Loop120」など)。"""
+    wanted = (wanted or "").strip().lower()
+    if not wanted or wanted in (default_name or "").lower():
+        return None
+    return next((i for i, name in enumerate(names)
+                 if wanted in name.lower()), None)
+
+
+def play_also_on(kind, wanted, volume=1.0) -> bool:
+    """既定の出力とは別に、名前に wanted を含む機器でも鳴らす。
+
+    Windows の出力先の設定は変えない。鳴らしたら True。つながって
+    いないとき・既定の出力がその機器のときは何もしない。"""
+    if not wanted:
+        return False
+    try:
+        import array
+
+        from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+        from PySide6.QtMultimedia import (QAudio, QAudioFormat, QAudioSink,
+                                          QMediaDevices)
+        devices = QMediaDevices.audioOutputs()
+        index = pick_device(
+            [d.description() for d in devices],
+            QMediaDevices.defaultAudioOutput().description(), wanted)
+        if index is None:
+            return False
+        fmt = devices[index].preferredFormat()
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        channels = fmt.channelCount()
+        pcm = array.array("h")
+        for value in tone_samples(kind, fmt.sampleRate()):
+            pcm.extend([int(value * 32767)] * channels)
+        sink = QAudioSink(devices[index], fmt)
+        sink.setVolume(volume)
+        buffer = QBuffer(sink)
+        buffer.setData(QByteArray(pcm.tobytes()))
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        entry = (sink, buffer)
+
+        def done(state):
+            if state in (QAudio.State.IdleState, QAudio.State.StoppedState) \
+                    and entry in _playing:
+                _playing.remove(entry)
+                sink.stop()
+                sink.deleteLater()
+
+        _playing.append(entry)
+        sink.stateChanged.connect(done)
+        sink.start(buffer)
+        return True
+    except Exception as e:  # noqa: BLE001  音のために常駐を落とさない
+        print(f"[tray-tools] {wanted} で音を鳴らせません: {e}",
+              file=sys.stderr)
+        return False

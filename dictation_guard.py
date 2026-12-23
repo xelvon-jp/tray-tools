@@ -34,6 +34,7 @@ DEFAULTS = {
     "process": "claude.exe",
     "limit_seconds": 120,
     "warn_before_seconds": 15,
+    "also_device": "",
 }
 
 
@@ -49,6 +50,7 @@ def load_config(settings) -> dict:
     process = str(raw.get("process") or "").strip().lower()
     if process:
         config["process"] = process
+    config["also_device"] = str(raw.get("also_device") or "").strip()
     for name, low, high in (("limit_seconds", 10, 3600),
                             ("warn_before_seconds", 0, 600)):
         value = raw.get(name)
@@ -175,6 +177,7 @@ class DictationGuard(QObject):
         self._capturing = capturing or (lambda: is_capturing(self._process))
         self._clock = clock
         self._play = play
+        self._also_device = config.get("also_device") or ""
         self._state = GuardState(config["limit_seconds"],
                                  config["warn_before_seconds"])
         self._down_from = None
@@ -221,5 +224,8 @@ class DictationGuard(QObject):
         event = self._state.step(now, True, self._capturing())
         if event is None:
             return
-        self._play("ask" if event == "warn" else "error")
+        kind = "ask" if event == "warn" else "error"
+        self._play(kind)
+        if self._also_device:
+            beep.play_also_on(kind, self._also_device)
         self.alarm.emit(event)

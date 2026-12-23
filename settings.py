@@ -149,6 +149,18 @@ DEFAULT_SETTINGS = {
     "audio": {
         "devices": [],
     },
+    # 音声入力(押している間だけ録音する方式)が、押したままなのに止まったら音で知らせる
+    # (dictation_guard.py)。音声アイコンのメニューからも切り替えられる。
+    #   key … 見るキー。"right ctrl" / "right alt" / "right shift"
+    #   process … マイクを使うアプリの実行ファイル名
+    #   limit_seconds / warn_before_seconds … 自動で止まる長さと、その何秒前に予告するか
+    "dictation_guard": {
+        "enabled": False,
+        "key": "right ctrl",
+        "process": "claude.exe",
+        "limit_seconds": 120,
+        "warn_before_seconds": 15,
+    },
     # 外から呼ぶツール。空なら同梱のものを使う(presenter.html はこのフォルダにある)。
     # 別の場所に置いたものを使いたいときだけパスを書く。
     #

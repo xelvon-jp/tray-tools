@@ -15,9 +15,11 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 
+import dictation_guard
 import mic_control
 from picker import PickerWindow
 from qt_image import pil_to_qpixmap
+from settings import update_settings_section
 from toast import show_toast
 
 # eConsole/eMultimedia/eCommunications の全ロールに反映しないと、
@@ -384,6 +386,15 @@ class AudioFeature:
         self._rebuild_device_actions()
         self._mic_action = self.menu.addAction(mic_label, self.do_mic_toggle)
         self._mic_action.setCheckable(True)
+        # 音声入力(右 Ctrl 長押し)が、押したままなのに止まったら鳴らす。
+        self._guard = None
+        self._guard_config = dictation_guard.load_config(app_settings)
+        self._guard_action = self.menu.addAction("音声入力が止まったら音で知らせる")
+        self._guard_action.setCheckable(True)
+        self._guard_action.setChecked(self._guard_config["enabled"])
+        self._guard_action.toggled.connect(self._on_guard_toggled)
+        if self._guard_config["enabled"]:
+            self._start_guard()
         self.menu.addSeparator()
         # 繋がっているデバイスを選んで登録する窓を開く。IDは自動で埋まるので、
         # 別のPCへ移ったときも settings.json を手で書かなくて済む。
@@ -403,6 +414,30 @@ class AudioFeature:
 
     def hotkeys(self) -> dict:
         return {"audio_toggle": self.do_toggle, "mic_mute": self.do_mic_toggle}
+
+    def _start_guard(self):
+        if self._guard is None:
+            self._guard = dictation_guard.DictationGuard(self._guard_config)
+            self._guard.alarm.connect(self._on_guard_alarm)
+        self._guard.start()
+
+    def _on_guard_toggled(self, checked):
+        if checked:
+            self._start_guard()
+        elif self._guard is not None:
+            self._guard.stop()
+        try:
+            update_settings_section(
+                "dictation_guard", {"enabled": bool(checked)}, self.settings_path)
+        except Exception as e:  # noqa: BLE001  保存の失敗で常駐を落とさない
+            print(f"[tray-tools] 設定を保存できません: {e}", file=sys.stderr)
+
+    def _on_guard_alarm(self, kind):
+        if kind == "warn":
+            left = round(self._guard_config["warn_before_seconds"])
+            show_toast(f"音声入力\nあと約{left}秒で止まります")
+        else:
+            show_toast("音声入力が止まっています\nキーを離して、もう一度押してください")
 
     def _rebuild_device_actions(self):
         """メニューのデバイス行を今の self.devices から作り直す。

@@ -48,6 +48,7 @@ class Settings:
     text_popup: bool = False         # iPhone から届いたテキストを PC の小さな窓でプレビュー（コピーはボタンで）
     text_to_clipboard: bool = False  # iPhone から届いたテキストを PC のクリップボードへ自動で入れる
     share_pc_clipboard: bool = False  # iPhone から PC のクリップボードの文字を取得できるようにする
+    photo_popup: bool = True         # 画像が届いたら「付箋にする／文字を読み取る」の窓を出す（画像のときは通知の代わり）
     notify: bool = False             # 受信時のWindows通知
     heic_to_jpeg: bool = False       # HEIC→JPEG変換
     heic_keep_original: bool = True  # 変換元の HEIC を保存先の _heic フォルダに残す
@@ -105,6 +106,9 @@ single_image_open = false       # フォルダの代わりに画像そのもの�
 text_popup = true           # iPhone から届いたテキストを PC の画面右下の窓でプレビュー（「クリップボードにコピー」で明示的にコピー）
 text_to_clipboard = false   # true にすると、届いたテキストを PC のクリップボードへ自動で入れる
 share_pc_clipboard = true   # iPhone のページ・ショートカットから PC のクリップボードの文字を取れる
+
+# 画像が届いたら、画面右下に「付箋にする」「文字を読み取る」の窓を出す（このとき下の通知は出さない）
+photo_popup = true
 
 # 受信したらWindowsの通知を出す（クリックで受信フォルダが開く）
 notify = true

@@ -57,6 +57,8 @@ def received_folder(items: list[ReceivedFile]) -> Path:
     return items[-1].path.parent
 
 
+# photo_popup（Qt）で開ける形式。HEIC は変換後の JPEG が渡ってくる
+POPUP_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic", ".heif"}
 
 
@@ -72,7 +74,8 @@ class AfterBurst:
 
     - 画像1枚だけなら：クリップボードへ（single_image_clipboard）／フォルダの代わりに画像を開く（single_image_open）
     - それ以外：受信フォルダを Explorer で開く（open_folder。同じフォルダは1回だけ）
-    - 通知（notify。クリックで受信フォルダ）
+    - 画像があれば：「付箋にする」「文字を読み取る」の窓（photo_popup）
+    - 無ければ：通知（notify。クリックで受信フォルダ）
 
     設定はその都度 settings から読む（トレイのチェックで実行中に切り替わるため）。
     """
@@ -84,6 +87,7 @@ class AfterBurst:
         set_image: Callable[[Path], None] | None = None,
         toast: Callable[..., object] | None = None,
         reveal: Callable[[Path], None] | None = None,
+        photo_popup: Callable[[list[Path]], None] | None = None,
     ) -> None:
         self.settings = settings
         self._open = opener or (lambda p: os.startfile(p))
@@ -92,6 +96,9 @@ class AfterBurst:
         self._set_image = set_image
         self._toast = toast if toast is not None else _toast_in_subprocess
         self._reveal = reveal or reveal_in_explorer
+        if photo_popup is None:
+            from .photo_popup import open_popup as photo_popup
+        self._photo_popup = photo_popup
         self._opened: set[str] = set()
 
     def __call__(self, items: list[ReceivedFile]) -> None:
@@ -109,6 +116,14 @@ class AfterBurst:
             self._open(image.path)
         elif s.open_folder:
             self._reveal_once(items)
+
+        images = [it.path for it in items if it.path.suffix.lower() in POPUP_EXTS]
+        if images and s.photo_popup:
+            try:
+                self._photo_popup(images)
+                return
+            except Exception:
+                log.exception("写真の窓を出せませんでした（通知で知らせます）")
 
         if s.notify and self._toast:
             title, body = format_message(items, copied=copied)

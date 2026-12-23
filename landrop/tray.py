@@ -93,6 +93,7 @@ class TrayApp:
             Item("ビューアーを開く", lambda: self.app.state.board.open_viewer()),
             Item("最近のテキスト", pystray.Menu(self._recent_text_items)),
             pystray.Menu.SEPARATOR,
+            self._setting_item("写真が届いたら窓を出す（付箋・文字の読み取り）", "photo_popup"),
             Item("画像が1枚だけ届いたとき", None, enabled=False),
             self._setting_item("　クリップボードにコピー", "single_image_clipboard"),
             self._setting_item("　すぐ開く（フォルダの代わり）", "single_image_open"),

@@ -115,6 +115,16 @@
     <button id="tokenSave">保存</button>
   </section>
 
+  <section class="card" id="sendCard">
+    <label class="pick">
+      写真・ファイルを選んで送る
+      <input type="file" id="files" multiple>
+    </label>
+    <ul id="list"></ul>
+    <button id="send" hidden>送れなかった分をもう一度送る</button>
+    <p class="hint" id="summary"></p>
+  </section>
+
   <section class="card" id="textCard">
     <h2>テキスト</h2>
     <textarea id="textOut" placeholder="ここをタップ →「ペースト」で送れます"></textarea>
@@ -125,16 +135,6 @@
     <label class="hint"><input type="checkbox" id="autoSend"> 貼り付けたらすぐ送る</label>
     <p class="msg" id="textMsg"></p>
     <a id="pcLink" target="_blank" rel="noopener" hidden></a>
-  </section>
-
-  <section class="card" id="sendCard">
-    <label class="pick">
-      写真・ファイルを選ぶ
-      <input type="file" id="files" multiple>
-    </label>
-    <ul id="list"></ul>
-    <button id="send" disabled>送信</button>
-    <p class="hint" id="summary"></p>
   </section>
 
   <section class="card" id="galleryCard" hidden>
@@ -235,11 +235,11 @@
   $("reload").onclick = () => location.reload();
 
   $("files").onchange = (e) => {
-    if (sending) return;
-    queue = [...e.target.files].map((file) => ({ file, state: "wait", sent: 0 }));
+    const picked = [...e.target.files].map((file) => ({ file, state: "wait", sent: 0 }));
+    if (!picked.length) return;
+    queue = sending ? [...queue, ...picked] : picked;  // 送っている途中に選んだ分は、続けて送る
     render();
-    $("send").disabled = queue.length === 0;
-    $("summary").textContent = queue.length ? `${queue.length} 件 / ${fmt(queue.reduce((a, q) => a + q.file.size, 0))}` : "";
+    sendAll();
   };
 
   function render() {
@@ -292,10 +292,17 @@
     });
   }
 
-  $("send").onclick = async () => {
+  // 選んだらすぐ送る。ボタンは、失敗が残ったときだけ出す
+  async function sendAll() {
+    if (sending) return;
     sending = true;
-    $("send").disabled = true;
-    for (const q of queue) if (q.state !== "ok") await sendOne(q);
+    $("send").hidden = true;
+    for (const q of queue) if (q.state === "ng") q.state = "wait";
+    for (let q; (q = queue.find((x) => x.state === "wait"));) {
+      const done = queue.filter((x) => x.state === "ok" || x.state === "ng").length;
+      $("summary").textContent = `送信中… ${done + 1} / ${queue.length}`;
+      await sendOne(q);
+    }
     const ok = queue.filter((q) => q.state === "ok").length;
     $("summary").textContent = `${ok} / ${queue.length} 件 送信しました`;
     const sentMedia = queue.filter((q) => q.state === "ok" && q.id && isMedia(q.file));
@@ -303,9 +310,11 @@
     await loadFolders("r:0");  // 今送った分＝「直近」
     if (sentMedia.length) $("galleryCard").scrollIntoView({ behavior: "smooth", block: "start" });
     sending = false;
-    $("send").disabled = ok === queue.length;
+    $("send").hidden = ok === queue.length;
     $("files").value = "";
-  };
+    if (queue.some((q) => q.state === "wait")) sendAll();  // 後片付けの間に選ばれた分
+  }
+  $("send").onclick = sendAll;
 
   // ---- PCで表示（iPhone をリモコンにする） ----
   // 候補は「直近」「一つ前」の受信と、PC の日付フォルダから選ぶ

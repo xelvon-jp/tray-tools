@@ -11,6 +11,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import (
     QBuffer,
@@ -65,6 +66,7 @@ import ocr_win
 import rapture_fifo_core
 import rapture_fifo_dialog
 import rapture_ipc
+import rapture_export
 import rapture_ext
 import rapture_long
 import rapture_session
@@ -410,6 +412,7 @@ class CaptureWindow(QWidget):
         if old_long is not None:
             old_long.cancel()
         self._long_views = {}
+        self._split_parts = {}            # 分けて連番にした縦長のコマ → 分けたコマの frame_id
         self._long_target = None          # なめらかに送るときの行き先
         self._long_dragging = False
         self._phone_busy = False          # スマホへ送るの画面を開いている(開いている間は撮らない)
@@ -1274,6 +1277,16 @@ class CaptureWindow(QWidget):
             act = menu.addAction("この1枚を撮り直す（差し替え）")
             act.setEnabled(self._can_retake())
             actions[act] = self._retake_current
+        if not strip and self._current_is_long():
+            act = menu.addAction("縦長を分けて連番にする（1枚ずつ貼る用）")
+            act.setEnabled(self._fifo is None)
+            actions[act] = self._split_long
+            if ocr_win.available():
+                act = menu.addAction("縦長の文字をすべて取り出す（OCR）")
+                actions[act] = self._ocr_long
+        if self.session.active():
+            act = menu.addAction(f"PowerPoint に書き出す（{len(self.session.active())}枚）")
+            actions[act] = self._export_pptx
         act = menu.addAction("連番を詰める")
         act.setEnabled(self._compact_available())
         actions[act] = self._compact_sequence
@@ -1281,6 +1294,138 @@ class CaptureWindow(QWidget):
             act = menu.addAction("スマホへ送る（QR）")
             actions[act] = self._send_to_phone
         return actions
+
+    # --- 書き出し(rapture_export.py): PowerPoint・縦長の分割・縦長の文字 ---
+    def _current_is_long(self) -> bool:
+        frame = self.session.current()
+        return (frame is not None and not frame.excluded and not self._unsaved_view
+                and self._frame_is_long(frame))
+
+    def _frame_is_long(self, frame) -> bool:
+        return rapture_export.is_long(frame.width, frame.height, frame.frame_id in self._long_views)
+
+    @staticmethod
+    def _png_bytes(image: QImage) -> bytes:
+        buffer = QBuffer()
+        buffer.open(QIODevice.WriteOnly)
+        image.save(buffer, "PNG")
+        data = bytes(buffer.data())
+        buffer.close()
+        return data
+
+    @staticmethod
+    def _long_pieces(image: QImage, piece=None) -> list:
+        """縦長の絵を、文字の行を割らない所で上から順に切ったもの。"""
+        rows = rapture_export.split_rows(
+            rapture_long.image_to_array(image),
+            piece or image.width() * rapture_export.PIECE_RATIO)
+        return [image.copy(0, top, image.width(), bottom - top) for top, bottom in rows]
+
+    def _export_slides(self, missing: list):
+        """PowerPoint に渡す絵を1枚ずつ作る(描き込み込み)。読めないコマは missing へ。
+
+        分けて連番にした縦長の元は、分けた方が入るので飛ばす。"""
+        active = self.session.active()
+        for frame in active:
+            parts = self._split_parts.get(frame.frame_id)
+            if parts and any(f.frame_id in parts for f in active):
+                continue
+            image = self._load_frame_image(frame)
+            if image is None:
+                missing.append(Path(frame.path).name)
+                continue
+            marks = [a for a in self._annotations.get(frame.frame_id, [])
+                     if self.measure_in_output or not sticky_measure.is_measurement(a)]
+            info = {"dpr": frame.dpr, "name": Path(frame.path).stem}
+            if marks:
+                image = render_annotated(image, marks)
+            pieces = ([image] if not self._frame_is_long(frame)
+                      else self._long_pieces(image))
+            for piece in pieces:
+                if len(pieces) == 1 and not marks:
+                    data = Path(frame.path).read_bytes()    # 保存したファイルをそのまま入れる
+                else:
+                    data = self._png_bytes(piece)
+                yield dict(info, data=data, width=piece.width(), height=piece.height())
+
+    def _export_pptx(self):
+        """連番を、撮った順に1枚1スライドの .pptx にする。保存先は画像と同じフォルダ。"""
+        if not rapture_export.pptx_available():
+            show_toast("Rapture\nPowerPoint への書き出しには部品（python-pptx）が必要です\n"
+                       "setup.py をもう一度実行すると入ります")
+            return
+        QGuiApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            missing = []
+            folder = Path(self.session.active()[0].path).parent
+            path = rapture_session.unique_path(folder / f"{self.session_stem or 'capture'}.pptx")
+            count = rapture_export.write_pptx(path, self._export_slides(missing))
+        except Exception as e:  # noqa: BLE001  付箋のスロットから投げ切らない
+            show_toast(f"Rapture\nPowerPoint に書き出せませんでした\n{e}")
+            return
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        note = f"\n読めなかった {len(missing)} 枚は入っていません" if missing else ""
+        show_toast(f"Rapture\nPowerPoint に書き出しました（{count}枚）\n{path.name}{note}")
+        self._open_frame_location(SimpleNamespace(path=str(path)))
+
+    def _split_long(self):
+        """縦長のコマを切り分けて、続きの連番として保存する。元のコマは残す。
+
+        分けた1枚目を表示するので、そのまま FIFO 貼り付けモードを始めれば上から順に貼れる。"""
+        if not self._current_is_long() or self._capturing:
+            return
+        try:
+            self._flush_full()
+            source = self.session.current()
+            image = render_annotated(self.base_image, self._export_actions())
+            added = []
+            for piece in self._long_pieces(image):
+                piece.setDevicePixelRatio(source.dpr or 1.0)
+                number = self.session.next_number
+                path = save_image(piece, self.capture_settings, stem=self.session_stem, index=number)
+                if path is None:
+                    break
+                frame = self.session.add(path, number=number, width=piece.width(),
+                                         height=piece.height(), dpr=source.dpr)
+                self._thumbs[frame.frame_id] = self._make_thumb(piece)
+                self._annotations[frame.frame_id] = []
+                added.append(frame)
+            if not added:
+                show_toast("Rapture\n保存に失敗しました")
+                return
+            self.session_index = self.session.next_number - 1
+            self._split_parts[source.frame_id] = {f.frame_id for f in added}
+            self._commit_compaction()
+            self._last_saved_image = None
+            self._show_frame(added[0].frame_id, reset_zoom=True, select=False)
+            self._write_manifest()
+            show_toast(f"Rapture\n{len(added)}枚に分けました（-{added[0].number:03d} から）\n"
+                       "「FIFO 貼り付けモード」で上から順に貼れます")
+        except Exception as e:  # noqa: BLE001
+            show_toast(f"Rapture\n分けられませんでした\n{e}")
+
+    def _ocr_long(self):
+        """縦長の画像の文字を、上から少しずつ読んでつなぐ。
+
+        一度に読ませると大きさの上限で縮められて化けるので、行の間で切って読む。"""
+        try:
+            self._flush_full()
+            pngs = [self._png_bytes(self._ocr_target_image(p, 2.0))
+                    for p in self._long_pieces(self.base_image, 1500)]
+        except Exception as e:  # noqa: BLE001
+            show_toast(f"Rapture\nOCR の準備に失敗しました\n{e}")
+            return
+        show_toast(f"Rapture\n文字を読み取っています…（{len(pngs)}回に分けて読みます）")
+
+        def work():
+            try:
+                texts = [ocr_win.recognize_png(png) for png in pngs]
+                self._ocr_bridge.done.emit("\n".join(t for t in texts if t))
+            except Exception as e:  # noqa: BLE001
+                self._ocr_bridge.done.emit(e)
+
+        threading.Thread(target=work, daemon=True).start()
 
     # --- この1枚を撮り直す(差し替え) ---
     def _can_retake(self) -> bool:
@@ -2456,7 +2601,7 @@ class CaptureWindow(QWidget):
             return
         self._run_ocr(self.base_image.copy(rect))
 
-    def _ocr_target_image(self, source):
+    def _ocr_target_image(self, source, min_scale: float = 0.0):
         """OCR に渡す絵を用意する。Windows OCR は白地に黒文字・大きめの
         文字が得意なので、地が暗ければ反転し、小さい絵は広げる
         (判断は ocr_win の純関数。暗い画面の一覧が化けた実例からの対策)。"""
@@ -2470,6 +2615,8 @@ class CaptureWindow(QWidget):
         if ocr_win.needs_invert(mean):
             image.invertPixels()
         scale = ocr_win.ocr_scale(image.width(), image.height())
+        if scale < min_scale:
+            scale = min(min_scale, 10000 / max(image.width(), image.height()))
         if scale != 1.0:
             image = image.scaled(round(image.width() * scale),
                                  round(image.height() * scale),

@@ -26,6 +26,9 @@ py7zr
 # 標準の zipfile で足りる。無くても落ちはしない(AES の ZIP を開こうとしたときに
 # 「pyzipper が必要です」と出るだけ)。
 pyzipper
+# 付箋の連番を PowerPoint(.pptx)に書き出す(rapture_export.py)。PowerPoint 本体は要らない。
+# 無くても落ちはしない(書き出そうとしたときに「部品が必要です」と出るだけ)。
+python-pptx
 # 任意: 背景透過(bg_remove.py)の「AIで抜く」を使うときだけ。無くても他は動く
 # (無ければボタンが押せなくなるだけ)。初回の import に数十秒かかる。
 # setup.py が途中で入れるか聞く(--with-ai / --no-ai で省略可)。

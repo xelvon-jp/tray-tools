@@ -82,8 +82,8 @@ def test_menu_items_by_environment():
     assert "スマホへ送る（QR）" in menu_texts(window)[0]
     set_settings(window, environment=1, rapture_ext={"phone_send": False})
     assert "スマホへ送る（QR）" not in menu_texts(window)[0]
-    by_text, _ = menu_texts(window, strip=True)                # 帯のメニューは詰めるだけ
-    assert list(by_text) == ["連番を詰める"]
+    by_text, _ = menu_texts(window, strip=True)                # 帯のメニューは連番全体の操作だけ
+    assert list(by_text) == ["PowerPoint に書き出す（2枚）", "連番を詰める"]
     window.close()
 
 

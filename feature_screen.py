@@ -1473,6 +1473,9 @@ class ScreenFeature:
         if self.text_editor is not None:
             if path:
                 self.text_editor.open_path(path)
+            if self.text_editor.isMinimized():      # 最大化だったものは最大化に戻る
+                self.text_editor.setWindowState(
+                    self.text_editor.windowState() & ~Qt.WindowState.WindowMinimized)
             self.text_editor.raise_()
             self.text_editor.activateWindow()
             return
@@ -1489,6 +1492,8 @@ class ScreenFeature:
         window.closed.connect(self._on_text_editor_closed)
         self.text_editor = window
         window.show()
+        window.raise_()
+        window.activateWindow()
 
     def _save_editor_settings(self, updates):
         """エディタの表示・フォント・正規表現の変更を editor 節へ保存する

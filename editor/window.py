@@ -172,7 +172,7 @@
 # 開くので、そのままだとタスクバーで開いた側のアプリと同じボタン
 # にまとめられてしまう。初回表示時(showEvent)に、窓へ EDDy 専用の
 # AppUserModelID(TASKBAR_APP_ID)を書いて独立したボタンにする
-# (Windows のみ。filer_shell.set_window_app_id 経由)。
+# (Windows のみ。filer_shell.set_taskbar_identity 経由)。
 #
 # 落ちないための作法(このリポジトリの決まり):
 #   - 外と触る入口(ファイル読み書き・送信)は例外を利用者への文にする。
@@ -188,6 +188,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from PySide6.QtCore import (
@@ -844,6 +845,15 @@ def _draw_toolbar_icon(kind):
         painter.drawEllipse(2, 2, 12, 12)
     painter.end()
     return QIcon(pixmap)
+
+
+def _taskbar_icon_file(root: Path) -> Path:
+    """固定したボタンが参照するアイコンの実ファイル。無いか古ければ作る。"""
+    path = root / "icons" / "eddy.ico"
+    blob = editor_icon.ico_bytes()
+    if not path.exists() or path.read_bytes() != blob:
+        path.write_bytes(blob)
+    return path
 
 
 class EditorWindow(QMainWindow):
@@ -4300,16 +4310,24 @@ class EditorWindow(QMainWindow):
 
         EDDy の窓は常駐・あっふ と同じプロセスで開くため、付けないと
         タスクバーで開いた側のアプリと同じボタンにまとめられてしまう。
-        窓ごとにIDを書けば、EDDy は独立したボタンとグループになる
-        (filer_shell.set_window_app_id。Relaunch* は書かないので、
-        ピン留めからの再起動は対象外)。Windows でなければ何もしない。
-        付けられなくても編集は止めない。"""
+        窓ごとにIDを書けば、EDDy は独立したボタンとグループになる。
+        あわせて、タスクバーに固定(ピン留め)されたときの起動コマンド・
+        アイコン・名前も書く。書かないと Python 本体が固定されて、
+        押しても EDDy は開かない。起動係は eddy_launch.py(開いて
+        いれば前に出し、無ければ常駐に開いてもらう)。
+        Windows でなければ何もしない。付けられなくても編集は止めない。"""
         if sys.platform != "win32":
             return
         try:
             import filer_shell
+            import traytools_send
 
-            filer_shell.set_window_app_id(int(self.winId()), TASKBAR_APP_ID)
+            here = Path(__file__).resolve().parent.parent
+            filer_shell.set_taskbar_identity(
+                int(self.winId()), TASKBAR_APP_ID,
+                f'"{traytools_send.pythonw_executable()}" '
+                f'"{here / "eddy_launch.py"}"',
+                str(_taskbar_icon_file(here)), APP_NAME)
         except Exception:  # noqa: BLE001  身元が付かないだけ。操作は止めない
             pass
 

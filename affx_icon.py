@@ -139,8 +139,6 @@ def ico_bytes() -> bytes:
     QPixmap の ICO 保存は 256px の BMP が1個だけで、小さい表示では
     潰れて汚く見える。各サイズを描画して PNG のまま格納するのが
     Windows の作法。"""
-    import struct
-
     from PySide6.QtCore import QBuffer, QIODevice
 
     blobs = []
@@ -154,9 +152,16 @@ def ico_bytes() -> bytes:
         else:
             render(size).save(buf, "PNG")
         blobs.append(bytes(buf.data()))
+    return pack_ico(ICO_SIZES, blobs)
+
+
+def pack_ico(sizes, blobs) -> bytes:
+    """大きさごとの PNG を1つの .ico にまとめる(EDDy の editor_icon も使う)。"""
+    import struct
+
     out = bytearray(struct.pack("<HHH", 0, 1, len(blobs)))
     offset = 6 + 16 * len(blobs)
-    for size, blob in zip(ICO_SIZES, blobs):
+    for size, blob in zip(sizes, blobs):
         out += struct.pack("<BBBBHHII",
                            size if size < 256 else 0,
                            size if size < 256 else 0,

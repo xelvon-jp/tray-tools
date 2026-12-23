@@ -555,7 +555,44 @@ def set_window_app_id(hwnd: int, app_id: str) -> None:
     """窓に AppUserModelID だけを書く。
 
     タスクバーはプロセスのアプリIDで窓をまとめるので、同じプロセスの
-    別の窓(EDDy など)を別アプリとして扱わせたいときに使う。
+    別の窓を別アプリとして扱わせたいときに使う。
     Relaunch* は書かないので、ピン留めからの再起動は対象にしない
     (グループ分けだけが目的)。失敗したら例外を上げる(呼び出し側で握る)。"""
     _set_window_properties(hwnd, ((_PID_APP_ID, app_id),))
+
+
+def _window_property(hwnd: int, pid: int) -> str:
+    """窓のプロパティストアから System.AppUserModel の文字列を1つ読む。無ければ ''。
+    COM の初期化は呼ぶ側で済ませておくこと(Qt のプロセスでは済んでいる)。"""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.SHGetPropertyStoreForWindow.argtypes = [
+        wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p]
+    shell32.SHGetPropertyStoreForWindow.restype = ctypes.c_long
+    iid = _guid(_IID_IPROPERTYSTORE)
+    store = ctypes.c_void_p()
+    if shell32.SHGetPropertyStoreForWindow(
+            hwnd, ctypes.byref(iid), ctypes.byref(store)) != 0 or not store:
+        return ""
+    try:
+        get_value = _vtable_func(
+            store, 5, ctypes.c_long,
+            ctypes.POINTER(_PROPERTYKEY), ctypes.c_void_p)
+        key = _PROPERTYKEY(_guid(_APPUSERMODEL_FMTID), pid)
+        variant = (ctypes.c_ubyte * 24)()
+        if get_value(store, ctypes.byref(key), variant) != 0:
+            return ""
+        kind = ctypes.cast(variant, ctypes.POINTER(wintypes.USHORT))[0]
+        text = ctypes.cast(ctypes.byref(variant, 8),
+                           ctypes.POINTER(ctypes.c_void_p))[0]
+        value = ctypes.wstring_at(text) if kind == _VT_LPWSTR and text else ""
+        clear = ctypes.WinDLL("ole32").PropVariantClear
+        clear.argtypes = [ctypes.c_void_p]
+        clear(variant)
+        return value
+    finally:
+        _vtable_func(store, 2, ctypes.c_ulong)(store)
+
+
+def window_app_id(hwnd: int) -> str:
+    """窓に付いている AppUserModelID。付いていなければ ''。"""
+    return _window_property(hwnd, _PID_APP_ID)

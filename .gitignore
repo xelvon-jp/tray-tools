@@ -15,9 +15,10 @@ tomorrow_memo.json
 __pycache__/
 *.pyc
 
-# あっふのアイコンは起動時にコードから生成される(icons/affx.ico)。
+# あっふと EDDy のアイコンは起動時にコードから生成される。
 # 生成物なので追跡しない。
 icons/affx.ico
+icons/eddy.ico
 
 # venv は %USERPROFILE%\.venvs\tray-tools に作る。中に作られた場合の保険。
 venv/

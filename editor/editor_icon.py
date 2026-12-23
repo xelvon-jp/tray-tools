@@ -108,3 +108,21 @@ def qicon() -> QIcon:
     for size in _SIZES:
         icon.addPixmap(render(size))
     return icon
+
+
+ICO_SIZES = (16, 20, 24, 32, 48, 64, 128, 256)
+
+
+def ico_bytes() -> bytes:
+    """タスクバーに固定したときに使う .ico(複数サイズ)のバイト列。"""
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    import affx_icon
+
+    blobs = []
+    for size in ICO_SIZES:
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        render(size).save(buf, "PNG")
+        blobs.append(bytes(buf.data()))
+    return affx_icon.pack_ico(ICO_SIZES, blobs)

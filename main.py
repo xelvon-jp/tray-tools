@@ -353,6 +353,9 @@ def _build_command_handlers(features) -> dict:
         #
         #   traytools_send.py feature calculator
         "feature": lambda args, reply: reply(_feature_command(screen, args)),
+        # タスクバーに固定した EDDy のボタン(eddy_launch.py)から。EDDy の窓は常駐の中で
+        # 開くので、この口に載せる。ファイルは受け取らない(開くだけ)。
+        "eddy": lambda args, reply: reply(_eddy_command(screen)),
         # スリープ抑止の入切。長い処理を外から回すとき、始める前に掛けて終わったら
         # 外す、という使い方ができる(席を外している間に寝られると処理が止まるため)。
         #
@@ -556,6 +559,12 @@ def _feature_command(screen, args) -> str:
     if screen.run_feature_item(key):
         return f"OK 機能を実行しました: {key}"
     return f"ERR 機能を実行できませんでした: {key}"
+
+
+def _eddy_command(screen) -> str:
+    """EDDy を開く。開いていれば前に出す。"""
+    screen.start_text_editor()
+    return "OK EDDy を開きました"
 
 
 def _sleep_command(screen, args) -> str:

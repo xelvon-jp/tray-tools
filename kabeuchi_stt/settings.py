@@ -33,6 +33,8 @@ DEFAULTS: dict = {
     "silence_stop_peak_dbfs": -50.0,  # これ未満のピークが続けば「無音」とみなす
     "model_idle_release_sec": 600, # モデルをメモリに保持する、最後の使用からの秒数（0=すぐ解放）
     "hotkey_record": "",           # 例 "Ctrl+Alt+F9"（空=未割り当て）。常用アプリと衝突しないこと
+    "ptt_key": "right shift",      # 押している間だけ音声入力（ptt.py）のキー: right shift / right ctrl / right alt
+    "ptt_engine": "auto",          # その認識: auto（Parakeet と Whisper を照合。無ければ Whisper）/ parakeet（速さ優先）/ whisper
     "hotkey_show": "",             # 窓の表示/非表示
     "mic_low_peak_dbfs": -30.0,    # ピークがこれ未満が続くと「小さすぎ」
     "mic_clip_ratio": 0.001,       # ±満杯サンプルの割合がこれを超えると「音割れ」

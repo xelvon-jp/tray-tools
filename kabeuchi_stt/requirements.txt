@@ -4,3 +4,5 @@ faster-whisper
 sounddevice
 numpy
 PySide6
+# 任意: 押している間だけ音声入力（ptt.py）を速くする。models/parakeet-ja にモデルも必要（ptt_parakeet.py）
+# sherpa-onnx

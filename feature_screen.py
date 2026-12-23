@@ -39,6 +39,7 @@ from settings import update_settings, update_settings_section
 import unified_picker
 import explorer_nav
 import claude_progress
+import claude_usage
 import claude_status
 import filer_everything
 import filer_launch
@@ -482,6 +483,9 @@ class ScreenFeature:
         self._claude_progress = None
         self._claude_progress_enabled = bool(
             claude_progress.load_state().get("enabled", True))
+        # 利用枠(5時間・週間)の行。記録を読む係は、出す間だけ別スレッドで動かす。
+        self._claude_usage_enabled = bool(claude_progress.load_state().get("usage", True))
+        self._claude_usage_reader = claude_usage.Reader()
         self._claude_timer = QTimer()
         self._claude_timer.timeout.connect(self._poll_claude_status)
         self._claude_timer.start(CLAUDE_STATUS_INTERVAL_MS)
@@ -3496,18 +3500,25 @@ class ScreenFeature:
         copilot = self._read_copilot_turn()
         muse = self._read_muse_bridge()
         events = self._read_bridge_events()
+        usage = None
+        if self._claude_progress_enabled and self._claude_usage_enabled:
+            self._claude_usage_reader.start()   # 動いていれば何もしない
+            usage = self._claude_usage_reader.latest()
+        else:
+            self._claude_usage_reader.stop()
         if not self._claude_progress_enabled:
             if self._claude_progress is not None:
                 self._claude_progress.set_entries([], None, None)
             return
         if self._claude_progress is None:
-            if not self._claude_entries and copilot is None and muse is None:
+            if (not self._claude_entries and copilot is None and muse is None
+                    and usage is None):
                 return   # 出すものが無いうちは窓を作らない
             self._claude_progress = claude_progress.ClaudeProgressPanel(
                 on_open=self._open_claude_session, on_remove=self._remove_claude_session,
                 on_open_copilot=self._activate_copilot)
         self._claude_progress.set_entries(self._claude_entries, copilot, muse,
-                                          events=events)
+                                          events=events, usage=usage)
 
     def _open_claude_session(self, entry):
         """そのセッションをデスクトップアプリで開く(メニューとパネルの行から)。"""
@@ -3524,6 +3535,14 @@ class ScreenFeature:
             claude_status.remove(entry)
             self._claude_entries = claude_status.list_sessions()
             self._refresh_state()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+
+    def _toggle_claude_usage(self, checked):
+        try:
+            self._claude_usage_enabled = bool(checked)
+            claude_progress.save_state({"usage": self._claude_usage_enabled})
+            self._update_claude_progress()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
 
@@ -3616,6 +3635,11 @@ class ScreenFeature:
             panel.setChecked(self._claude_progress_enabled)
             # addAction(文字, 関数) だと checked が渡らないので triggered で受ける。
             panel.triggered.connect(self._toggle_claude_progress)
+            usage = menu.addAction("📈 利用枠（5時間・週間）を表示")
+            usage.setCheckable(True)
+            usage.setChecked(self._claude_usage_enabled)
+            usage.setEnabled(self._claude_progress_enabled)
+            usage.triggered.connect(self._toggle_claude_usage)
             menu.addAction("🌉 ブリッジを開く", self._show_bridge)
             size_menu = menu.addMenu("🌉 ブリッジの大きさ")
             current_size = (self._claude_progress.bridge_size()

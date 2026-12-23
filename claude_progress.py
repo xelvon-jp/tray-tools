@@ -33,6 +33,10 @@
 # ひろげると、見張りの休止／再開(合図ファイル bridge_control を切り替えるだけ。
 # 従うのは見張り側)。全員待機中(Muse も Claude も指示待ち)は枠がゆっくり明滅する。
 #
+# 利用枠(5時間・週間)の行も相乗りする: claude_usage が記録から計算した結果を
+# feature_screen が渡し、いちばん下に出す(絵は claude_usage_view)。クリックで1行に
+# たたむ／ひろげる(覚える)。入切はトレイの💬メニュー。いまの5時間枠が無ければ出ない。
+#
 # 取り次ぎ依頼(req-*)の進捗行も相乗りする: 同じ状態ファイルの requests を
 # muse_bridge_status.request_rows(純関数)で整え、ブリッジ行の下に出す。バーは
 # 段階(送信→検知→保存→受領→完了)の進み具合。失敗の行は ✕ で消すまで残る
@@ -55,6 +59,8 @@ from PySide6.QtWidgets import QMenu, QWidget
 
 import bridge_control as bctl
 import claude_status as cs
+import claude_usage as cu
+import claude_usage_view as cuv
 import coop_stage
 import coop_view as cv
 import muse_bridge_status as mbs
@@ -297,6 +303,8 @@ def req_rows(data, now=None) -> list:
 
 
 def row_height(row) -> int:
+    if row.get("_usage"):
+        return cuv.height(row.get("_collapsed"))
     if row.get("_coop"):
         return (coop_stage.COOP_COLLAPSED_HEIGHT if row.get("_collapsed")
                 else coop_stage.coop_height(row.get("_size") or "large"))
@@ -328,6 +336,8 @@ class ClaudeProgressPanel(QWidget):
         self._entries = []
         self._copilot = None
         self._muse = None
+        self._usage = None   # 利用枠(claude_usage.build の結果)
+        self._usage_collapsed = bool(load_state(state_path).get("usage_collapsed"))
         self._events = []   # やり取りの記録(bridge_journal)。ステージの飛行とテープ用
         # ✕で閉じた Copilot の手番(状態, 開始時刻)。同じ手番の間は出さない。
         self._copilot_dismissed = None
@@ -364,14 +374,16 @@ class ClaudeProgressPanel(QWidget):
         self._timer.timeout.connect(self._tick)
 
     # -- 中身 ------------------------------------------------------------
-    def set_entries(self, entries, copilot=None, muse=None, events=None) -> None:
+    def set_entries(self, entries, copilot=None, muse=None, events=None, usage=None) -> None:
         """feature_screen から、読んだばかりの一覧を受け取る。
 
         copilot は Copilot の手番(read_turn_status の戻り)。あれば先頭に
         1行だけ相乗りさせる(背面・最小化でも見えるようにするのが目的)。
         muse は Muse 見張りの状態(muse_bridge_status.read の戻り)。
         あれば Copilot の次に1行だけ相乗りさせる。events はやり取りの
-        記録(bridge_journal)のレコード列(ステージの飛行とテープ用)。"""
+        記録(bridge_journal)のレコード列(ステージの飛行とテープ用)。
+        usage は利用枠(claude_usage.build の結果)。あればいちばん下に出す。"""
+        self._usage = usage
         self._entries = list(entries or [])
         self._copilot = copilot
         self._muse = muse
@@ -418,7 +430,9 @@ class ClaudeProgressPanel(QWidget):
             self._req_dismissed &= {r["key"] for r in all_reqs}
             reqs = [r for r in all_reqs if r["key"] not in self._req_dismissed]
             rows = (([head] if head else []) + ([muse] if muse else []) + reqs
-                    + rows_to_show(self._entries, now, self._first_seen_done))
+                    + rows_to_show(self._entries, now, self._first_seen_done)
+                    + ([{"_usage": True, "snapshot": self._usage,
+                         "_collapsed": self._usage_collapsed}] if self._usage else []))
             if not rows:
                 self._rows = []
                 self._timer.stop()
@@ -454,7 +468,8 @@ class ClaudeProgressPanel(QWidget):
             # たたんでいる間は絵が無いので回さない(経過時間は3秒ごとの受け取りで進む)。
             # 取り次ぎ依頼の行は、進行中のものは経過が進むので回す。
             if any((not r.get("_compact") and not r.get("_copilot")
-                    and not r.get("_muse") and not r.get("_req"))
+                    and not r.get("_muse") and not r.get("_req")
+                    and not r.get("_usage"))
                    or (r.get("_copilot")
                        and r["state"] in ("responding", "waiting_ai"))
                    or (r.get("_coop") and not r.get("_collapsed"))
@@ -561,7 +576,7 @@ class ClaudeProgressPanel(QWidget):
         for index, entry in enumerate(self._rows):
             try:
                 self._paint_row(p, entry, self._row_rect(index), now, index == self._hover)
-                if not entry.get("_coop"):   # 連携ステージ行は ✕ の代わりにたたむボタン(行の中で描く)
+                if not entry.get("_coop") and not entry.get("_usage"):   # 連携ステージ行は ✕ の代わりにたたむボタン(行の中で描く)
                     self._paint_close(p, index)
             except Exception:  # noqa: BLE001  paintEvent で投げ切ると常駐ごと落ちる。その行はその回だけ描かない
                 import traceback
@@ -575,6 +590,8 @@ class ClaudeProgressPanel(QWidget):
         rect = self._row_rect(index)
         if self._rows[index].get("_coop"):
             return coop_stage.toggle_rect(rect)   # ✕ の位置にあるたたむ／ひろげるボタン
+        if self._rows[index].get("_usage"):
+            return cuv.toggle_rect(rect)
 
         right = rect.right() - PAD_X // 2
         if self._rows[index].get("_compact"):
@@ -605,6 +622,10 @@ class ClaudeProgressPanel(QWidget):
         p.drawLine(box.right() - inset, box.top() + inset, box.left() + inset, box.bottom() - inset)
 
     def _paint_row(self, p, entry, rect, now, hover):
+        if entry.get("_usage"):
+            cuv.paint(p, rect, entry["snapshot"], entry["_collapsed"], hover,
+                      self._name_font, self._sub_font)
+            return
         if entry.get("_coop"):
             view = cv.coop_view(entry["muse"], entry["entries"], now,
                                  paused=bool(entry.get("paused")),
@@ -978,7 +999,7 @@ class ClaudeProgressPanel(QWidget):
             self._hover, self._hover_close = hover, hover_close
             self._hover_pause = hover_pause
             row = self._rows[hover] if 0 <= hover < len(self._rows) else {}
-            jumpable = cs.jump_url(row) or (
+            jumpable = cs.jump_url(row) or row.get("_usage") or (
                 row.get("_copilot") and self._on_open_copilot is not None)
             self.setCursor(Qt.PointingHandCursor
                            if jumpable or hover_close >= 0 or hover_pause >= 0
@@ -988,6 +1009,8 @@ class ClaudeProgressPanel(QWidget):
                                 else "見張りを休止する")
             elif hover_close >= 0 and self._rows[hover_close].get("_coop"):
                 self.setToolTip("ひろげる" if self._coop_collapsed else "たたむ")
+            elif row.get("_usage"):
+                self.setToolTip(cu.tooltip(row["snapshot"]))
             else:
                 self.setToolTip("")
             self.update()
@@ -1089,6 +1112,9 @@ class ClaudeProgressPanel(QWidget):
                 self._pause_rect(index).adjusted(-3, -3, 3, 3).contains(pos)):
             self._toggle_watch_pause(index)
             return
+        if 0 <= index < len(self._rows) and self._rows[index].get("_usage"):
+            self.toggle_usage()
+            return
         # ✕ は少し広めに当たりを取る(小さいので押し損ねると、その行を開いてしまう)
         if 0 <= index < len(self._rows) and self._close_rect(index).adjusted(
                 -3, -3, 3, 3).contains(pos):
@@ -1153,6 +1179,13 @@ class ClaudeProgressPanel(QWidget):
             traceback.print_exc()
         self._entries = [e for e in self._entries
                          if (e.get("session_id") or e.get("_path")) != key]
+        self._hover = self._hover_close = -1
+        self._tick()
+
+    def toggle_usage(self):
+        """利用枠の行をたたむ／ひろげる。"""
+        self._usage_collapsed = not self._usage_collapsed
+        save_state({"usage_collapsed": self._usage_collapsed}, self._state_path)
         self._hover = self._hover_close = -1
         self._tick()
 

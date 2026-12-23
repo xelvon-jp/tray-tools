@@ -664,7 +664,31 @@ def test_stealth_strip_follows_normal_position():
     panel.hide()
 
 
-ALL_TESTS = [test_muse_row, test_panel_shows_muse_row,
+def test_usage_row_collapse_and_paint():
+    from PySide6.QtWidgets import QApplication
+
+    import claude_usage as cu
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    now = time.time()
+    events = [(now - 7200, "sonnet", 5), (now - 1800, "opus", 20)]
+    anchors = [(now - 600, (50, now + 7200), (13, now + 5 * 86400))]
+    path = _state_path()
+    panel = _new_panel(path)
+    for snapshot in (cu.build(events, anchors, now), cu.build(events, [], now)):
+        panel.set_entries([], usage=snapshot)
+        assert [bool(r.get("_usage")) for r in panel._rows] == [True]
+        assert not panel.grab().isNull()
+    tall = cp.panel_height(panel._rows)
+    panel.toggle_usage()
+    assert cp.panel_height(panel._rows) < tall
+    assert not panel.grab().isNull()
+    assert _new_panel(path)._usage_collapsed   # 覚えている
+    assert not panel._timer.isActive()   # 止まった絵なので回さない
+    panel.set_entries([])
+    assert panel._rows == []
+
+
+ALL_TESTS = [test_usage_row_collapse_and_paint, test_muse_row, test_panel_shows_muse_row,
              test_muse_kind_row_and_dismiss_key, test_coop_row,
              test_panel_coop_all_tones_paint, test_panel_coop_cannot_be_dismissed,
              test_coop_collapse_toggle_and_persist, test_coop_collapsed_all_tones_paint,

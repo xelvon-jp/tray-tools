@@ -106,6 +106,44 @@ def mime_is_excluded(mime, win_available=win_format_available) -> bool:
     return ch.is_excluded(has, read)
 
 
+def set_raw_text(text: str) -> bool:
+    """文字を、改行に手を加えずにクリップボードへ載せる(CF_UNICODETEXT だけ)。"""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+        user32.OpenClipboard.restype = ctypes.c_bool
+        user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        data = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+        handle = kernel32.GlobalAlloc(0x0002, len(data))    # GMEM_MOVEABLE
+        pointer = kernel32.GlobalLock(handle) if handle else None
+        if not pointer:
+            return False
+        ctypes.memmove(pointer, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        if not user32.OpenClipboard(None):
+            kernel32.GlobalFree(handle)
+            return False
+        try:
+            user32.EmptyClipboard()
+            if user32.SetClipboardData(13, handle):         # CF_UNICODETEXT
+                return True
+            kernel32.GlobalFree(handle)
+            return False
+        finally:
+            user32.CloseClipboard()
+    except (AttributeError, OSError) as e:
+        print(f"[tray-tools] クリップボードへ載せられません: {e}", file=sys.stderr)
+        return False
+
+
 def _png_bytes(image: QImage) -> bytes:
     buffer = QBuffer()
     buffer.open(QIODevice.WriteOnly)
@@ -188,6 +226,7 @@ class ClipboardHistoryController(QObject):
         self._foreground = foreground or foreground_pid
         self._own_pid = own_pid if own_pid is not None else os.getpid()
         self._win_available = win_format_available  # テストで差し替える
+        self._put_raw = set_raw_text                # 同上
 
         self.config = ch.load_config(self.app_settings)
         self.history = ch.ClipboardHistory(
@@ -296,6 +335,24 @@ class ClipboardHistoryController(QObject):
             QTimer.singleShot(PASTE_FIRST_DELAY_MS, lambda: self._paste_when_ready(0))
         return True
 
+    def pick_text(self, text: str, newline: str, paste: bool) -> bool:
+        """変換した文字(改行は \\n)を newline の改行で載せ、paste なら貼る。履歴には足さない。"""
+        entry = ch.Entry(kind=ch.KIND_TEXT, text=text)
+        if newline == "\n" and "\n" in text:
+            # Qt は載せるときに必ず CRLF へ直すので、LF のままなら Win32 で直接載せる。
+            ok = self._put_raw(text)
+            if ok:
+                self.guard.mark(entry.signature())
+        else:
+            ok = self.apply_entry(entry)
+        if not ok:
+            self._notify("クリップボード履歴", "クリップボードへ載せられませんでした")
+            return False
+        self.close_window()
+        if paste:
+            QTimer.singleShot(PASTE_FIRST_DELAY_MS, lambda: self._paste_when_ready(0))
+        return True
+
     def _paste_when_ready(self, tries: int) -> None:
         """窓を閉じて直前の窓が前面に戻ったのを確かめてから Ctrl+V を送る。
 
@@ -334,6 +391,19 @@ class ClipboardHistoryController(QObject):
         window.closed.connect(self._on_window_closed)
         self.window = window
         window.show()
+
+    def show_popup(self) -> None:
+        """手元に出す小窓。もう出ていれば(大きい窓でも)それを前に出す。"""
+        if self.window is not None:
+            self.show_window()
+            return
+        import clipboard_popup
+        caret = clipboard_popup.caret_position()    # 窓を出す前に、前面のアプリへ聞く
+        popup = clipboard_popup.ClipboardPopup(
+            self, anchor=clipboard_popup.to_logical(*caret) if caret else None)
+        popup.closed.connect(self._on_window_closed)
+        self.window = popup
+        popup.show()
 
     def close_window(self) -> None:
         window = self.window

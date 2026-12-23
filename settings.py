@@ -743,12 +743,12 @@ DEFAULT_SETTINGS = {
         "color_picker": "ctrl+alt+c",
         "always_on_top": "ctrl+alt+t",
         "snippet_picker": "ctrl+alt+v",
-        # クリップボード履歴の窓と FIFO 貼り付けのオン/オフ。ctrl+alt+v(定型文)・
-        # ctrl+alt+f(画面ミラーの一時停止)の「Shift を足した」形。keyboard は押している
+        # クリップボード履歴の小窓(V の隣の X)と FIFO 貼り付けのオン/オフ。FIFO は
+        # ctrl+alt+f(画面ミラーの一時停止)に「Shift を足した」形。keyboard は押している
         # キーの集合が完全一致したときだけ発火するので、Shift の有無で別物として扱われ、
         # 衝突しない。FIFO の巻き戻し・1つ飛ばす・空にするは既定では未割り当て(メニューと
         # 窓のボタンから呼べる。使うなら settings.json の hotkeys に組み合わせを書く)。
-        "clipboard_history": "ctrl+alt+shift+v",
+        "clipboard_history": "ctrl+alt+x",
         "clipboard_fifo": "ctrl+alt+shift+f",
         "clipboard_fifo_rewind": "",
         "clipboard_fifo_skip": "",

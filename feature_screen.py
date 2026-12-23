@@ -1372,7 +1372,7 @@ class ScreenFeature:
         if self.clip_history is None:
             self._notify("クリップボード履歴", "起動時に初期化できなかったため使えません")
             return
-        self.clip_history.show_window()
+        self.clip_history.show_popup()
 
     def _stop_clipboard_fifo_for_rapture(self):
         """Rapture FIFO を始める前に、クリップボード FIFO がオンなら止める(同時にオンにしない)。"""

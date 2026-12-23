@@ -1044,11 +1044,24 @@ Windows 11 のタスクバー時計に合わせて2行（上に時刻、下に�
 
 | ホットキー（既定） | 動き |
 |---|---|
-| `Ctrl+Alt+Shift+V` | 履歴の窓を開く（`hotkeys.clipboard_history`） |
+| `Ctrl+Alt+X` | 履歴の**小窓**を手元に出す（`hotkeys.clipboard_history`） |
 | `Ctrl+Alt+Shift+F` | FIFO 貼り付けのオン/オフ（`hotkeys.clipboard_fifo`） |
 | （未割り当て） | FIFO の「先頭へ戻す」「1つ飛ばす」「キューを空にする」（`hotkeys.clipboard_fifo_rewind` / `_skip` / `_reset`。メニューと窓のボタンからも呼べます） |
 
-**既存のホットキーとは衝突しません。** `Ctrl+Alt+V`（定型文）と `Ctrl+Alt+F`（画面ミラーの一時停止）に Shift を足した形ですが、keyboard ライブラリは押されているキーの集合が**完全一致**したときだけ発火するので、Shift の有無で別物として扱われます。Windows 標準の `Win+V`（クリップボード履歴）とも別です。
+**既存のホットキーとは衝突しません。** FIFO は `Ctrl+Alt+F`（画面ミラーの一時停止）に Shift を足した形ですが、keyboard ライブラリは押されているキーの集合が**完全一致**したときだけ発火するので、Shift の有無で別物として扱われます。Windows 標準の `Win+V`（クリップボード履歴）とも別です。
+
+### 小窓（`clipboard_popup.py`）
+
+`Win+V` のように、文字カーソルの近く（分からないアプリではマウスの近く）に小さく出ます。`↑` `↓` と `Enter`、または `1`〜`9` で貼ります。打てばそのまま絞り込み。ほかの窓を触ると消えます。
+
+| キー | 動き |
+|---|---|
+| `Enter` / クリック | 貼る（`Ctrl+Enter` は載せるだけ、`Shift+Enter` は書式を外して文字だけ） |
+| `→` または `Tab` | **変換して貼る**の一覧へ。下に結果の見本が出ます。`←` で戻る |
+| `Ctrl+P` / `Delete` | 固定の切り替え / 削除 |
+| `Ctrl+O` | 大きい窓（下の「履歴の窓」）で開き直す |
+
+変換（`clipboard_transform.py`）は、「。」で改行・「、」と「。」で改行・途中の改行をつなぐ・空行を消す・行の前後の空白を消す・改行を CRLF / LF にする・全角英数を半角に・半角カナを全角に・引用の「> 」を付ける、の10種類です。元の履歴は変わりません。
 
 ### 履歴の窓
 
@@ -3401,7 +3414,7 @@ QR には `segno` を使います（`requirements.txt` に入っているので 
 | `launcher.bookmarks` | ブックマークの配列。`{"name": 表示名, "path": フォルダパス}`。**アプリからの登録・削除・並べ替えで書き換わります**（ピッカーで `Ctrl+D` / `Ctrl+↑↓`）。手で編集してもかまいません |
 | `snippets.preview_height` | 定型文ピッカーのプレビュー欄の高さ（px）。既定 300。**80〜600 に丸めます**（設定を書き損じても窓が潰れたり画面を覆ったりしないため）。手元の最長テンプレートは 280px で収まりました |
 | `snippets.recent` | 最近コピーした定型文の表示名（新しいものが先頭・上限20件）。定型文ピッカーの並び順に使う。**アプリが自動で書き込みます**。手で編集する必要はありません |
-| `hotkeys.clipboard_history` / `hotkeys.clipboard_fifo` | クリップボード履歴の窓（既定 `ctrl+alt+shift+v`）・FIFO 貼り付けのオン/オフ（既定 `ctrl+alt+shift+f`）。`hotkeys.clipboard_fifo_rewind` / `_skip` / `_reset`（先頭へ戻す・1つ飛ばす・空にする）は既定で未割り当て |
+| `hotkeys.clipboard_history` / `hotkeys.clipboard_fifo` | クリップボード履歴の小窓（既定 `ctrl+alt+x`）・FIFO 貼り付けのオン/オフ（既定 `ctrl+alt+shift+f`）。`hotkeys.clipboard_fifo_rewind` / `_skip` / `_reset`（先頭へ戻す・1つ飛ばす・空にする）は既定で未割り当て |
 | `clipboard_history.enabled` / `.limit` | 履歴の取り込み（既定 `true`）・件数の上限（既定 `200`。ピン留めは数えません）。範囲外や型違いの値は既定に戻します |
 | `clipboard_history.max_text_kb` / `.max_image_mb` / `.max_total_image_mb` | テキスト1件・画像1件・画像の合計の上限（既定 1024KB・8MB・64MB） |
 | `clipboard_history.autosave` | 自動保存（既定 `false`）。窓のチェックと同じで、窓で変えるとここへ書き戻されます。保存先は `%LOCALAPPDATA%\traytools\clipboard_history.json`（テキストのみ） |

@@ -337,9 +337,11 @@ def _make_trigger(bridge: HotkeyBridge, app_settings: dict, handlers: dict,
 
 
 # 押したキーを前面のアプリに通さないホットキー(suppress=True)。
-# 履歴窓は ctrl+shift+v に割り当てられる。これは多くのアプリで「書式なしで貼り付け」なので、
-# 通すと履歴窓が開くと同時に前面のアプリへ貼り付いてしまう。
-SUPPRESS_NAMES = {"clipboard_history"}
+# **修飾キーを含むホットキーは入れないこと。** keyboard は止めた Ctrl を後で送り直すが、
+# 右 Ctrl も左 Ctrl として送るので、離しても左 Ctrl が押されたままになる(2026-12-06 と
+# 12-14 に実害。履歴窓のホットキーを入れていた)。前面のアプリに通したくないキーは、
+# clipboard_fifo.py のように最後のキーだけを止める。
+SUPPRESS_NAMES = set()
 
 
 def _combo_for(app_settings: dict, hotkey_config: dict, name: str):

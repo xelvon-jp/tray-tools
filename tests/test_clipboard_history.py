@@ -310,7 +310,7 @@ def test_store_and_config():
     import settings
     d = settings.DEFAULT_SETTINGS
     check("settings の既定に節とホットキーがある",
-          "clipboard_history" in d and d["hotkeys"]["clipboard_history"] == "ctrl+alt+shift+v"
+          "clipboard_history" in d and d["hotkeys"]["clipboard_history"] == "ctrl+alt+x"
           and d["hotkeys"]["clipboard_fifo"] == "ctrl+alt+shift+f")
     check("既定の設定が検証を通る", ch.load_config(d) == ch.load_config({}))
     used = [v for v in d["hotkeys"].values() if v]
@@ -931,7 +931,7 @@ def test_render(app):
 def test_source_rules():
     """書き方の規約(AGENTS.md)が守られているか: LF・ctypes の型指定・hook を常時登録しない。"""
     repo = Path(__file__).resolve().parent.parent
-    for name in ("clipboard_history.py", "clipboard_capture.py", "clipboard_fifo.py",
+    for name in ("clipboard_history.py", "clipboard_popup.py", "clipboard_transform.py", "clipboard_capture.py", "clipboard_fifo.py",
                  "clipboard_history_window.py", "tests/test_clipboard_history.py"):
         data = (repo / name).read_bytes()
         check(f"LF: {name}", b"\r" not in data)

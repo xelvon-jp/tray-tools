@@ -13,11 +13,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QTextCursor  # noqa: E402
+from PySide6.QtGui import QInputMethodEvent, QTextCursor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import editor  # noqa: E402
+from editor.highlighter import url_spans  # noqa: E402
 from editor import convert, hmregex, rxfind, wordnav  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
@@ -296,6 +297,158 @@ def test_scope_needs_selection():
     window.show_find_bar()
     window._find_scope_check.setChecked(True)
     assert not window._find_scope_check.isChecked()
+
+
+def cursors(window):
+    return [(c.selectionStart(), c.selectionEnd())
+            for c in window._edit.all_cursors()]
+
+
+def test_multi_cursor_editing():
+    window = make("ab\nab\n  ab")
+    edit = window._edit
+    put(window, 1)
+    edit.toggle_cursor_at(4)
+    edit.toggle_cursor_at(9)
+    assert cursors(window) == [(1, 1), (4, 4), (9, 9)]
+    QTest.keyClicks(edit, "xy")
+    assert window.text() == "axyb\naxyb\n  axyb"
+    press(window, KEY.Key_Backspace)
+    press(window, KEY.Key_Left, SHIFT)
+    press(window, KEY.Key_C, CTRL)
+    assert QApplication.clipboard().text() == "x\nx\nx"
+    press(window, KEY.Key_Delete)
+    assert window.text() == "ab\nab\n  ab"
+    press(window, KEY.Key_Return)
+    assert window.text() == "a\nb\na\nb\n  a\n  b", repr(window.text())
+    # 日本語の確定も全部に入る。
+    event = QInputMethodEvent("", [])
+    event.setCommitString("漢")
+    QApplication.sendEvent(edit, event)
+    assert window.text() == "a\n漢b\na\n漢b\n  a\n  漢b"
+    # 行数が合えば1行ずつ配る。
+    QApplication.clipboard().setText("1\n2\n3")
+    press(window, KEY.Key_V, CTRL)
+    assert window.text() == "a\n漢1b\na\n漢2b\n  a\n  漢3b"
+    press(window, KEY.Key_Z, CTRL)            # 1回で1操作分が全部戻る
+    assert window.text() == "a\n漢b\na\n漢b\n  a\n  漢b"
+    assert not edit.has_extra_cursors()
+
+
+def test_ctrl_click_and_escape():
+    window = make("abc\nabc")
+    edit = window._edit
+    put(window, 0)
+    cursor = QTextCursor(edit.document())
+    cursor.setPosition(5)
+    point = edit.cursorRect(cursor).center()
+    QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, CTRL, point)
+    assert len(cursors(window)) == 2
+    press(window, KEY.Key_Escape)
+    assert not edit.has_extra_cursors()
+    QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, CTRL, point)
+    put(window, 0)
+    QTest.mouseClick(edit.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    assert not edit.has_extra_cursors()
+
+
+def test_select_all_matches():
+    window = make("cat Cat 猫 cat\n😀 cat")
+    put(window, 1)
+    window.select_all_matches()               # カーソル位置の単語で探す
+    wait(window._edit.has_extra_cursors)
+    QTest.keyClicks(window._edit, "dog")
+    assert window.text() == "dog Cat 猫 dog\n😀 dog"
+    window.show_find_bar()
+    window._find_edit.setText("dog")
+    window._find_word.setChecked(True)
+    window.select_all_matches()
+    wait(window._edit.has_extra_cursors)
+    assert len(cursors(window)) == 3
+    window.execute_command("goto_line", {"line": 1})
+    assert not window._edit.has_extra_cursors()
+
+
+def test_brackets_urls_markers():
+    window = make("f(a) https://a.b/c(d)。と(https://x.y/z).")
+    edit = window._edit
+    put(window, 1)
+    assert [s.cursor.selectionStart()
+            for s in edit._bracket_selections()] == [1, 3]
+    window.set_view_pref("bracket_match", False)
+    assert edit._bracket_selections() == []
+    text = window.text()
+    assert [text[a:b] for a, b in url_spans(text)] \
+        == ["https://a.b/c(d)", "https://x.y/z"]
+    opened = []
+    window.open_url = opened.append
+    put(window, 8)
+    window.open_url_at_cursor()
+    assert opened == ["https://a.b/c(d)"]
+    put(window, 0, anchor=1)
+    window.add_color_marker(2)
+    put(window, 2)
+    window.add_color_marker()
+    assert edit.markers() == [(0, 1, 2), (2, 3, 2)]
+    put(window, 0)
+    QTest.keyClicks(edit, "zz")
+    assert edit.markers()[1] == (4, 5, 2)      # 編集に付いてくる
+    window.jump_color_marker(True)
+    window.remove_color_marker()
+    assert len(edit.markers()) == 1
+    window.remove_color_marker(everywhere=True)
+    assert edit.markers() == []
+
+
+def test_ruler_and_heading_bar():
+    window = make("# 章\n本文\n## 節\n本文\n# 次")
+    edit = window._edit
+    height = edit.viewport().height()
+    window.set_view_pref("ruler", True)
+    window.set_view_pref("heading_bar", True)
+    APP.processEvents()
+    assert edit.viewport().height() < height
+    assert edit._area.y() == edit.viewport().y()
+    window.grab()
+    window._rebuild_outline()
+    bar = window._current_view().heading_bar
+    put(window, window.text().rindex("本文"))
+    assert [e.text for e in bar.trail(3)] and len(bar._shown) == 2
+    put(window, 0)
+    assert len(bar._shown) == 1
+    window.set_view_pref("ruler", False)
+    assert edit.viewportMargins().top() == 0
+
+
+def test_scroll_sync():
+    text = "\n".join(str(n) for n in range(300))
+    window = make(text)
+    window.split_current_view("horizontal")
+    APP.processEvents()
+    first, second = window._current_view().panes()
+    second.verticalScrollBar().setValue(10)
+    first.verticalScrollBar().setValue(0)
+    window.set_view_pref("sync_panes", True)
+    first.verticalScrollBar().setValue(50)
+    assert second.verticalScrollBar().value() == 60    # ずれは保つ
+    second.verticalScrollBar().setValue(20)
+    assert first.verticalScrollBar().value() == 10
+    window.set_view_pref("sync_panes", False)
+    first.verticalScrollBar().setValue(100)
+    assert second.verticalScrollBar().value() == 20
+    for other in window._editor_windows():
+        if other is not window:
+            other.hide()
+    window.set_sync_windows(True)
+    assert not window._sync_windows
+    other = make(text)
+    window.set_sync_windows(True)
+    assert other._act_sync_windows.isChecked()
+    start = window._edit.verticalScrollBar().value()
+    window._edit.verticalScrollBar().setValue(start + 30)
+    assert other._edit.verticalScrollBar().value() == 30
+    other.set_sync_windows(False)
+    assert not window._sync_windows
 
 
 def main():

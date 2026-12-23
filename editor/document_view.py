@@ -35,11 +35,12 @@
 # 互いを知らない。ただしペインのフォーカスの追跡だけは、ビューの
 # 中で閉じる(現在のペインの切り替えは表示の都合のため)。
 from PySide6.QtCore import QFileSystemWatcher, QTimer, Qt
-from PySide6.QtWidgets import QHBoxLayout, QSplitter, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QSplitter, QVBoxLayout, QWidget
 
 from editor import document as docmod
 from editor.outline_pane import OutlinePane
 from editor.text_edit import TextEdit
+from editor.view_parts import HeadingBar
 
 # 分割の向きの名前(セッションの記録で使う文字列)と Qt の向き。
 SPLIT_ORIENTATIONS = {
@@ -68,7 +69,14 @@ class DocumentView(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self.outline_pane)
-        layout.addWidget(self.splitter, 1)
+        self.heading_bar = HeadingBar()
+        self.heading_bar.hide()
+        body = QVBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(self.heading_bar)
+        body.addWidget(self.splitter, 1)
+        layout.addLayout(body, 1)
 
         # 検索: 選択範囲だけの検索の範囲(カーソル2つ)、検索を始めた所、
         # 直前のヒットの範囲。

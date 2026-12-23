@@ -53,6 +53,9 @@ import rect_edit
 from editor import colors as colormod
 from editor import document as docmod
 from editor import wordnav
+from editor.highlighter import url_spans
+from editor.multi_cursor import MultiCursorMixin
+from editor.view_parts import Ruler
 
 # 移動キー → 命令名(keymap・マクロと共通の命令層の名前)。
 _MOVE_KEYS = {
@@ -120,6 +123,13 @@ DEFAULT_TAB_WIDTH = 8
 NEWLINE_GLYPHS = {"\r\n": "↵", "\n": "↓", "\r": "←"}
 # 文書の末尾(最後のブロックの末尾)に出す印。小さい字で描く。
 EOF_MARK = "EOF"
+
+# カーソルが動くたびに相手の括弧を探す範囲(文字数)。
+BRACKET_SCAN_LIMIT = 20000
+
+# カラーマーカーの色(名前, 背景)。
+MARKER_COLORS = (("黄", "#fff27a"), ("緑", "#b5f0a5"), ("水色", "#a5e6f5"),
+                 ("桃", "#ffc2dc"), ("橙", "#ffcf96"))
 
 # ブックマークのある行に、行番号のわきへ描く印。
 BOOKMARK_GLYPH = "●"
@@ -203,12 +213,15 @@ class _TrackingState:
         self.edited_base_count = 1
         # 最後に編集した位置(読み込みからまだ編集していなければ None)。
         self.last_edit = None
+        # カラーマーカー: (範囲のカーソル, 色の番号) の並び。範囲は文書の
+        # カーソルで持つので、編集しても付いてくる。
+        self.markers = []
         # ブックマーク(ブロック番号の組)と、同じくブロック数の控え。
         self.bookmarks = set()
         self.bookmarks_base_count = 1
 
 
-class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
+class TextEdit(MultiCursorMixin, rect_edit.RectEditMixin, QPlainTextEdit):
     """エディタの本文。font_size_changed には、Ctrl+ホイールで変わった
     あとの大きさ(pt)が流れる(窓側が設定へ保存する)。move_key には
     移動キーの命令名と「選択を広げるか」が流れる(窓側がマクロ記録の
@@ -229,10 +242,12 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
     undo_redo_started = Signal()
     undo_redo_finished = Signal()
     focused = Signal()
+    url_activated = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._line_numbers = True
+        self.open_urls = False      # ダブルクリックで URL を開くか
         self.auto_indent = False    # 改行で字下げを引き継ぐか(窓が決める)
         self._wrap_column = None
         # タブの表示幅(半角の文字数)。None は既定の8文字
@@ -250,6 +265,11 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         self.document().contentsChange.connect(self._track_bookmarks)
         self._wheel_remainder = 0.0
         self._area = LineNumberArea(self)
+        self._ruler = Ruler(self)
+        self._ruler.hide()
+        self._ruler_on = False
+        self._bracket_match = False
+        self.sync_base = (0, 0)     # 同時スクロールの基準(窓が使う)
         self.blockCountChanged.connect(self._update_area_width)
         self.updateRequest.connect(self._on_update_request)
         # スクロールバーの出入りで本文の幅が変わったら、桁数折り返し
@@ -280,6 +300,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         self._match_spans = []
         self._match_selections = []
         self.cursorPositionChanged.connect(self._refresh_extra_selections)
+        self.cursorPositionChanged.connect(self._ruler.update)
         self.cursorPositionChanged.connect(self._on_current_line_moved)
 
     def focusInEvent(self, event):  # noqa: N802  Qt の上書き
@@ -331,9 +352,100 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         強調と検索の一致箇所を合わせて出し直す(片方の更新でもう
         片方が消えないよう)。一致箇所は一番上(現在行の背景に
         埋もれないよう、最後)に重ねる。"""
-        selections = list(self.rect_extra_selections())
+        selections = self._marker_selections()
+        selections.extend(self.rect_extra_selections())
         selections.extend(self._match_selections)
+        selections.extend(self._bracket_selections())
+        selections.extend(self.multi_extra_selections())
         QPlainTextEdit.setExtraSelections(self, selections)
+
+    def _background_selection(self, cursor, color):
+        selection = QTextEdit.ExtraSelection()
+        selection.format.setBackground(QColor(color))
+        selection.cursor = cursor
+        return selection
+
+    # ---------------------------------------------------------------
+    # 対応する括弧の強調・カラーマーカー
+    # ---------------------------------------------------------------
+    def set_bracket_match(self, enabled):
+        self._bracket_match = bool(enabled)
+        self._refresh_extra_selections()
+
+    def _bracket_selections(self):
+        cursor = self.textCursor()
+        if not self._bracket_match or cursor.hasSelection():
+            return []
+        pair = wordnav.matching_bracket(
+            self.document(), cursor.position(), limit=BRACKET_SCAN_LIMIT)
+        selections = []
+        for position in pair or ():
+            spot = QTextCursor(self.document())
+            spot.setPosition(position)
+            spot.setPosition(position + 1, QTextCursor.MoveMode.KeepAnchor)
+            selections.append(self._background_selection(
+                spot, self._scheme["bracket_match"]))
+        return selections
+
+    def _marker_selections(self):
+        # 中身が消えたマーカーは、ここで捨てる。
+        self._state.markers = [
+            item for item in self._state.markers if item[0].hasSelection()]
+        return [self._background_selection(
+                    cursor, MARKER_COLORS[index % len(MARKER_COLORS)][1])
+                for cursor, index in self._state.markers]
+
+    def markers(self):
+        """カラーマーカーの (開始, 終了, 色の番号)。文書の前から順。"""
+        return sorted(
+            (cursor.selectionStart(), cursor.selectionEnd(), index)
+            for cursor, index in self._state.markers if cursor.hasSelection())
+
+    def add_marker(self, start, end, index):
+        self.remove_markers(start, end)
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self._state.markers.append((cursor, index))
+        self._refresh_extra_selections()
+
+    def remove_markers(self, start=None, end=None):
+        """範囲に触れるマーカーを外す。範囲が無ければ全部。外した数を返す。"""
+        def hit(cursor):
+            return start is None or (cursor.selectionStart() <= end
+                                     and start <= cursor.selectionEnd()
+                                     and (start == end
+                                          or cursor.selectionStart() < end
+                                          and start < cursor.selectionEnd()))
+        kept = [item for item in self._state.markers if not hit(item[0])]
+        count = len(self._state.markers) - len(kept)
+        self._state.markers = kept
+        self._refresh_extra_selections()
+        return count
+
+    # ---------------------------------------------------------------
+    # ルーラー
+    # ---------------------------------------------------------------
+    def set_ruler_visible(self, visible):
+        self._ruler_on = bool(visible)
+        self._ruler.setVisible(self._ruler_on)
+        self._update_area_width()
+        self._place_side_widgets()
+
+    def ruler_visible(self):
+        return self._ruler_on
+
+    def _ruler_height(self):
+        return self._ruler.height_hint() if self._ruler_on else 0
+
+    def _place_side_widgets(self):
+        contents = self.contentsRect()
+        top = self._ruler_height()
+        self._ruler.setGeometry(
+            contents.left(), contents.top(), contents.width(), top)
+        self._area.setGeometry(QRect(
+            contents.left(), contents.top() + top,
+            self.line_number_area_width(), contents.height() - top))
 
     # ---------------------------------------------------------------
     # 検索の一致箇所の色付け(範囲の計算は窓が持つ)
@@ -901,6 +1013,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
 
     def paintEvent(self, event):  # noqa: N802  Qt の上書き
         super().paintEvent(event)
+        self.paint_extra_carets()
         if self._show_invisibles:
             self._paint_invisibles()
         if self._current_line_enabled:
@@ -1071,6 +1184,10 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             self._rect_copy()
             self.block_delete(backward=True)
             return
+        if self.has_extra_cursors():
+            if self.multi_copy():
+                self.multi_insert("")
+            return
         # 通常の選択は素の cut に任せる (クリップボードへ出す
         # テキストは createMimeDataFromSelection の差し替えで
         # 改行種別を保つ)。
@@ -1080,6 +1197,9 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         if self.has_block_selection():
             self._rect_copy()
             return
+        if self.has_extra_cursors():
+            self.multi_copy()
+            return
         super().copy()
 
     def paste(self):
@@ -1087,6 +1207,9 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             text = QGuiApplication.clipboard().text()
             if text:
                 self.block_paste(text)
+            return
+        if self.has_extra_cursors():
+            self.multi_paste()
             return
         mime = QGuiApplication.clipboard().mimeData()
         if (mime is not None and mime.hasFormat(rect_edit.RECT_MIME)
@@ -1173,6 +1296,8 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
 
     def keyPressEvent(self, event):  # noqa: N802  Qt の上書き
         if self._fold_mac_control(event):
+            return
+        if self.has_extra_cursors() and self.multi_key(event):
             return
         if (event.matches(QKeySequence.StandardKey.Undo)
                 or event.matches(QKeySequence.StandardKey.Redo)):
@@ -1322,6 +1447,12 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         と同じ)。"""
         preedit = event.preeditString()
         attributes = self._readable_preedit_attributes(event.attributes())
+        if self.has_extra_cursors() and event.commitString():
+            # 確定した文字は、増やしたカーソルの所にも入れる。
+            super().inputMethodEvent(QInputMethodEvent("", []))
+            self.multi_insert(event.commitString())
+            super().inputMethodEvent(QInputMethodEvent(preedit, attributes))
+            return
         if not self.has_block_selection():
             shown = QInputMethodEvent(preedit, attributes)
             shown.setCommitString(event.commitString(),
@@ -1373,6 +1504,14 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         # マウスでのカーソル移動はマクロに記録できない。記録中なら
         # 窓側が知らせるために合図する。
         self.mouse_pressed.emit()
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+            self.toggle_cursor_at(self.cursorForPosition(
+                event.position().toPoint()).position())
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clear_extra_cursors()
         super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event):  # noqa: N802  Qt の上書き
@@ -1382,6 +1521,10 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             return
         cursor = self.cursorForPosition(event.position().toPoint())
         base = cursor.block().position()
+        url = self.url_at(cursor.position())
+        if url and self.open_urls:
+            self.url_activated.emit(url)
+            return
         span = wordnav.word_at(cursor.block().text(),
                                cursor.position() - base)
         if span is not None:
@@ -1389,6 +1532,14 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             cursor.setPosition(base + span[1],
                                QTextCursor.MoveMode.KeepAnchor)
             self.setTextCursor(cursor)
+
+    def url_at(self, position):
+        """その位置にかかる URL。無ければ空文字列。"""
+        block = self.document().findBlock(position)
+        text = block.text()
+        index = wordnav.from_utf16(text, position - block.position())
+        return next((text[start:end] for start, end in url_spans(text)
+                     if start <= index <= end), "")
 
     def page_step_lines(self):
         """PageUp / PageDown で動く行数(見えている範囲の高さぶん)。"""
@@ -1431,13 +1582,14 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             return
         left = self.line_number_area_width()
         right = self._wrap_right_margin()
+        top = self._ruler_height()
         current = self.viewportMargins()
-        if (current.left() == left and current.top() == 0
+        if (current.left() == left and current.top() == top
                 and current.right() == right and current.bottom() == 0):
             return
         self._updating_margins = True
         try:
-            self.setViewportMargins(left, 0, right, 0)
+            self.setViewportMargins(left, top, right, 0)
         finally:
             self._updating_margins = False
 
@@ -1524,15 +1676,14 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             self._area.scroll(0, dy)
         else:
             self._area.update(0, rect.y(), self._area.width(), rect.height())
+        if self._ruler_on:
+            self._ruler.update()
         if rect.contains(self.viewport().rect()):
             self._update_area_width()
 
     def resizeEvent(self, event):  # noqa: N802  Qt の上書き
         super().resizeEvent(event)
-        contents = self.contentsRect()
-        self._area.setGeometry(QRect(
-            contents.left(), contents.top(),
-            self.line_number_area_width(), contents.height()))
+        self._place_side_widgets()
         # 窓の幅が変わったら、桁数折り返しの余白も計算し直す。
         self._update_area_width()
 

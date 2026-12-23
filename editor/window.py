@@ -197,11 +197,13 @@ from PySide6.QtCore import (
     QSignalBlocker,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QIcon,
@@ -213,6 +215,7 @@ from PySide6.QtGui import (
     QTextCursor,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -268,8 +271,9 @@ from editor import keymap as keymapmod
 from editor.keymap_dialog import KeymapSettingsDialog, normalize_keys
 from editor.macro_dialog import MacroLibraryDialog
 from editor.macro_py_dialog import PANE_WIDTH, MacroPythonPane
+from editor.multi_cursor import MAX_CURSORS
 from editor.outline_pane import OutlinePane
-from editor.text_edit import TextEdit
+from editor.text_edit import MARKER_COLORS, TextEdit
 
 # 利用者の目に触れる製品名(2026-11-13 に Nagato が命名)。内部の
 # モジュール名(editor/ パッケージや settings の editor 節)は変えない。
@@ -277,7 +281,7 @@ APP_NAME = "EDDy"
 # EDDy の版。タイトルバーに出す(「ファイル名 - EDDy 1.0」)。
 # 利用者が「いまの版」を言えるようにするための目印で、機能の
 # まとまりが変わる節目で上げる。
-EDDY_VERSION = "1.1"
+EDDY_VERSION = "1.2"
 # タスクバーで使う窓ごとのアプリID(AppUserModelID)。EDDy の窓は常駐や
 # あっふ と同じプロセスで開くので、プロセスのID(traytools.app.1 /
 # traytools.affx)のままだとタスクバーで同じアプリにまとめられてしまう。
@@ -1148,6 +1152,17 @@ class EditorWindow(QMainWindow):
             section.get("highlight_current_line", True))
         self._wide_cursor_pref = bool(section.get("wide_cursor"))
         self._auto_indent_pref = bool(section.get("auto_indent", True))
+        # 表示の追加(メニューの「表示」で切り替える)。設定の名前 → 値。
+        self._view_prefs = {
+            "bracket_match": bool(section.get("bracket_match", True)),
+            "url_highlight": bool(section.get("url_highlight", True)),
+            "ruler": bool(section.get("ruler")),
+            "heading_bar": bool(section.get("heading_bar")),
+            "sync_panes": bool(section.get("sync_panes")),
+        }
+        self._sync_windows = False
+        self._syncing_scroll = False
+        self._marker_color = 0
         # 配色は「プリセット+上書き」(editor/colors.py)。プリセット名の
         # 正本は color_preset で、旧キー color_scheme は移行前の設定を
         # 読むための受け(書き込みは color_preset のみ)。
@@ -1393,6 +1408,7 @@ class EditorWindow(QMainWindow):
         self._apply_wrap_to_view(view)
         self._update_markdown_highlight(view)
         self._connect_view(view)
+        self._apply_view_prefs(view)
         # キー割り当ての付いたアクションは、本文にフォーカスがある
         # ときだけ効く作りなので、新しい本文にも登録する
         # (メニューより前に作った最初のビューは _action 側で登録
@@ -1426,6 +1442,8 @@ class EditorWindow(QMainWindow):
             lambda v=view: self._rebuild_outline(v))
         view.outline_pane.jump_requested.connect(
             lambda line, v=view: self._jump_to_line(line, v))
+        view.heading_bar.jump_requested.connect(
+            lambda line, v=view: self._jump_to_line(line, v))
 
     def _connect_edit(self, view, edit):
         """本文1枚ぶんの信号を、窓の処理へつなぐ。
@@ -1441,6 +1459,10 @@ class EditorWindow(QMainWindow):
             lambda v=view: self._on_view_selection_changed(v))
         edit.font_size_changed.connect(
             lambda size, v=view: self._on_font_size_changed(size, v))
+        edit.url_activated.connect(self.open_url)
+        for bar in (edit.verticalScrollBar(), edit.horizontalScrollBar()):
+            bar.valueChanged.connect(
+                lambda _value, v=view, e=edit: self._on_scrolled(v, e))
         edit.move_key.connect(self._on_move_key)
         edit.command_key.connect(self._on_command_key)
         edit.unrecorded_move.connect(self._note_macro_skip)
@@ -1458,6 +1480,8 @@ class EditorWindow(QMainWindow):
 
     def _on_view_cursor_moved(self, view):
         view.track_change_cache()
+        view.heading_bar.set_line(
+            view.active_edit().textCursor().blockNumber())
         if view is self._current_view() and hasattr(self, "_pos_label"):
             self._refresh_position()
         self._schedule_session_save()
@@ -1524,6 +1548,7 @@ class EditorWindow(QMainWindow):
             del blocker
         self._reset_incremental_search()
         self._refresh_all()
+        self._rebase_scroll_sync()
         # 検索の色付けは今のタブだけに付ける。切り替えたら、
         # 前のタブの分を消して今のタブへ付け直す。
         if hasattr(self, "_find_bar"):
@@ -1845,6 +1870,8 @@ class EditorWindow(QMainWindow):
         self._apply_color_scheme_to_view(view)
         self._apply_wrap_to_view(view)
         self._connect_edit(view, edit)
+        self._apply_view_prefs(view)
+        self._rebase_scroll_sync()
         for actions in self._keymap_actions.values():
             for action in actions:
                 edit.addAction(action)
@@ -2492,6 +2519,31 @@ class EditorWindow(QMainWindow):
         self._action("検索を始めた所へ戻る(&B)",
                      self.return_to_search_start, "search_origin",
                      search_menu)
+        self._action("検索結果をすべて選択（複数カーソル）(&M)",
+                     self.select_all_matches, "select_all_matches",
+                     search_menu)
+        marker_menu = search_menu.addMenu("カラーマーカー(&C)")
+        self._action("付ける(&A)", lambda: self.add_color_marker(),
+                     "add_marker", marker_menu)
+        for index, (name, _color) in enumerate(MARKER_COLORS):
+            self._action(f"付ける: {name}(&{index + 1})",
+                         lambda _checked=False, n=index:
+                         self.add_color_marker(n), None, marker_menu)
+        marker_menu.addSeparator()
+        self._action("次のマーカーへ(&N)",
+                     lambda: self.jump_color_marker(True),
+                     "next_marker", marker_menu)
+        self._action("前のマーカーへ(&P)",
+                     lambda: self.jump_color_marker(False),
+                     "prev_marker", marker_menu)
+        self._action("ここのマーカーを外す(&D)",
+                     lambda: self.remove_color_marker(),
+                     "remove_marker", marker_menu)
+        self._action("すべて外す(&R)",
+                     lambda: self.remove_color_marker(everywhere=True),
+                     "clear_markers", marker_menu)
+        self._action("カーソル位置の URL を開く(&U)",
+                     self.open_url_at_cursor, "open_url", search_menu)
         search_menu.addSeparator()
         self._action("置換(&R)…", self.show_find_bar, "replace", search_menu)
         self._action("すべて検索(&A)…", self.show_find_all_dialog,
@@ -2533,6 +2585,12 @@ class EditorWindow(QMainWindow):
         self._act_wide_cursor.setChecked(self._edit.cursorWidth() > 1)
         self._act_wide_cursor.toggled.connect(self.set_wide_cursor)
         view_menu.addAction(self._act_wide_cursor)
+        self._view_pref_actions = {}
+        for name, label in (("bracket_match", "対応する括弧の強調"),
+                            ("url_highlight", "URL の色付け"),
+                            ("ruler", "ルーラー"),
+                            ("heading_bar", "見出しバー")):
+            self._add_view_pref_action(view_menu, name, label)
         scheme_menu = view_menu.addMenu("配色(&S)")
         self._scheme_actions = {}
         for name in colormod.scheme_names():
@@ -2586,6 +2644,13 @@ class EditorWindow(QMainWindow):
                      "close_split", view_menu)
         self._action("次のペインへ(&N)", self.focus_next_pane,
                      "focus_next_pane", view_menu)
+        self._add_view_pref_action(
+            view_menu, "sync_panes", "分割した左右・上下を同時にスクロール")
+        self._act_sync_windows = QAction(
+            "ほかの EDDy の窓と同時にスクロール", self)
+        self._act_sync_windows.setCheckable(True)
+        self._act_sync_windows.toggled.connect(self.set_sync_windows)
+        view_menu.addAction(self._act_sync_windows)
         view_menu.addSeparator()
         self._action("アウトライン・強調の設定(&P)…",
                      self.show_pattern_settings, None, view_menu)
@@ -2639,6 +2704,15 @@ class EditorWindow(QMainWindow):
                      None, ai_menu)
         self._action("投げ先の設定(&T)…", self.show_ai_target_settings,
                      None, ai_menu)
+
+    def _add_view_pref_action(self, menu, name, label):
+        action = QAction(label, self)
+        action.setCheckable(True)
+        action.setChecked(self._view_prefs[name])
+        action.toggled.connect(
+            lambda checked, n=name: self.set_view_pref(n, checked))
+        menu.addAction(action)
+        self._view_pref_actions[name] = action
 
     def _rebuild_recent_menu(self):
         """最近使ったファイルのサブメニューを、いまの履歴で作り直す。
@@ -2871,6 +2945,186 @@ class EditorWindow(QMainWindow):
 
     def current_line_highlight(self) -> bool:
         return self._edit.current_line_enabled()
+
+    # ---------------------------------------------------------------
+    # 表示の追加(括弧の強調・URL・ルーラー・見出しバー・同時スクロール)
+    # ---------------------------------------------------------------
+    def _apply_view_prefs(self, view):
+        prefs = self._view_prefs
+        for edit in view.panes():
+            edit.set_bracket_match(prefs["bracket_match"])
+            edit.set_ruler_visible(prefs["ruler"])
+            edit.open_urls = prefs["url_highlight"]
+        view.highlighter.set_urls_enabled(prefs["url_highlight"])
+        view.heading_bar.setVisible(prefs["heading_bar"])
+
+    def set_view_pref(self, name, enabled):
+        self._view_prefs[name] = bool(enabled)
+        for view in self._views:
+            self._apply_view_prefs(view)
+        self._view_pref_actions[name].setChecked(bool(enabled))
+        if name == "sync_panes":
+            self._rebase_scroll_sync()
+        self._persist_settings({name: bool(enabled)})
+
+    def _editor_windows(self):
+        """このプロセスで開いている EDDy の窓。"""
+        return [w for w in QApplication.topLevelWidgets()
+                if isinstance(w, EditorWindow) and w.isVisible()]
+
+    def set_sync_windows(self, enabled):
+        """ほかの EDDy の窓と、同時にスクロールする。"""
+        windows = self._editor_windows()
+        if enabled and len(windows) < 2:
+            self.statusBar().showMessage(
+                "ほかに EDDy の窓がありません", 5000)
+            enabled = False
+        for window in {self, *windows}:
+            window._sync_windows = bool(enabled)
+            blocker = QSignalBlocker(window._act_sync_windows)
+            window._act_sync_windows.setChecked(bool(enabled))
+            del blocker
+        self._rebase_scroll_sync()
+        if enabled:
+            self.statusBar().showMessage(
+                f"EDDy の窓 {len(windows)} つを同時にスクロールします", 5000)
+
+    def _rebase_scroll_sync(self):
+        """今の位置を、同時スクロールの基準にする(ずれは保ったまま動く)。"""
+        windows = (self._editor_windows() if self._sync_windows else [])
+        for window in {self, *windows}:
+            view = window._current_view()
+            for edit in view.panes() if view is not None else ():
+                edit.sync_base = (edit.verticalScrollBar().value(),
+                                  edit.horizontalScrollBar().value())
+
+    def _on_scrolled(self, view, edit):
+        if self._syncing_scroll or view is not self._current_view():
+            return
+        targets = []
+        if self._view_prefs["sync_panes"]:
+            targets += [pane for pane in view.panes() if pane is not edit]
+        others = []
+        if self._sync_windows:
+            others = [w for w in self._editor_windows()
+                      if w is not self and w._sync_windows]
+            targets += [w._edit for w in others]
+        if not targets:
+            return
+        moved = (edit.verticalScrollBar().value() - edit.sync_base[0],
+                 edit.horizontalScrollBar().value() - edit.sync_base[1])
+        for window in (self, *others):
+            window._syncing_scroll = True
+        try:
+            for target in targets:
+                target.verticalScrollBar().setValue(
+                    target.sync_base[0] + moved[0])
+                target.horizontalScrollBar().setValue(
+                    target.sync_base[1] + moved[1])
+        finally:
+            for window in (self, *others):
+                window._syncing_scroll = False
+
+    def open_url(self, url):
+        """URL を既定のブラウザで開く(http / https だけ)。"""
+        if url.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def open_url_at_cursor(self):
+        url = self._edit.url_at(self._edit.textCursor().position())
+        if url:
+            self.open_url(url)
+        else:
+            self.statusBar().showMessage(
+                "カーソルの所に URL がありません", 4000)
+
+    # ---------------------------------------------------------------
+    # カラーマーカー(開いている間だけの色付け)
+    # ---------------------------------------------------------------
+    def add_color_marker(self, index=None):
+        """選んだ範囲(無ければカーソル位置の単語)に色を付ける。"""
+        if index is not None:
+            self._marker_color = index
+        cursor = self._edit.textCursor()
+        start, end = cursor.selectionStart(), cursor.selectionEnd()
+        if start == end:
+            block = cursor.block()
+            span = wordnav.word_at(
+                block.text(), cursor.position() - block.position())
+            if span is None:
+                return
+            start, end = (block.position() + span[0],
+                          block.position() + span[1])
+        self._edit.add_marker(start, end, self._marker_color)
+        cursor.setPosition(end)
+        self._edit.setTextCursor(cursor)
+        self._refresh_marker_panes()
+
+    def remove_color_marker(self, everywhere=False):
+        cursor = self._edit.textCursor()
+        span = ((None, None) if everywhere else
+                (cursor.selectionStart(), cursor.selectionEnd()))
+        self._edit.remove_markers(*span)
+        self._refresh_marker_panes()
+
+    def _refresh_marker_panes(self):
+        for pane in self._current_view().panes():
+            pane._refresh_extra_selections()
+
+    def jump_color_marker(self, forward):
+        starts = [start for start, _end, _index in self._edit.markers()]
+        if not starts:
+            self.statusBar().showMessage("カラーマーカーがありません", 4000)
+            return
+        cursor = self._edit.textCursor()
+        here = cursor.position()
+        if forward:
+            target = next((s for s in starts if s > here), starts[0])
+        else:
+            target = next((s for s in reversed(starts) if s < here),
+                          starts[-1])
+        cursor.setPosition(target)
+        self._edit.setTextCursor(cursor)
+        self._center_cursor()
+
+    # ---------------------------------------------------------------
+    # 複数カーソル
+    # ---------------------------------------------------------------
+    def select_all_matches(self):
+        """検索に当たる所をすべて選ぶ(そのまま打つと、全部が変わる)。
+
+        検索バーが閉じているときは、選んでいる文字(無ければカーソル
+        位置の単語)で探す。"""
+        bar = self._find_bar.isVisible()
+        word = self._find_edit.text() if bar else (
+            self._edit.textCursor().selectedText() or self._word_at_cursor())
+        if not word or "\u2029" in word:
+            return
+        pattern, regex = (self._search_pattern(
+            {}, word, self._find_regex.isChecked()) if bar else (word, False))
+        text = self._edit.toPlainText()
+        revision = self._edit.document().revision()
+
+        def done(result):
+            if self._edit.document().revision() != revision:
+                return
+            spans = [span for span in self._spans_to_utf16(
+                result["spans"], text) if span[1] > span[0]]
+            if not spans:
+                self.statusBar().showMessage(
+                    f"「{word}」は見つかりません", 4000)
+                return
+            self._edit.set_multi_selection(spans)
+            self._edit.setFocus()
+            more = "（多いので先頭だけ）" if result["truncated"] else ""
+            self.statusBar().showMessage(
+                f"{len(spans)} か所を選びました{more}。Esc で1つに戻ります",
+                6000)
+
+        self._run_rx_async(
+            "find_all", done, text=text, pattern=pattern, regex=regex,
+            case_sensitive=(self._find_case.isChecked() if bar else True),
+            limit=MAX_CURSORS, **(self._scope_limits(text) if bar else {}))
 
     def set_auto_indent(self, enabled):
         """改行したとき、前の行の字下げを引き継ぐか。"""
@@ -3305,6 +3559,8 @@ class EditorWindow(QMainWindow):
         entries, truncated = outline.extract_outline_ex(
             view.edit.toPlainText(), self._outline_rx,
             limit=outline.OUTLINE_ENTRY_LIMIT)
+        view.heading_bar.set_entries(
+            entries, view.active_edit().textCursor().blockNumber())
         view.outline_pane.set_outline(
             outline.build_outline_tree(entries), truncated=truncated)
 
@@ -4229,6 +4485,12 @@ class EditorWindow(QMainWindow):
         impl = self._command_impls.get(name)
         if impl is None:
             return False
+        if self._edit.has_extra_cursors():
+            if name in ("delete_backward", "delete_forward"):
+                self._edit.multi_delete(name == "delete_backward")
+                return True
+            # ほかの命令はカーソル1つが前提なので、1つに戻してから行う。
+            self._edit.clear_extra_cursors()
         self._in_command = True
         try:
             effective = impl(args or {})

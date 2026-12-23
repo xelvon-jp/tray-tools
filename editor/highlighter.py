@@ -19,6 +19,7 @@ import re
 from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
 
 from editor import outline
+from editor.wordnav import to_utf16
 
 STAR_BACKGROUND = QColor(255, 243, 176)
 
@@ -49,6 +50,25 @@ _FENCE_RX = re.compile(r"^\s*(```|~~~)")
 _BOLD_RX = re.compile(r"(\*\*|__)(.+?)\1")
 _CODE_SPAN_RX = re.compile(r"`([^`]+)`")
 _LINK_RX = re.compile(r"\[[^\]]*\]\([^)]*\)")
+# URL(http / https)。文章の中では後ろに句読点や閉じ括弧が続くので、
+# 末尾のそれらは URL に含めない(url_spans)。
+_URL_RX = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+")
+
+
+def url_spans(text):
+    """1行の中の URL の (開始, 終了) の並び。"""
+    if "://" not in text:
+        return []
+    spans = []
+    for match in _URL_RX.finditer(text):
+        url = match.group()
+        while url and (url[-1] in ".,;:!?'" or (
+                url[-1] == ")" and url.count(")") > url.count("("))):
+            url = url[:-1]
+        spans.append((match.start(), match.start() + len(url)))
+    return spans
+
+
 _BULLET_RX = re.compile(r"^(\s*)([-*+]|\d{1,9}[.)])(\s+)")
 
 # ブロックの状態(コードブロックの内側かどうか)。
@@ -82,6 +102,7 @@ class LineHighlighter(QSyntaxHighlighter):
         self._format = QTextCharFormat()
         self._format.setBackground(STAR_BACKGROUND)
         self._markdown_enabled = False
+        self._urls_enabled = False
         self._heading_formats = [
             _format(background=color, bold=True)
             for color in HEADING_BACKGROUNDS]
@@ -150,10 +171,24 @@ class LineHighlighter(QSyntaxHighlighter):
             self._highlight_markdown(text)
         else:
             self.setCurrentBlockState(_STATE_NORMAL)
-        if self._pattern is None:
-            return
-        if self._pattern.match(text[:outline.MATCH_HEAD_CHARS]):
+        if self._pattern is not None and self._pattern.match(
+                text[:outline.MATCH_HEAD_CHARS]):
             self.setFormat(0, len(text), self._format)
+        if self._urls_enabled:
+            for start, end in url_spans(text):
+                # 位置は UTF-16 で渡す(前に絵文字があってもずれないように)
+                begin = to_utf16(text, start)
+                for offset in range(begin, begin + end - start):
+                    # 星印の行などの背景は残し、文字の色と下線だけ変える
+                    fmt = QTextCharFormat(self.format(offset))
+                    fmt.setForeground(self._link_format.foreground())
+                    fmt.setFontUnderline(True)
+                    self.setFormat(offset, 1, fmt)
+
+    def set_urls_enabled(self, enabled):
+        if bool(enabled) != self._urls_enabled:
+            self._urls_enabled = bool(enabled)
+            self.rehighlight()
 
     def _highlight_markdown(self, text):
         """Markdown の書式を付ける。コードブロックの内外は

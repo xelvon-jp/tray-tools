@@ -110,7 +110,8 @@ def test_transform_page():
     key(popup, Qt.Key_Right)
     assert popup.in_transform() and popup.preview.text() == "一つ。\n二つ。"
     key(popup, Qt.Key_Left)
-    assert not popup.in_transform()
+    assert not popup.in_transform() and popup.preview.text() == "一つ。二つ。"
+    assert popup.search.hasFocus() or not popup.isActiveWindow()
     key(popup, Qt.Key_Tab)
     key(popup, Qt.Key_Return)
     assert clip.mimeData().text() == "一つ。\n二つ。" and not raw
@@ -119,6 +120,15 @@ def test_transform_page():
     key(popup, Qt.Key_Right)
     key(popup, Qt.Key_7)
     assert raw == ["a\nb"]                                  # LF は Qt を通さずに載せる
+
+
+def test_transforms_are_visible_from_the_start():
+    _ctrl, clip, popup, _sends, _raw = make("一つ。二つ。")
+    assert not popup.in_transform() and popup.transforms.isVisible() and popup.list.isVisible()
+    assert popup.title.text().startswith("→") and popup.transforms.currentRow() == -1
+    rect = popup.transforms.visualItemRect(popup.transforms.item(0))       # 右へ移らずに、直接押せる
+    QTest.mouseClick(popup.transforms.viewport(), Qt.LeftButton, pos=rect.center())
+    assert clip.mimeData().text() == "一つ。\n二つ。"
 
 
 def test_empty_history_and_image_do_not_break():

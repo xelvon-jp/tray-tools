@@ -2,7 +2,8 @@
 # クリップボード履歴の小窓(Win+V や秀丸の履歴メニューのように、手元に小さく出す)。
 #
 #   ↑↓ で選び Enter で貼る。1〜9 でも貼れる。打てばそのまま絞り込み。
-#   → (か Tab)で「変換して貼る」の一覧へ。結果の見本を見ながら選べる。← で戻る。
+#   右側には「変換して貼る」の一覧がいつも見えている。→ (か Tab)で右へ、← で左へ移る。
+#   右にいる間は、下に変換した結果の見本が出る。マウスなら右の項目を直接押してもよい。
 #
 # 大きい窓(clipboard_history_window.py)と同じ controller を使い、中身と貼り付けは全部そちらへ
 # 任せる。ほかの窓を触ると閉じる。大きい窓は Ctrl+O で開ける(削除のまとめ・自動保存の設定など)。
@@ -14,7 +15,7 @@ from PySide6.QtGui import (
     QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QStackedWidget,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
@@ -22,16 +23,18 @@ import clipboard_history as ch
 import clipboard_transform as ct
 from clipboard_history_window import PALETTES, build_style, format_time, resolve_theme
 
-WIDTH = 400
-HEIGHT = 470
+LIST_WIDTH = 400
+SIDE_WIDTH = 290
+WIDTH = LIST_WIDTH + SIDE_WIDTH
+HEIGHT = 500
 MAX_ROWS = 100          # 小窓で並べる件数の上限(それより古いものは検索か大きい窓で)
 TEXT_ROW = 50
 IMAGE_ROW = 70
-TRANSFORM_ROW = 32
-PREVIEW_LINES = 7
+TRANSFORM_ROW = 29
+PREVIEW_LINES = 5
 
-HINT_LIST = "Enter 貼る　1〜9 番号　→ 変換して貼る　Shift+Enter 文字だけ　Ctrl+O 大きく"
-HINT_TRANSFORM = "Enter 貼る　1〜9 番号　Ctrl+Enter 載せるだけ　← 戻る"
+HINT_LIST = "↑↓ 選ぶ　Enter 貼る　1〜9 番号　Shift+Enter 文字だけ　→ 右の「変換して貼る」へ　Ctrl+O 大きい窓"
+HINT_TRANSFORM = "↑↓ 選ぶ　Enter 変換して貼る　1〜9 番号　Ctrl+Enter 載せるだけ　← 左の履歴へ"
 
 
 def caret_position():
@@ -103,6 +106,10 @@ class _Delegate(QStyledItemDelegate):
         super().__init__(popup)
         self.popup = popup
 
+    def _active(self) -> bool:
+        """この一覧の側に、いまキー操作があるか。"""
+        return not self.popup.in_transform()
+
     def _base(self, painter, option):
         p = self.popup.palette_
         rect = option.rect.adjusted(6, 1, -6, -1)
@@ -110,7 +117,8 @@ class _Delegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         if selected or option.state & QStyle.State_MouseOver:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(p["select"] if selected else p["hover"]))
+            # 操作していない側の選択は、枠だけを薄く残す(いまどちらにいるかを見分ける)
+            painter.setBrush(QColor(p["select"] if selected and self._active() else p["hover"]))
             painter.drawRoundedRect(rect, 7, 7)
         return p, rect
 
@@ -189,6 +197,9 @@ class _EntryDelegate(_Delegate):
 
 
 class _TransformDelegate(_Delegate):
+    def _active(self) -> bool:
+        return self.popup.in_transform()
+
     def sizeHint(self, option, index):
         return QSize(10, TRANSFORM_ROW)
 
@@ -197,9 +208,13 @@ class _TransformDelegate(_Delegate):
         p, rect = self._base(painter, option)
         row = index.row()
         _key, title, note, _f, _n = ct.TRANSFORMS[row]
-        left = self._key(painter, p, rect, str(row + 1) if row < 9 else "")
+        usable, active = self.popup.can_transform(), self._active()
+        # 番号は、右にいる間だけ右の項目に効く(左にいるときは履歴の番号)ので、そのときだけ出す
+        left = self._key(painter, p, rect, str(row + 1) if row < 9 and active else "")
+        if not active:
+            left -= 24
         painter.setFont(self.popup.font_body)
-        painter.setPen(QColor(p["text"]))
+        painter.setPen(QColor(p["text"] if active else p["sub"] if usable else p["faint"]))
         painter.drawText(rect.adjusted(left - rect.left(), 0, -10, 0), Qt.AlignVCenter, title)
         painter.setFont(self.popup.font_small)
         painter.setPen(QColor(p["faint"]))
@@ -225,6 +240,7 @@ class ClipboardPopup(QWidget):
         self._was_active = False
         self._closed_emitted = False
         self._anchor = anchor
+        self._side = False          # 右(変換)の側にいるか
 
         card = QFrame(self)
         card.setObjectName("card")
@@ -239,28 +255,40 @@ class ClipboardPopup(QWidget):
         self.search.setObjectName("search")
         self.search.setPlaceholderText("打つと絞り込み")
         self.search.setFont(self.font_body)
-        self.title = QLabel(card)
-        self.title.setFont(self.font_body)
-        self.title.setFixedHeight(self.search.sizeHint().height())
-        self.title.hide()
+        self.list = self._make_list(_EntryDelegate(self))
+        columns = QHBoxLayout()
+        columns.setSpacing(0)
+        box.addLayout(columns, 1)
+        left = QVBoxLayout()
+        left.setSpacing(6)
         head = QVBoxLayout()
         head.setContentsMargins(8, 0, 8, 0)
         head.addWidget(self.search)
-        head.addWidget(self.title)
-        box.addLayout(head)
-
-        self.pages = QStackedWidget(card)
-        self.list = self._make_list(_EntryDelegate(self))
-        self.pages.addWidget(self.list)
-        page = QWidget()
-        inner = QVBoxLayout(page)
+        left.addLayout(head)
+        left.addWidget(self.list, 1)
+        columns.addLayout(left, 1)
+        side = QFrame(card)
+        side.setObjectName("side")
+        side.setFixedWidth(SIDE_WIDTH)
+        columns.addWidget(side)
+        inner = QVBoxLayout(side)
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(4)
+        self.title = QLabel(side)
+        self.title.setFont(self.font_body)
+        self.title.setContentsMargins(12, 0, 8, 0)
+        self.title.setFixedHeight(self.search.sizeHint().height())
+        inner.addWidget(self.title)
         self.transforms = self._make_list(_TransformDelegate(self))
         for _ in ct.TRANSFORMS:
             self.transforms.addItem(QListWidgetItem())
         inner.addWidget(self.transforms, 1)
-        self.preview = QLabel(page)
+        self.preview_title = QLabel(side)
+        self.preview_title.setObjectName("hint")
+        self.preview_title.setFont(self.font_small)
+        self.preview_title.setContentsMargins(12, 0, 8, 0)
+        inner.addWidget(self.preview_title)
+        self.preview = QLabel(side)
         self.preview.setObjectName("previewText")
         self.preview.setTextFormat(Qt.PlainText)
         self.preview.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -271,8 +299,6 @@ class ClipboardPopup(QWidget):
         wrap.setContentsMargins(8, 0, 8, 0)
         wrap.addWidget(self.preview)
         inner.addLayout(wrap)
-        self.pages.addWidget(page)
-        box.addWidget(self.pages, 1)
 
         self.empty = QLabel("まだ何もありません", self.list)
         self.empty.setObjectName("sub")
@@ -286,6 +312,7 @@ class ClipboardPopup(QWidget):
         p = self.palette_
         self.setStyleSheet(build_style(theme) + f"""
             #card {{ border-radius: 10px; }}
+            #side {{ border: none; border-left: 1px solid {p['divider']}; background: transparent; }}
             #previewText {{ background: {p['preview']}; border: 1px solid {p['divider']};
                             border-radius: 7px; padding: 6px 8px; color: {p['sub']}; }}""")
         self.resize(WIDTH, HEIGHT)
@@ -295,6 +322,7 @@ class ClipboardPopup(QWidget):
         self.list.itemClicked.connect(lambda _i: self._pick())
         self.transforms.itemClicked.connect(lambda _i: self._pick_transform())
         self.transforms.currentRowChanged.connect(lambda _r: self._show_preview())
+        self.list.currentRowChanged.connect(lambda _r: self._show_side())
         controller.history_changed.connect(self.refresh)
         self.refresh(reset=True)
 
@@ -340,41 +368,58 @@ class ClipboardPopup(QWidget):
             self.list.setCurrentRow(min(row, len(ids) - 1))
         self.empty.setText("見つかりません" if self.search.text() else "まだ何もありません")
         self.empty.setVisible(not self._entries)
+        if self._side and not self.can_transform():
+            self.close_transforms()
+        self._show_side()
 
     # ---------------- 変換 ----------------
     def in_transform(self) -> bool:
-        return self.pages.currentIndex() == 1
+        return self._side
+
+    def can_transform(self) -> bool:
+        entry = self.entry_at(self.list.currentRow())
+        return entry is not None and entry.kind == ch.KIND_TEXT
 
     def open_transforms(self) -> bool:
-        entry = self.entry_at(self.list.currentRow())
-        if entry is None or entry.kind != ch.KIND_TEXT:
+        if not self.can_transform():
             return False
-        self.title.setText("変換して貼る　‹ " + self.lines(entry)[0][0][:22])
-        self.search.hide()
-        self.title.show()
+        self._side = True
         self.setFocus()
-        self.pages.setCurrentIndex(1)
-        self.hint.setText(HINT_TRANSFORM)
         self.transforms.setCurrentRow(0)
-        self._show_preview()
+        self._show_side()
         return True
 
     def close_transforms(self) -> None:
-        self.pages.setCurrentIndex(0)
-        self.title.hide()
-        self.search.show()
+        self._side = False
+        self.transforms.setCurrentRow(-1)
         self.search.setFocus()
-        self.hint.setText(HINT_LIST)
+        self._show_side()
+
+    def _show_side(self) -> None:
+        """右側の見出し・見本・下の案内を、いまいる側に合わせる。"""
+        self.title.setText("変換して貼る" if self._side else
+                           "→ 変換して貼る" if self.can_transform() else "変換して貼る（文字だけ）")
+        self.hint.setText(HINT_TRANSFORM if self._side else HINT_LIST)
+        self._show_preview()
+        self.list.viewport().update()
+        self.transforms.viewport().update()
 
     def _show_preview(self) -> None:
         entry = self.entry_at(self.list.currentRow())
         row = self.transforms.currentRow()
-        if not self.in_transform() or entry is None or row < 0:
+        metrics = QFontMetrics(self.font_small)
+        width = SIDE_WIDTH - 40
+        if not self._side or entry is None or row < 0:
+            self.preview_title.setText("いまの文字")
+            lines = []
+            if self.can_transform():
+                lines = ct.normalize(entry.text[:4000]).split("\n")
+            shown = [metrics.elidedText(line, Qt.ElideRight, width) for line in lines[:PREVIEW_LINES]]
+            self.preview.setText("\n".join(shown + (["…"] if len(lines) > PREVIEW_LINES else [])))
             return
+        self.preview_title.setText("変換した結果")
         # 見本は先頭だけでよいので、長い本文は頭だけを変換する
         text, newline = ct.transform(ct.TRANSFORMS[row][0], entry.text[:4000])
-        metrics = QFontMetrics(self.font_small)
-        width = WIDTH - 50
         lines = text.split("\n")
         mark = "" if ct.TRANSFORMS[row][0] not in ("crlf", "lf") else (
             " ↵" if newline == "\n" else " CR↵")
@@ -482,7 +527,7 @@ class ClipboardPopup(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.empty.setGeometry(0, 0, WIDTH, 120)
+        self.empty.setGeometry(0, 0, LIST_WIDTH, 120)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)

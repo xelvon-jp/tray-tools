@@ -1027,7 +1027,7 @@ def test_append_cut_copy_keys():
         discard_close(window)
 
 
-def test_ctrl_h_backspace_and_ctrl_return_delete_line():
+def test_ctrl_h_backspace_and_ctrl_return_keeps_line():
     window = make_window()
     try:
         window._edit.setPlainText("abc\ndef\nghi")
@@ -1037,12 +1037,12 @@ def test_ctrl_h_backspace_and_ctrl_return_delete_line():
                        Qt.KeyboardModifier.ControlModifier)
         app().processEvents()
         assert window.text() == "ac\ndef\nghi"
-        # Ctrl+Enter: 行を削除(改行は挿入されない)
+        # Ctrl+Enter: 既定では何も割り当てていない(行は消えない)
         _focus_edit_with_cursor(window, 4)  # 2行目 "def" の中
         QTest.keyClick(window._edit, Qt.Key.Key_Return,
                        Qt.KeyboardModifier.ControlModifier)
         app().processEvents()
-        assert window.text() == "ac\nghi"
+        assert window.text() == "ac\ndef\nghi"
     finally:
         discard_close(window)
 
@@ -2145,8 +2145,8 @@ def test_view_toggles_and_color_scheme():
         window.set_invisibles_visible(True)
         assert window.invisibles_visible()
         assert saved[-1] == {"show_invisibles": True}
-        # 現在行の強調は extra selections に乗る(矩形と同居)。
-        assert len(window._edit.extraSelections()) == 1
+        # 現在行は下線と太字の行番号で示し、背景は塗らない。
+        assert len(window._edit.extraSelections()) == 0
         window.set_current_line_highlight(False)
         assert not window.current_line_highlight()
         assert len(window._edit.extraSelections()) == 0
@@ -2157,7 +2157,7 @@ def test_view_toggles_and_color_scheme():
         assert window.color_scheme_name() == "秀丸風"
         assert window._edit.palette().color(
             QPalette.ColorRole.Base) == QColor("#ffffff")
-        assert window._edit.color_scheme()["current_line"] == "#ffffcc"
+        assert window._edit.color_scheme()["current_line"] == "#2a50d0"
         assert saved[-1] == {"color_preset": "秀丸風"}
     finally:
         discard_close(window)
@@ -4015,7 +4015,7 @@ def test_color_overrides_persist_and_read_back():
             QPalette.ColorRole.Base) == QColor("#123456")
         assert window._edit.color_scheme()["background"] == "#123456"
         # 上書きしていない項目はプリセットのまま。
-        assert window._edit.color_scheme()["current_line"] == "#eff6ff"
+        assert window._edit.color_scheme()["current_line"] == "#3a6fc4"
     finally:
         discard_close(window)
     window = make_window(editor_settings={
@@ -4573,6 +4573,22 @@ def test_convert_newline_selection_only():
             "\r\n", "\n", "\n", None]
         window.save_to(path, line_newlines=window._edit.line_newlines())
         assert open(path, "rb").read() == b"a\r\nb\nc\nd"
+    finally:
+        discard_close(window)
+
+
+def test_rect_ime_commit_goes_to_all_lines_with_wrap():
+    from PySide6.QtGui import QInputMethodEvent
+    window = make_window()
+    try:
+        long = "a" * 400
+        window._edit.setPlainText("x\n" + long)
+        window._edit.set_block_selection((0, 0), (1, 0))
+        event = QInputMethodEvent()
+        event.setCommitString("日本")
+        window._edit.inputMethodEvent(event)
+        window._edit.inputMethodEvent(event)
+        assert window.text() == "日本日本x\n日本日本" + long
     finally:
         discard_close(window)
 

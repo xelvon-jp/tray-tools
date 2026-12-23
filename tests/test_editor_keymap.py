@@ -100,7 +100,7 @@ def test_hidemaru_aligned_defaults():
     assert table["copy_append"] == "Shift+F8"  # 追加コピー
     assert table["macro_record"] == "Shift+F1"  # 記録開始／終了
     assert table["macro_run_all"] == "Shift+F2"   # 通し実行
-    assert table["delete_line"] == "Ctrl+Return"  # 行削除
+    assert table["delete_line"] == ""  # 行削除は既定キー無し
     assert table["backspace"] == "Ctrl+H"      # バックスペース
     assert table["goto_line"] == "Ctrl+G"      # 指定行
 

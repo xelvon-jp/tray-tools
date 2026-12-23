@@ -240,6 +240,15 @@ class RectEditMixin:
             parts.append(block.text()[i0:i1])
         return "\n".join(parts)
 
+    @staticmethod
+    def _replace_block_text(block, text: str) -> None:
+        """行(ブロック)の中身を text にする。折り返し表示では
+        LineUnderCursor が見た目の1行しか選ばないので、行の頭から
+        末尾までを選んで置き換える。"""
+        c = QTextCursor(block)
+        c.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+        c.insertText(text)
+
     def _block_edit_lines(self, make, pad: bool = True) -> None:
         """矩形の各行を make(行文字列, 開始位置, 終了位置) -> 新しい
         行文字列 で差し替える。全行分を1回の取り消しで戻せるように
@@ -266,9 +275,7 @@ class RectEditMixin:
                     line = block.text()
                     i0 = index_at_col(line, d0, "left")
                     i1 = i0 if d1 <= d0 else index_at_col(line, d1, "right")
-                c = QTextCursor(block)
-                c.select(QTextCursor.LineUnderCursor)
-                c.insertText(make(line, i0, i1))
+                self._replace_block_text(block, make(line, i0, i1))
         finally:
             cursor.endEditBlock()
 
@@ -355,9 +362,7 @@ class RectEditMixin:
                     continue
                 piece = parts[i] if i < len(parts) else ""
                 line, i0, i1 = line_range_indices(block.text(), d0, d1)
-                c = QTextCursor(block)
-                c.select(QTextCursor.LineUnderCursor)
-                c.insertText(line[:i0] + piece + line[i1:])
+                self._replace_block_text(block, line[:i0] + piece + line[i1:])
             extra = parts[last - first + 1:]
             if extra and not self._rect_fixed_rows:
                 # 行が足りない分は、末尾の行の下へ新しい行を足す。

@@ -52,7 +52,7 @@ DEFAULT_KEYMAP = {
     "bookmark_list": "Ctrl+Shift+B",
     "send_selection": "Ctrl+Shift+C",
     "cut_to_end": "Ctrl+K",
-    "delete_line": "Ctrl+Return",
+    "delete_line": "",
     "repeat_last": "F4",
     "reformat_text": "Ctrl+Shift+F",
     "macro_record": "Shift+F1",

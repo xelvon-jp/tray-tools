@@ -39,12 +39,13 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QInputMethodEvent,
     QKeyEvent,
     QKeySequence,
     QPainter,
     QPalette,
+    QTextCharFormat,
     QTextCursor,
-    QTextFormat,
 )
 from PySide6.QtWidgets import QPlainTextEdit, QStyle, QTextEdit, QWidget
 
@@ -95,6 +96,10 @@ FONT_SIZE_MIN = 6
 FONT_SIZE_MAX = 72
 # フォントの大きさが取れないとき(Pixel 指定等)の代わりの起点。
 FALLBACK_FONT_SIZE = 10
+
+# IME の変換対象の文節の色(配色によらず読める濃い青地に白)。
+PREEDIT_TARGET_BACKGROUND = "#1f5fbf"
+PREEDIT_TARGET_FOREGROUND = "#ffffff"
 
 # タブの表示幅(ピクセル)の Qt の既定。タブ幅(文字数)の指定が無い
 # ときは触らないが、一度指定したあとで解除するときはこの値に戻す。
@@ -269,6 +274,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         self._match_spans = []
         self._match_selections = []
         self.cursorPositionChanged.connect(self._refresh_extra_selections)
+        self.cursorPositionChanged.connect(self._on_current_line_moved)
 
     def focusInEvent(self, event):  # noqa: N802  Qt の上書き
         super().focusInEvent(event)
@@ -320,15 +326,6 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         片方が消えないよう)。一致箇所は一番上(現在行の背景に
         埋もれないよう、最後)に重ねる。"""
         selections = list(self.rect_extra_selections())
-        if self._current_line_enabled:
-            # ExtraSelection の型は QTextEdit 側にある(rect_edit と同じ)。
-            selection = QTextEdit.ExtraSelection()
-            selection.format.setBackground(self._current_line_color)
-            selection.format.setProperty(
-                QTextFormat.Property.FullWidthSelection, True)
-            selection.cursor = self.textCursor()
-            selection.cursor.clearSelection()
-            selections.append(selection)
         selections.extend(self._match_selections)
         QPlainTextEdit.setExtraSelections(self, selections)
 
@@ -415,6 +412,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             return
         self._current_line_enabled = enabled
         self._refresh_extra_selections()
+        self._on_current_line_moved()
 
     # ---------------------------------------------------------------
     # 不可視文字の表示(描画だけ。本文は変えない)
@@ -881,6 +879,22 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         super().paintEvent(event)
         if self._show_invisibles:
             self._paint_invisibles()
+        if self._current_line_enabled:
+            self._paint_current_line_underline()
+
+    def _paint_current_line_underline(self):
+        """カーソルのある表示行の下に、窓の幅いっぱいの線を引く。"""
+        y = self.cursorRect().bottom()
+        painter = QPainter(self.viewport())
+        painter.setPen(self._current_line_color)
+        painter.drawLine(0, y, self.viewport().width(), y)
+        painter.end()
+
+    def _on_current_line_moved(self):
+        """カーソルが動いたら、前の行の下線と太字が残らないように
+        全体を描き直す。"""
+        self.viewport().update()
+        self._area.update()
 
     def _paint_invisibles(self):
         """見えている行のタブ・スペース・改行・末尾を記号で描く。
@@ -923,9 +937,6 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                     < cursor.selectionEnd():
                 color = self.palette().color(
                     QPalette.ColorRole.Highlight)
-            elif self._current_line_enabled \
-                    and block == cursor.block():
-                color = self._current_line_color
             else:
                 color = self.palette().color(QPalette.ColorRole.Base)
             painter.fillRect(strip, color)
@@ -1201,6 +1212,65 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             return
         super().keyPressEvent(event)
 
+    # ---------------------------------------------------------------
+    # IME 入力
+    # ---------------------------------------------------------------
+    def inputMethodEvent(self, event):  # noqa: N802  Qt の上書き
+        """変換中の文字の色を読める組に差し替える。矩形選択中は、
+        確定した文字列を矩形の全行へ入れる(秀丸の「範囲を置き換え」
+        と同じ)。"""
+        preedit = event.preeditString()
+        attributes = self._readable_preedit_attributes(event.attributes())
+        if not self.has_block_selection():
+            shown = QInputMethodEvent(preedit, attributes)
+            shown.setCommitString(event.commitString(),
+                                  event.replacementStart(),
+                                  event.replacementLength())
+            super().inputMethodEvent(shown)
+            return
+        if event.commitString():
+            # 先に変換中の表示を消してから、全行へ入れる。
+            super().inputMethodEvent(QInputMethodEvent("", []))
+            self.block_insert_text(event.commitString())
+        if preedit:
+            self._move_cursor_to_block()
+        super().inputMethodEvent(QInputMethodEvent(preedit, attributes))
+
+    def _move_cursor_to_block(self) -> None:
+        """変換中の文字が矩形の位置に出るよう、カーソルを矩形の
+        先頭行・左の桁へ寄せる(行が短ければ行末)。"""
+        first, _last, d0, _d1 = self.block_range()
+        block = self.document().findBlockByNumber(first)
+        cursor = self.textCursor()
+        position = block.position() + rect_edit.index_at_col(
+            block.text(), d0, "left")
+        if cursor.position() != position or cursor.hasSelection():
+            cursor.setPosition(position)
+            self.setTextCursor(cursor)
+
+    def _readable_preedit_attributes(self, attributes):
+        """IME が付ける書式を差し替える。Qt の Windows 版は変換対象の
+        文節をアプリの文字色の地に窓の色の字で塗るため読みにくい。
+        変換対象(地の色を持つもの)は青地に白、ほかは本文の字の色に
+        下線にする。"""
+        result = []
+        for attr in attributes:
+            if attr.type != QInputMethodEvent.AttributeType.TextFormat:
+                result.append(attr)
+                continue
+            original = attr.value.toCharFormat()
+            fmt = QTextCharFormat()
+            if original.background().style() != Qt.BrushStyle.NoBrush:
+                fmt.setBackground(QColor(PREEDIT_TARGET_BACKGROUND))
+                fmt.setForeground(QColor(PREEDIT_TARGET_FOREGROUND))
+            else:
+                fmt.setForeground(QColor(self._scheme["foreground"]))
+                fmt.setUnderlineStyle(
+                    QTextCharFormat.UnderlineStyle.SingleUnderline)
+            result.append(QInputMethodEvent.Attribute(
+                attr.type, attr.start, attr.length, fmt))
+        return result
+
     def mousePressEvent(self, event):  # noqa: N802  Qt の上書き
         # マウスでのカーソル移動はマクロに記録できない。記録中なら
         # 窓側が知らせるために合図する。
@@ -1372,6 +1442,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         height = self.fontMetrics().height()
         block = self.firstVisibleBlock()
         number = block.blockNumber()
+        current_number = self.textCursor().blockNumber()
         geometry = self.blockBoundingGeometry(block)
         top = geometry.translated(self.contentOffset()).top()
         bottom = top + self.blockBoundingRect(block).height()
@@ -1391,10 +1462,18 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                 painter.setPen(
                     self._edited_color if number in self._state.edited_lines
                     else self._area_foreground)
+                current = (self._current_line_enabled
+                           and number == current_number)
+                if current:
+                    bold = QFont(self.font())
+                    bold.setBold(True)
+                    painter.setFont(bold)
                 painter.drawText(
                     marker_width, int(top),
                     self._area.width() - marker_width - 4, height,
                     Qt.AlignmentFlag.AlignRight, str(number + 1))
+                if current:
+                    painter.setFont(self.font())
             block = block.next()
             if not block.isValid():
                 break

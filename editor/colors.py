@@ -12,7 +12,7 @@
 #   foreground            本文の文字
 #   selection_background  選択範囲の背景
 #   search_match          検索に一致した箇所(現在のヒット以外)の背景
-#   current_line          現在行の強調の背景
+#   current_line          現在行の下線
 #   invisible             不可視文字(タブ・スペース・改行)の色
 #   line_number_background / line_number_foreground  行番号エリア
 #   line_number_edited_foreground  編集マーク(開いて・保存してから
@@ -31,7 +31,7 @@
 #   bullet_foreground     Markdown 箇条書き記号の文字
 #
 # 「秀丸風」は、秀丸エディタの既定の見た目の印象に寄せた組:
-# 白い背景に黒い文字、現在行は淡い黄色、不可視文字は水色、
+# 白い背景に黒い文字、現在行は青い下線、不可視文字は水色、
 # 選択は淡い青。Markdown の色付けは EDDy 独自のものなので、
 # 秀丸風でも標準と同じ値を持たせてある(プリセットで差は無い)。
 import re
@@ -61,7 +61,7 @@ COLOR_SCHEMES = {
         "foreground": "#000000",
         "selection_background": "#cce8ff",
         "search_match": "#ffe98a",
-        "current_line": "#eff6ff",
+        "current_line": "#3a6fc4",
         "invisible": "#c0c0c0",
         "line_number_background": "#f2f2f2",
         "line_number_foreground": "#909090",
@@ -75,7 +75,7 @@ COLOR_SCHEMES = {
         "foreground": "#000000",
         "selection_background": "#b7dbff",
         "search_match": "#ffff99",
-        "current_line": "#ffffcc",
+        "current_line": "#2a50d0",
         "invisible": "#7fb3d5",
         "line_number_background": "#f0f0f0",
         "line_number_foreground": "#606060",
@@ -92,7 +92,7 @@ COLOR_ITEMS = (
     ("foreground", "本文の文字"),
     ("selection_background", "選択範囲の背景"),
     ("search_match", "検索の一致箇所の背景"),
-    ("current_line", "現在行の背景"),
+    ("current_line", "現在行の下線"),
     ("invisible", "不可視文字"),
     ("line_number_background", "行番号の背景"),
     ("line_number_foreground", "行番号の文字"),

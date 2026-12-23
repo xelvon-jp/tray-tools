@@ -70,6 +70,12 @@ class DocumentView(QWidget):
         layout.addWidget(self.outline_pane)
         layout.addWidget(self.splitter, 1)
 
+        # 検索: 選択範囲だけの検索の範囲(カーソル2つ)、検索を始めた所、
+        # 直前のヒットの範囲。
+        self.find_scope = None
+        self.search_origin = None
+        self.search_hit = None
+
         self.watcher = QFileSystemWatcher(self)
         self.watched_path = None
         self.external_change_pending = False

@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 
 from editor import document as docmod
 from editor import grep as grepmod
+from editor import hmregex
 from editor import rxfind
 
 # プレビューに載せる対象ファイルの上限(達したら打ち切って
@@ -128,7 +129,7 @@ def _replace_all_collecting(text, rx, repl, regex):
         spans.append((match.start(), match.end(), expanded))
         return expanded
 
-    new_text = rx.sub(_sub, text)
+    new_text = hmregex.substitute(rx, _sub, text)
     return new_text, len(spans), spans
 
 

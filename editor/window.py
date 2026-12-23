@@ -249,6 +249,7 @@ from editor import macros as macmod
 from editor import outline
 from editor import editor_icon
 from editor import reformat as refmtmod
+from editor import hmregex
 from editor import rxfind
 from editor import session as sessionmod
 from editor.document_view import SPLIT_ORIENTATIONS, DocumentView
@@ -964,6 +965,7 @@ class EditorWindow(QMainWindow):
         #   "discard"=そのまま閉じる(未保存の編集は失われる) /
         #   "cancel"=閉じない)
         self.ask_session_save_failed = None
+        self._shown_word = ("", "")     # (条件を織り込んだ式, 元の語)
         # ask_close_unsaved: 未保存のタブを1つ閉じるときの行き先
         #   (引数は文書の名前。戻り値は "save" / "discard" / "cancel")
         self.ask_close_unsaved = None
@@ -1515,6 +1517,11 @@ class EditorWindow(QMainWindow):
         view = self._current_view()
         if view is None or not hasattr(self, "_enc_label"):
             return  # 組み立ての途中(タブだけ先にできる間)は何もしない
+        if hasattr(self, "_find_scope_check"):
+            blocker = QSignalBlocker(self._find_scope_check)
+            self._find_scope_check.setChecked(
+                view.find_scope is not None)
+            del blocker
         self._reset_incremental_search()
         self._refresh_all()
         # 検索の色付けは今のタブだけに付ける。切り替えたら、
@@ -2480,6 +2487,11 @@ class EditorWindow(QMainWindow):
                      "find_next", search_menu)
         self._action("前を検索(&P)", lambda: self.execute_command("find_prev"),
                      "find_prev", search_menu)
+        self._action("カーソル位置の単語を検索(&W)",
+                     self.find_word_at_cursor, "find_word", search_menu)
+        self._action("検索を始めた所へ戻る(&B)",
+                     self.return_to_search_start, "search_origin",
+                     search_menu)
         search_menu.addSeparator()
         self._action("置換(&R)…", self.show_find_bar, "replace", search_menu)
         self._action("すべて検索(&A)…", self.show_find_all_dialog,
@@ -2703,6 +2715,19 @@ class EditorWindow(QMainWindow):
         self._find_regex = QCheckBox("正規表現")
         self._find_regex.toggled.connect(self._on_find_condition_changed)
         row.addWidget(self._find_regex)
+        self._find_word = QCheckBox("単語")
+        self._find_word.setToolTip("単語として独立しているものだけを探す")
+        self._find_word.toggled.connect(self._on_find_condition_changed)
+        row.addWidget(self._find_word)
+        self._find_fuzzy = QCheckBox("あいまい")
+        self._find_fuzzy.setToolTip("全角と半角を区別しない")
+        self._find_fuzzy.toggled.connect(self._on_find_condition_changed)
+        row.addWidget(self._find_fuzzy)
+        self._find_scope_check = QCheckBox("選択範囲だけ")
+        self._find_scope_check.setToolTip(
+            "今選んでいる範囲の中だけで検索・置換する")
+        self._find_scope_check.toggled.connect(self._on_find_scope_toggled)
+        row.addWidget(self._find_scope_check)
         next_button = QPushButton("次へ")
         next_button.clicked.connect(lambda: self.execute_command("find_next"))
         row.addWidget(next_button)
@@ -4820,8 +4845,118 @@ class EditorWindow(QMainWindow):
         case = self._find_case.isChecked() if case is None else bool(case)
         regex = args.get("regex")
         regex = self._find_regex.isChecked() if regex is None else bool(regex)
-        self._do_find(forward, word, case, regex)
-        return {"text": word, "case": case, "regex": regex}
+        used = {"text": word, "case": case, "regex": regex}
+        self._note_search_origin()
+        pattern, use_regex = self._search_pattern(args, word, regex, used)
+        self._do_find(forward, pattern, case, use_regex)
+        return used
+
+    def _search_pattern(self, args, word, regex, used=None):
+        """検索の条件をまとめた (式, 正規表現か)。
+
+        単語だけ・あいまい・選択範囲だけのどれかが入っていれば、
+        その条件を織り込んだ正規表現にする。args に無い条件は検索
+        バーの値を使う(マクロの再生中は「なし」。記録に残っていない
+        条件で結果が変わらないように)。used を渡すと、使った条件を
+        書き足す(マクロの記録用)。"""
+        live = not self._replaying and "text" not in args
+        whole = bool(args.get("word", live and self._find_word.isChecked()))
+        fuzzy = bool(args.get("fuzzy",
+                              live and self._find_fuzzy.isChecked()))
+        if used is not None:
+            if whole:
+                used["word"] = True
+            if fuzzy:
+                used["fuzzy"] = True
+        if not (whole or fuzzy or self._scope_range() is not None):
+            return word, regex
+        pattern = hmregex.build(word, regex=regex, fuzzy=fuzzy, word=whole)
+        self._shown_word = (pattern, word)
+        return pattern, True
+
+    def _shown(self, pattern):
+        """利用者に見せる検索語(条件を織り込む前の、打ったままの語)。"""
+        return (self._shown_word[1] if self._shown_word[0] == pattern
+                else pattern)
+
+    # ---------------------------------------------------------------
+    # 選択範囲だけの検索・検索を始めた所へ戻る
+    # ---------------------------------------------------------------
+    def _on_find_scope_toggled(self, checked):
+        view = self._current_view()
+        if view is None:
+            return
+        view.find_scope = None
+        if checked:
+            cursor = self._edit.textCursor()
+            if not cursor.hasSelection():
+                self.statusBar().showMessage(
+                    "先に、検索する範囲を選んでください", 5000)
+                blocker = QSignalBlocker(self._find_scope_check)
+                self._find_scope_check.setChecked(False)
+                del blocker
+                return
+            self._set_find_scope(cursor.selectionStart(),
+                                 cursor.selectionEnd())
+            cursor.setPosition(cursor.selectionStart())
+            self._edit.setTextCursor(cursor)
+        self._on_find_condition_changed(checked)
+
+    def _set_find_scope(self, begin, end):
+        """範囲を文書のカーソル2つで持つ(編集しても範囲が付いてくる)。"""
+        document = self._edit.document()
+        first, last = QTextCursor(document), QTextCursor(document)
+        first.setPosition(begin)
+        first.setKeepPositionOnInsert(True)
+        last.setPosition(end)
+        self._current_view().find_scope = (first, last)
+
+    def _scope_range(self):
+        """選択範囲だけの検索の (開始, 終了)。Qt の単位。無ければ None。"""
+        view = self._current_view()
+        scope = getattr(view, "find_scope", None)
+        if scope is None or self._replaying or not self._find_bar.isVisible():
+            return None
+        return scope[0].position(), scope[1].position()
+
+    def _scope_limits(self, text):
+        """正規表現の実行へ渡す範囲(begin / stop)。Python の単位。"""
+        scope = self._scope_range()
+        if scope is None:
+            return {}
+        return {"begin": self._py_index(scope[0], text),
+                "stop": self._py_index(scope[1], text)}
+
+    def _note_search_origin(self):
+        """検索を始めた所を控える。直前のヒットの上から続けて探す間は、
+        最初の所のまま変えない。"""
+        view = self._current_view()
+        cursor = self._edit.textCursor()
+        span = (cursor.selectionStart(), cursor.selectionEnd())
+        if view.search_origin is None or span != view.search_hit:
+            view.search_origin = cursor.position()
+
+    def return_to_search_start(self):
+        """検索を始めた所へカーソルを戻す。"""
+        view = self._current_view()
+        if view.search_origin is None:
+            self.statusBar().showMessage("まだ検索していません", 4000)
+            return
+        cursor = self._edit.textCursor()
+        cursor.setPosition(min(
+            view.search_origin,
+            max(0, self._edit.document().characterCount() - 1)))
+        view.search_hit = (cursor.position(), cursor.position())
+        self._edit.setTextCursor(cursor)
+        self._center_cursor()
+        self._edit.setFocus()
+
+    def find_word_at_cursor(self):
+        """カーソル位置の単語を検索欄に入れて、検索バーを開く。"""
+        word = self._word_at_cursor()
+        if word:
+            self._find_edit.setText(word)
+        self.show_find_bar()
 
     # ---------------------------------------------------------------
     # 置換(検索バーとマクロが同じ命令を通る)
@@ -4851,6 +4986,11 @@ class EditorWindow(QMainWindow):
         word, repl, case, regex = self._replace_options(args)
         if not word:
             return None
+        used = {"text": word, "repl": repl, "case": case, "regex": regex}
+        pattern, use_regex = self._search_pattern(args, word, regex, used)
+        if use_regex and not regex:
+            repl = repl.replace("\\", "\\\\")
+        word, regex = pattern, use_regex
         # 置換の最中に、間引き待ちのリアルタイム検索が割り込んで
         # 世代を進めてしまわないよう、先に止める(_do_find と同じ)。
         self._inc_timer.stop()
@@ -4864,7 +5004,7 @@ class EditorWindow(QMainWindow):
                 self._start_replace_all_regex(text, word, repl, case)
             else:
                 self._start_replace_next_regex(text, word, repl, case)
-            return {"text": word, "repl": repl, "case": case, "regex": regex}
+            return used
         try:
             if replace_all:
                 done = self._apply_replace_all(text, word, repl, case, regex)
@@ -4874,14 +5014,16 @@ class EditorWindow(QMainWindow):
             self.statusBar().showMessage(str(e), 8000)
             return None
         if not done:
-            self.statusBar().showMessage(f"「{word}」は見つかりません", 4000)
+            self.statusBar().showMessage(
+                f"「{self._shown(word)}」は見つかりません", 4000)
             return None
-        return {"text": word, "repl": repl, "case": case, "regex": regex}
+        return used
 
     def _start_replace_all_regex(self, text, word, repl, case):
         """正規表現の全部置換(非同期)。結果が返るまでに文書が
         変わっていたら、古い結果で上書きしないよう置換をやめる。"""
         revision = self._edit.document().revision()
+        scope = self._scope_range()
 
         def done(result):
             if self._edit.document().revision() != revision:
@@ -4891,7 +5033,7 @@ class EditorWindow(QMainWindow):
             new_text, count = result["text"], result["count"]
             if not count:
                 self.statusBar().showMessage(
-                    f"「{word}」は見つかりません", 4000)
+                    f"「{self._shown(word)}」は見つかりません", 4000)
                 return
             self._suppress_change_record = True
             try:
@@ -4905,11 +5047,17 @@ class EditorWindow(QMainWindow):
                 self._edit.setTextCursor(cursor)
             finally:
                 self._suppress_change_record = False
+            if scope is not None:
+                # 本文を丸ごと差し替えたので、範囲を張り直す。
+                self._set_find_scope(
+                    scope[0], scope[1] + self._utf16_len(new_text)
+                    - self._utf16_len(text))
             self._track_change_cache()
             self.statusBar().showMessage(f"{count} 件置換しました", 4000)
 
         self._run_rx_async("replace_all", done, text=text, pattern=word,
-                           repl=repl, regex=True, case_sensitive=case)
+                           repl=repl, regex=True, case_sensitive=case,
+                           **self._scope_limits(text))
 
     def _start_replace_next_regex(self, text, word, repl, case):
         """正規表現の次置換(非同期)。守りは全部置換と同じ。"""
@@ -4924,7 +5072,7 @@ class EditorWindow(QMainWindow):
                 return
             if result["span"] is None:
                 self.statusBar().showMessage(
-                    f"「{word}」は見つかりません", 4000)
+                    f"「{self._shown(word)}」は見つかりません", 4000)
                 return
             span = result["span"]
             expanded = result["replacement"]
@@ -4948,7 +5096,7 @@ class EditorWindow(QMainWindow):
 
         self._run_rx_async("replace_one", done, text=text, pattern=word,
                            repl=repl, start=start, regex=True,
-                           case_sensitive=case)
+                           case_sensitive=case, **self._scope_limits(text))
 
     def _apply_replace_all(self, text, word, repl, case, regex):
         """全部置換して、文書へ一括で反映する。置換したら True。"""
@@ -6027,6 +6175,7 @@ class EditorWindow(QMainWindow):
     # ---------------------------------------------------------------
     def show_find_bar(self):
         self._reset_incremental_search()
+        self._note_search_origin()
         self._find_bar.show()
         self._find_edit.setFocus()
         self._find_edit.selectAll()
@@ -6034,6 +6183,7 @@ class EditorWindow(QMainWindow):
 
     def _hide_find_bar(self):
         self._reset_incremental_search()
+        self._find_scope_check.setChecked(False)
         self._find_bar.hide()
         self._clear_match_highlights()
         self._edit.setFocus()
@@ -6203,10 +6353,12 @@ class EditorWindow(QMainWindow):
         if not self._find_bar.isVisible() or not self._find_edit.text():
             self._clear_match_highlights()
             return
-        word = self._find_edit.text()
+        typed = self._find_edit.text()
+        word, use_regex = self._search_pattern(
+            {}, typed, self._find_regex.isChecked())
         case_sensitive = self._find_case.isChecked()
         text = view.edit.toPlainText()
-        if self._find_regex.isChecked():
+        if use_regex:
             try:
                 rxfind.compile_search(word, regex=True,
                                       case_sensitive=case_sensitive)
@@ -6215,7 +6367,7 @@ class EditorWindow(QMainWindow):
                 return
             revision = view.edit.document().revision()
 
-            def done(result, view=view, word=word, text=text,
+            def done(result, view=view, word=typed, text=text,
                      revision=revision):
                 if self._current_view() is not view:
                     return
@@ -6232,7 +6384,7 @@ class EditorWindow(QMainWindow):
             self._run_rx_async(
                 "find_all", done, text=text, pattern=word,
                 regex=True, case_sensitive=case_sensitive,
-                limit=SEARCH_HIGHLIGHT_LIMIT)
+                limit=SEARCH_HIGHLIGHT_LIMIT, **self._scope_limits(text))
             return
         spans = []
         start = 0
@@ -6300,7 +6452,8 @@ class EditorWindow(QMainWindow):
         if case_sensitive is None:
             case_sensitive = self._find_case.isChecked()
         if regex is None:
-            regex = self._find_regex.isChecked()
+            word, regex = self._search_pattern(
+                {}, word, self._find_regex.isChecked())
         if regex:
             return self._do_find_regex(forward, word, case_sensitive)
         text = self._edit.toPlainText()
@@ -6324,6 +6477,7 @@ class EditorWindow(QMainWindow):
         cursor.setPosition(index)
         cursor.setPosition(index + len(word), QTextCursor.MoveMode.KeepAnchor)
         self._edit.setTextCursor(cursor)
+        self._note_search_hit()
         self._center_cursor()
         self._refresh_match_highlights()
         return True
@@ -6348,7 +6502,8 @@ class EditorWindow(QMainWindow):
 
     def _mark_incremental_not_found(self, word):
         self._set_find_not_found(True)
-        self.statusBar().showMessage(f"「{word}」は見つかりません", 4000)
+        self.statusBar().showMessage(
+            f"「{self._shown(word)}」は見つかりません", 4000)
         # 一致が無いので、色付けも付け直して消す。
         self._refresh_match_highlights()
 
@@ -6370,7 +6525,10 @@ class EditorWindow(QMainWindow):
         if not word:
             self._reset_incremental_search()
             return
-        if not self._find_regex.isChecked():
+        self._note_search_origin()
+        pattern, use_regex = self._search_pattern(
+            {}, word, self._find_regex.isChecked())
+        if not use_regex:
             self._inc_timer.stop()
             self._do_incremental_search()
             return
@@ -6380,7 +6538,7 @@ class EditorWindow(QMainWindow):
         # プロセスを起こし続けないためでもある)。
         try:
             rxfind.compile_search(
-                word, regex=True,
+                pattern, regex=True,
                 case_sensitive=self._find_case.isChecked())
         except rxfind.RegexFault as e:
             self._inc_timer.stop()
@@ -6417,6 +6575,7 @@ class EditorWindow(QMainWindow):
         self._center_cursor()
         self._inc_base = base
         self._inc_span = (start, end)
+        self._note_search_hit()
         self._refresh_match_highlights()
 
     def _do_incremental_search(self):
@@ -6432,7 +6591,9 @@ class EditorWindow(QMainWindow):
             self._set_find_not_found(False)
             return
         case_sensitive = self._find_case.isChecked()
-        if self._find_regex.isChecked():
+        word, use_regex = self._search_pattern(
+            {}, word, self._find_regex.isChecked())
+        if use_regex:
             self._do_incremental_regex(word, case_sensitive)
             return
         text = self._edit.toPlainText()
@@ -6454,6 +6615,7 @@ class EditorWindow(QMainWindow):
         text = self._edit.toPlainText()
         base16 = self._incremental_base()
         base = self._py_index(base16, text)
+        limits = self._scope_limits(text)
         revision = self._edit.document().revision()
 
         def apply_span(span):
@@ -6484,11 +6646,11 @@ class EditorWindow(QMainWindow):
 
             self._run_rx_async("find_next", wrapped, text=text,
                                pattern=word, start=0, regex=True,
-                               case_sensitive=case_sensitive)
+                               case_sensitive=case_sensitive, **limits)
 
         self._run_rx_async("find_next", done, text=text, pattern=word,
                            start=base, regex=True,
-                           case_sensitive=case_sensitive)
+                           case_sensitive=case_sensitive, **limits)
 
     # ---------------------------------------------------------------
     # 正規表現の非同期実行(待ちは裏スレッド、適用は GUI スレッド)
@@ -6555,6 +6717,7 @@ class EditorWindow(QMainWindow):
         start = self._py_index(start16, text)
         revision = self._edit.document().revision()
         op = "find_next" if forward else "find_prev"
+        limits = self._scope_limits(text)
 
         def done(result):
             if self._edit.document().revision() != revision:
@@ -6571,16 +6734,17 @@ class EditorWindow(QMainWindow):
                 span2 = result2["span"]
                 if span2 is None:
                     self.statusBar().showMessage(
-                        f"「{word}」は見つかりません", 4000)
+                        f"「{self._shown(word)}」は見つかりません", 4000)
                     return
                 self._apply_find_span(span2, text)
 
             self._run_rx_async(op, wrapped, text=text, pattern=word,
                                start=wrap_start, regex=True,
-                               case_sensitive=case_sensitive)
+                               case_sensitive=case_sensitive, **limits)
 
         self._run_rx_async(op, done, text=text, pattern=word, start=start,
-                           regex=True, case_sensitive=case_sensitive)
+                           regex=True, case_sensitive=case_sensitive,
+                           **limits)
         return True
 
     def _apply_find_span(self, span, text):
@@ -6591,8 +6755,14 @@ class EditorWindow(QMainWindow):
         cursor.setPosition(self._utf16_index(span[1], text),
                            QTextCursor.MoveMode.KeepAnchor)
         self._edit.setTextCursor(cursor)
+        self._note_search_hit()
         self._center_cursor()
         self._refresh_match_highlights()
+
+    def _note_search_hit(self):
+        cursor = self._edit.textCursor()
+        self._current_view().search_hit = (
+            cursor.selectionStart(), cursor.selectionEnd())
 
     def _do_find_regex_sync(self, forward: bool, word, case_sensitive) -> bool:
         """正規表現の検索の同期版(マクロ再生専用)。実処理は

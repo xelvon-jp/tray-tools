@@ -15,6 +15,9 @@
 # バイト列のまま読み書きする)。OS の既定(日本語 Windows では
 # cp932)に任せると、親が UTF-8 で送った日本語本文が化けて文字数が
 # 変わり、ヒットの位置がすべてずれる。
+# 式と置換文字列は秀丸流の書き方(\f・\<・(?\1) など)も受ける
+# (hmregex.py が re の形に直す)。
+# begin / stop を渡すと、その範囲の中だけを探す(選択範囲だけの検索)。
 # 置換文字列のグループ参照(\1 や \g<name>)は re の expand の流儀。
 # regex=False のときは、パターンは文字どおり(escape する)、置換文字列も
 # 文字どおり(グループ参照は効かない)。
@@ -26,6 +29,8 @@ import json
 import re
 import subprocess
 import sys
+
+from editor import hmregex
 
 # 1回の検索・置換の上限(秒)。文書全体を相手にする操作でも、この桁で
 # 終わらないものは「固まる式」として扱ってよい。
@@ -44,8 +49,10 @@ def compile_search(pattern, regex=True, case_sensitive=False):
     行ごとに効くのが、テキストエディタの検索・置換の作法。"""
     source = pattern if regex else re.escape(pattern)
     flags = re.MULTILINE | (0 if case_sensitive else re.IGNORECASE)
-    try:
+    if not regex:
         return re.compile(source, flags)
+    try:
+        return hmregex.compile_pattern(source, flags)
     except re.error as e:
         raise RegexFault(f"正規表現が不正です（{e}）") from None
 
@@ -58,7 +65,7 @@ def expand_replacement(match, repl, regex=True):
     if not regex:
         return repl
     try:
-        return match.expand(repl)
+        return hmregex.expand(match, repl)
     except (re.error, IndexError) as e:
         raise RegexFault(f"置換文字列が不正です（{e}）") from None
 
@@ -116,7 +123,7 @@ def replace_one_text(text, rx, repl, start, regex=True):
     span = find_span_next(text, rx, start)
     if span is None:
         return None
-    match = rx.match(text, span[0])
+    match = rx.search(text, span[0])
     expanded = expand_replacement(match, repl, regex)
     begin, end = span
     return text[:begin] + expanded + text[end:], begin, begin + len(expanded)
@@ -131,7 +138,7 @@ def replace_all_text(text, rx, repl, regex=True):
         count += 1
         return expand_replacement(match, repl, regex)
 
-    new_text = rx.sub(_sub, text)
+    new_text = hmregex.substitute(rx, _sub, text)
     return new_text, count
 
 
@@ -162,46 +169,48 @@ def replace_spans(text, pattern, repl, *, regex, case_sensitive):
 # ---------------------------------------------------------------
 # 子プロセスで走らせるコード。このファイルの純粋関数と同じ意味の
 # 処理を、標準ライブラリだけで書き直したもの(子は editor パッケージ
-# を import しない。パスの前提を作らないため)。
+# を import しない。窓の部品まで読み込んで遅くなるため)。秀丸流の式の
+# 読み替えだけは、hmregex.py を場所で指定して読み込む。
 _CHILD_CODE = r"""
-import json, re, sys
+import importlib.util, json, re, sys
+
+spec = importlib.util.spec_from_file_location("hmregex", sys.argv[1])
+hmregex = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hmregex)
 
 def compile_search(pattern, regex, case):
     source = pattern if regex else re.escape(pattern)
     flags = re.MULTILINE | (0 if case else re.IGNORECASE)
-    return re.compile(source, flags)
+    return hmregex.compile_pattern(source, flags)
 
 def expand(match, repl, regex):
     if not regex:
         return repl
-    return match.expand(repl)
+    return hmregex.expand(match, repl)
 
-def span_next(text, rx, start):
-    start = max(0, min(start, len(text)))
-    m = rx.search(text, start)
-    if m is None:
-        return None
-    if m.start() == m.end() == start and start < len(text):
-        retry = rx.search(text, start + 1)
-        if retry is not None:
-            return [retry.start(), retry.end()]
-    return [m.start(), m.end()]
+def match_next(text, rx, start, begin, stop):
+    start = max(begin, min(start, stop))
+    m = rx.search(text, start, stop)
+    if m is not None and m.start() == m.end() == start and start < stop:
+        return rx.search(text, start + 1, stop) or m
+    return m
 
-def span_prev(text, rx, start):
-    start = max(0, min(start, len(text)))
+def span_of(m):
+    return None if m is None else [m.start(), m.end()]
+
+def span_prev(text, rx, start, begin, stop):
+    start = max(begin, min(start, stop))
     found = None
-    for m in rx.finditer(text, 0, start):
+    for m in rx.finditer(text, begin, start):
         if m.end() == m.start() and m.end() == start and found is not None:
             break
         found = m
-    if found is None:
-        return None
-    return [found.start(), found.end()]
+    return span_of(found)
 
-def spans_all(text, rx, limit):
+def spans_all(text, rx, limit, begin, stop):
     spans = []
     truncated = False
-    for m in rx.finditer(text):
+    for m in rx.finditer(text, begin, stop):
         if len(spans) >= limit:
             truncated = True
             break
@@ -224,6 +233,9 @@ def main():
     op = data["op"]
     text = data["text"]
     regex = bool(data.get("regex", True))
+    begin = max(0, min(int(data.get("begin") or 0), len(text)))
+    stop = data.get("stop")
+    stop = len(text) if stop is None else max(begin, min(stop, len(text)))
     try:
         rx = compile_search(data["pattern"], regex, bool(data.get("case")))
     except re.error as e:
@@ -231,35 +243,38 @@ def main():
         return
     try:
         if op == "find_next":
-            span = span_next(text, rx, int(data.get("start", 0)))
+            span = span_of(match_next(
+                text, rx, int(data.get("start", 0)), begin, stop))
             result = {"ok": True, "span": span}
         elif op == "find_prev":
-            span = span_prev(text, rx, int(data.get("start", 0)))
+            span = span_prev(
+                text, rx, int(data.get("start", 0)), begin, stop)
             result = {"ok": True, "span": span}
         elif op == "replace_one":
-            span = span_next(text, rx, int(data.get("start", 0)))
-            if span is None:
+            m = match_next(
+                text, rx, int(data.get("start", 0)), begin, stop)
+            if m is None:
                 result = {"ok": True, "span": None}
             else:
-                m = rx.match(text, span[0])
                 expanded = expand(m, data.get("repl", ""), regex)
-                result = {"ok": True, "span": span, "replacement": expanded}
+                result = {"ok": True, "span": span_of(m),
+                          "replacement": expanded}
         elif op == "replace_all":
             count = [0]
             def sub(m):
                 count[0] += 1
                 return expand(m, data.get("repl", ""), regex)
-            new_text = rx.sub(sub, text)
+            new_text = hmregex.substitute(rx, sub, text, begin, stop)
             result = {"ok": True, "text": new_text, "count": count[0]}
         elif op == "replace_spans":
             spans = []
-            for m in rx.finditer(text):
+            for m in rx.finditer(text, begin, stop):
                 spans.append([m.start(), m.end(),
                               expand(m, data.get("repl", ""), regex)])
             result = {"ok": True, "spans": spans}
         elif op == "find_all":
             spans, truncated = spans_all(
-                text, rx, int(data.get("limit", 1000)))
+                text, rx, int(data.get("limit", 1000)), begin, stop)
             result = {"ok": True, "spans": spans,
                       "truncated": truncated}
         else:
@@ -274,7 +289,7 @@ main()
 
 def run_operation(op, *, text, pattern, repl="", start=0, regex=True,
                   case_sensitive=False, timeout=DEFAULT_TIMEOUT_SEC,
-                  limit=0):
+                  limit=0, begin=0, stop=None):
     """検索・置換を別プロセスで1回実行し、結果の辞書を返す。
 
     戻り値:
@@ -295,10 +310,11 @@ def run_operation(op, *, text, pattern, repl="", start=0, regex=True,
         "op": op, "text": text, "pattern": pattern, "repl": repl,
         "start": int(start), "regex": bool(regex),
         "case": bool(case_sensitive), "limit": int(limit),
+        "begin": int(begin), "stop": stop,
     }, ensure_ascii=False)
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", _CHILD_CODE],
+            [sys.executable, "-c", _CHILD_CODE, hmregex.__file__],
             input=payload, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:

@@ -5,6 +5,7 @@
 import os
 import sys
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 import editor  # noqa: E402
-from editor import convert, wordnav  # noqa: E402
+from editor import convert, hmregex, rxfind, wordnav  # noqa: E402
 
 APP = QApplication.instance() or QApplication([])
 KEY = Qt.Key
@@ -198,6 +199,103 @@ def test_conversions():
     put(window, 5, anchor=0)
     window.execute_command("convert_hiragana")
     assert window.text() == "かなabc"
+
+
+def wait(condition, seconds=8):
+    limit = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < limit, "時間切れ"
+        APP.processEvents()
+        time.sleep(0.01)
+
+
+def run_rx(pattern, repl, text, **options):
+    if options:
+        pattern = hmregex.build(pattern, **options)
+    return rxfind.run_operation(
+        "replace_all", text=text, pattern=pattern, repl=repl)["text"]
+
+
+def test_hidemaru_regex():
+    assert run_rx(r".+\fさんは\f.+\fさんの友達です", r"\2さんは\0さんの友達です",
+                  "ＡさんはＢさんの友達です") == "ＢさんはＡさんの友達です"
+    assert run_rx(r"(?\2)(aaa)(bbb)(ccc)", r"[\0]", "aaabbbccc") \
+        == "aaa[bbb]ccc"
+    assert run_rx(r"\<T\w+", r"<\0>", "Tab xTab") == "<Tab> xTab"
+    assert run_rx(r"\Qa.b\E", "#", "a.b axb") == "# axb"
+    assert run_rx(r"(.)\g{1}", "#", "aab") == "#b"
+    # ふつうの正規表現はこれまでどおり。
+    assert run_rx(r"(\w+)=(\d+)", r"\2=\1", "a=1, b=22") == "1=a, 22=b"
+    assert run_rx(r"^", "> ", "a\nb") == "> a\n> b"
+    # 同じプロセスで動く側(フォルダ内の置換)も同じ結果になる。
+    rx = rxfind.compile_search(r"a\f.\fc")
+    assert rxfind.replace_all_text("abc", rx, r"\1") == ("b", 1)
+    try:
+        rxfind.compile_search(r"(?\3)(a)")
+        raise AssertionError("不正な番号が通った")
+    except rxfind.RegexFault:
+        pass
+
+
+def test_fuzzy_and_word():
+    fuzzy = {"regex": False, "fuzzy": True}
+    assert run_rx("バージョン", "#", "ﾊﾞｰｼﾞｮﾝとバージョン", **fuzzy) == "#と#"
+    assert run_rx("ﾊﾞｰｼﾞｮﾝ", "#", "バージョン", **fuzzy) == "#"
+    assert run_rx("a 1(", "#", "Ａ　１（", **fuzzy) == "#"
+    assert run_rx("^[a-c]+ズ$", "#", "ａbｽﾞ", regex=True, fuzzy=True) == "#"
+    word = {"regex": False, "word": True}
+    assert run_rx("i", "#", "int i; i2 (i)", **word) == "int #; i2 (#)"
+    assert run_rx("東京", "#", "東京タワー東京都", **word) == "#タワー東京都"
+
+
+def selected(window):
+    return window._edit.textCursor().selectedText()
+
+
+def test_find_bar_options():
+    window = make("int i; i = 1\nint i;\nend i")
+    put(window, 0)
+    window.show_find_bar()
+    window._find_edit.setText("i")
+    window._find_word.setChecked(True)
+    used = window.execute_command("find_next")
+    wait(lambda: selected(window) == "i")
+    assert window._edit.textCursor().selectionStart() == 4
+    window.execute_command("find_next")
+    wait(lambda: window._edit.textCursor().selectionStart() == 7)
+    # 検索を始めた所へ戻る。
+    window.return_to_search_start()
+    assert pos(window) == 0
+    # 2行目だけを置換する。
+    window._find_word.setChecked(False)
+    text = window.text()
+    put(window, text.index("\nend"), anchor=text.index("int i;\nend"))
+    window._find_scope_check.setChecked(True)
+    window._replace_edit.setText(r"\1")      # 正規表現でないので文字どおり
+    window.execute_command("replace_all")
+    wait(lambda: r"\1nt \1;" in window.text())
+    assert window.text() == "int i; i = 1\n\\1nt \\1;\nend i"
+    begin, end = window._scope_range()
+    assert window.text()[begin:end] == r"\1nt \1;"
+    # 範囲の中だけを巡る。
+    window._find_edit.setText("t")
+    for _ in range(3):
+        window.execute_command("find_next")
+        limit = time.monotonic() + 0.4
+        while time.monotonic() < limit:
+            APP.processEvents()
+        start = window._edit.textCursor().selectionStart()
+        assert begin <= start < end, start
+    window._hide_find_bar()
+    assert window._scope_range() is None
+    assert used is None or used
+
+
+def test_scope_needs_selection():
+    window = make("abc")
+    window.show_find_bar()
+    window._find_scope_check.setChecked(True)
+    assert not window._find_scope_check.isChecked()
 
 
 def main():

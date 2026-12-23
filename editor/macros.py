@@ -50,6 +50,9 @@
 #   convert_upper {}            選択範囲の英字を小文字 → 大文字
 #   convert_tab_to_space {}     対象行範囲のタブをスペースに広げる
 #   convert_space_to_tab {}     対象行範囲の行頭のスペースをタブに直す
+#   indent_lines {}             選んでいる行を1段下げる
+#   unindent_lines {}           選んでいる行を1段戻す
+#   insert_line_above {}        今の行の上に空の行を入れる
 #   convert_lead_half_to_full {}    行頭のスペースを全角優先に組み直す
 #   convert_lead_full_to_half {}    行頭のスペースを半角に組み直す
 #
@@ -90,6 +93,9 @@ KNOWN_COMMANDS = frozenset({
     "delete_selection",
     "cut_to_end",
     "delete_line",
+    "indent_lines",
+    "unindent_lines",
+    "insert_line_above",
     "find_next",
     "find_prev",
     "replace_next",

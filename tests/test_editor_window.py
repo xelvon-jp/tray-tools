@@ -4541,6 +4541,50 @@ def test_convert_newline_lf_crlf():
         discard_close(window)
 
 
+def test_tab_indents_selected_lines():
+    window = make_window()
+    edit = window._edit
+    key, mod = Qt.Key, Qt.KeyboardModifier
+    # 選択の終わりが行頭ちょうどの行(cc)と、空の行は動かさない。
+    edit.setPlainText("aa\n\nbb\ncc")
+    _select(window, 1, 7)
+    QTest.keyClick(edit, key.Key_Tab)
+    assert edit.toPlainText() == "\taa\n\n\tbb\ncc"
+    QTest.keyClick(edit, key.Key_Tab)
+    assert edit.toPlainText() == "\t\taa\n\n\t\tbb\ncc"
+    QTest.keyClick(edit, key.Key_Backtab, mod.ShiftModifier)
+    assert edit.toPlainText() == "\taa\n\n\tbb\ncc"
+    edit.undo()
+    edit.undo()
+    edit.undo()
+    assert edit.toPlainText() == "aa\n\nbb\ncc"
+    # 下から上への選択は、向きも残す。
+    _select(window, 6, 0)
+    QTest.keyClick(edit, key.Key_Tab)
+    cursor = edit.textCursor()
+    assert cursor.position() == 0 and cursor.anchor() > 0
+    # 1行の中の選択は、これまでどおりタブに置き換わる。
+    edit.setPlainText("abc")
+    _select(window, 0, 1)
+    QTest.keyClick(edit, key.Key_Tab)
+    assert edit.toPlainText() == "\tbc"
+    discard_close(window)
+
+
+def test_shift_enter_inserts_line_above():
+    window = make_window()
+    edit = window._edit
+    edit.setPlainText("aa\nbb")
+    _select(window, 4, 4)
+    QTest.keyClick(edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    assert edit.toPlainText() == "aa\n\nbb"
+    assert edit.blockCount() == 3
+    assert edit.textCursor().blockNumber() == 1
+    edit.undo()
+    assert edit.toPlainText() == "aa\nbb"
+    discard_close(window)
+
+
 def test_rect_tab_inserts_at_line_head():
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent

@@ -1225,7 +1225,29 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                                 | Qt.KeyboardModifier.MetaModifier))):
             self.command_key.emit("select_all", False)
             return
+        # 標準に任せると、選んだ行がタブ1文字に置き換わり、Shift+Enter
+        # は行に数えられない改行(U+2028)が入る。秀丸と同じ動きにする。
+        plain = not (mods & (Qt.KeyboardModifier.ControlModifier
+                             | Qt.KeyboardModifier.AltModifier
+                             | Qt.KeyboardModifier.MetaModifier))
+        if plain and event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            if self._selection_spans_lines():
+                back = shift or event.key() == Qt.Key.Key_Backtab
+                self.command_key.emit(
+                    "unindent_lines" if back else "indent_lines", False)
+                return
+        if plain and shift and event.key() in (
+                Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.command_key.emit("insert_line_above", False)
+            return
         super().keyPressEvent(event)
+
+    def _selection_spans_lines(self) -> bool:
+        """選択が改行をまたいでいるか。"""
+        cursor = self.textCursor()
+        document = self.document()
+        return (document.findBlock(cursor.selectionStart())
+                != document.findBlock(cursor.selectionEnd()))
 
     # ---------------------------------------------------------------
     # IME 入力

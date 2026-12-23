@@ -1031,6 +1031,9 @@ class EditorWindow(QMainWindow):
             "delete_selection": self._cmd_delete_selection,
             "cut_to_end": self._cmd_cut_to_end,
             "delete_line": self._cmd_delete_line,
+            "indent_lines": self._cmd_indent_lines,
+            "unindent_lines": self._cmd_unindent_lines,
+            "insert_line_above": self._cmd_insert_line_above,
             "find_next": self._cmd_find_next,
             "find_prev": self._cmd_find_prev,
             "move_line_start": self._cmd_move_line_start,
@@ -4315,6 +4318,71 @@ class EditorWindow(QMainWindow):
     # ---------------------------------------------------------------
     # 行の並べ替え・重複行の削除・整形・範囲の変換
     # ---------------------------------------------------------------
+    def _cmd_indent_lines(self, args):
+        """選んでいる各行の頭へタブを1つ入れる(命令 indent_lines)。
+        空の行は触らない。選択は残すので、続けて押せばもう1段下がる。"""
+        return self._shift_lines(lambda text: (0, "\t") if text else None)
+
+    def _cmd_unindent_lines(self, args):
+        """選んでいる各行の頭から、タブ1つ(無ければタブ1つ分までの
+        半角スペース)を消す(命令 unindent_lines)。"""
+        width = self._tab_width_for_convert()
+
+        def edit(text):
+            if text.startswith("\t"):
+                return 1, ""
+            spaces = len(text) - len(text.lstrip(" "))
+            return (min(spaces, width), "") if spaces else None
+        return self._shift_lines(edit)
+
+    def _shift_lines(self, edit):
+        """選択のある各行の頭を edit(行の文字) → (消す字数, 入れる字)で
+        直す。None の行は触らない。1回の undo で戻る単位にする。"""
+        document = self._edit.document()
+        cursor = self._edit.textCursor()
+        if not cursor.hasSelection():
+            return None
+        backward = cursor.position() < cursor.anchor()
+        first, last = self._target_line_range()
+        end = QTextCursor(document)
+        end.setPosition(cursor.selectionEnd())
+        work = QTextCursor(document)
+        changed = False
+        work.beginEditBlock()
+        try:
+            for number in range(first, last + 1):
+                block = document.findBlockByNumber(number)
+                change = edit(block.text())
+                if change is None:
+                    continue
+                changed = True
+                work.setPosition(block.position())
+                work.setPosition(block.position() + change[0],
+                                 QTextCursor.MoveMode.KeepAnchor)
+                work.insertText(change[1])
+        finally:
+            work.endEditBlock()
+        if not changed:
+            return None
+        start = document.findBlockByNumber(first).position()
+        anchor, position = ((end.position(), start) if backward
+                            else (start, end.position()))
+        cursor.setPosition(anchor)
+        cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
+        self._edit.setTextCursor(cursor)
+        return {}
+
+    def _cmd_insert_line_above(self, args):
+        """今の行の上に空の行を入れ、そこへカーソルを移す(秀丸の
+        「空行挿入」。命令 insert_line_above)。"""
+        cursor = self._edit.textCursor()
+        start = cursor.block().position()
+        cursor.setPosition(start)
+        cursor.insertText("\n")
+        cursor.setPosition(start)
+        self._edit.setTextCursor(cursor)
+        return {}
+
     def _target_line_range(self):
         """並べ替え・重複削除の対象の (開始ブロック, 終了ブロック)。
 

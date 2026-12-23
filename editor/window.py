@@ -242,6 +242,7 @@ from PySide6.QtWidgets import (
 import copilot_io
 import text_encoding
 from editor import ai_target as aitmod
+from editor import child_python
 from editor import colors as colormod
 from editor import convert as convmod
 from editor import wordnav
@@ -451,6 +452,8 @@ def trial_patterns(patterns, timeout=TRIAL_SUBPROCESS_TIMEOUT_SEC):
     ときは None(= 遅すぎるか、確かめられなかった。どちらも保存しない
     側に倒す)。遅い式は同じプロセスでは止められないので、子プロセス
     ごと打ち切れる形にしてある。"""
+    if not child_python.allowed:
+        return None
     payload = json.dumps({
         "patterns": [str(p) for p in patterns],
         "samples": outline.adversarial_samples(),
@@ -691,6 +694,8 @@ class PatternSettingsDialog(QDialog):
         試験文字列は outline.adversarial_samples(意地の悪い並び)。
         試験全体で outline.TRIAL_TIME_LIMIT_SEC を超える式と、試験
         自体が確かめられなかった場合は、保存しない側に倒す。"""
+        if self._trial_runner is trial_patterns and not child_python.allowed:
+            return "式の変更は、" + child_python.MESSAGE
         outline_text, highlight_text = self.values()
         try:
             seconds = self._trial_runner([outline_text, highlight_text])
@@ -889,6 +894,7 @@ class EditorWindow(QMainWindow):
         # 入口(feature_screen / ファイラ)はすべてこの窓を通るので、
         # ここで付ければ全部に付く。
         self.setWindowIcon(editor_icon.qicon())
+        child_python.configure(editor_settings)
         # タスクバーのアプリIDは、窓が画面に出たとき(showEvent)に
         # 付ける。HWND が要るので作った直後には付けない。
         # タブとビュー。プロパティ(_edit / _doc 等)はこの並びの

@@ -651,6 +651,9 @@ DEFAULT_SETTINGS = {
         "outline_pattern": "",
         "highlight_pattern": "",
         "pattern_applying": False,
+        # False にすると、別プロセスの Python を起こす機能(Python マクロ・正規表現の
+        # 検索と置換・見出しの式の変更)を使えなくする。会社の PC の監視で警告が出る場合に使う
+        "allow_child_python": True,
     },
     # 写真のスライドショー(slideshow.py。全画面のフォトフレーム)。トレイの
     # 「🖼 スライドショー」から開始・設定する。窓は常駐とは別のプロセス。

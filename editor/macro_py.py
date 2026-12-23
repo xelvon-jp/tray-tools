@@ -54,6 +54,8 @@ import sys
 import threading
 import time
 
+from editor import child_python
+
 # 引数が必須であることの印(API_SPEC の既定値の代わりに入れる)。
 REQUIRED = object()
 
@@ -588,6 +590,8 @@ class PythonStepper:
         error = validate_python(source)
         if error is not None:
             raise PythonMacroError(error)
+        if not child_python.allowed:
+            raise PythonMacroError(child_python.MESSAGE)
         self._api = api
         self.pump = pump
         self._calls_since_pump = 0

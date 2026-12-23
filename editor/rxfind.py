@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 
-from editor import hmregex
+from editor import child_python, hmregex
 
 # 1回の検索・置換の上限(秒)。文書全体を相手にする操作でも、この桁で
 # 終わらないものは「固まる式」として扱ってよい。
@@ -306,6 +306,8 @@ def run_operation(op, *, text, pattern, repl="", start=0, regex=True,
     RegexFault(利用者向けの文)にする。"""
     if not pattern:
         raise RegexFault("検索する文字列が空です")
+    if not child_python.allowed:
+        raise RegexFault("正規表現の検索・置換は、" + child_python.MESSAGE)
     payload = json.dumps({
         "op": op, "text": text, "pattern": pattern, "repl": repl,
         "start": int(start), "regex": bool(regex),

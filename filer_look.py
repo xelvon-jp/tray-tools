@@ -348,13 +348,19 @@ THUMB_EXTS = ("jpg", "jpeg", "png", "gif", "bmp", "webp")
 THUMB_MAX_BYTES = 40 * 1024 * 1024
 
 
-def beside(anchor: QRect, pane: QRect, other: QRect, size: QSize, area: QRect) -> tuple:
-    """メニューを出す位置(左上の x, y)。作業中の一覧を隠さないよう、反対窓の側へ、
-    カーソル行の高さに合わせて出す。はみ出す分は画面の中へ戻す。"""
-    if other.center().x() >= pane.center().x():
-        x = pane.right() + 8
-    else:
-        x = pane.left() - 8 - size.width()
+def inside_pane(anchor: QRect, pane: QRect, size: QSize, area: QRect) -> tuple:
+    """メニューを出す位置(左上の x, y)。操作している側の窓の中に出す。
+
+    反対側は別のフォルダなので、そちらへは出さない。ファイル名(左寄り)と
+    カーソル行を隠さないよう、窓の右寄り・カーソル行のすぐ下へ。下に入らな
+    ければカーソル行の上、それも無理なら画面に収まるところへ寄せる。"""
+    x = max(pane.left(), pane.right() - 12 - size.width())
     x = max(area.left(), min(x, area.right() - size.width()))
-    y = max(area.top(), min(anchor.top(), area.bottom() - size.height()))
+    bottom = min(area.bottom(), pane.bottom())
+    y = anchor.bottom() + 3
+    if y + size.height() > bottom:
+        above = anchor.top() - 2 - size.height()
+        y = (above if above >= max(area.top(), pane.top())
+             else bottom - size.height())
+    y = max(area.top(), min(y, area.bottom() - size.height()))
     return x, y

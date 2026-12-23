@@ -10005,21 +10005,18 @@ class FilerWindow(QWidget):
         return chosen.get(menu.exec(pos))
 
     def _panel_pos(self, pos, size):
-        """拡張子別メニューの位置。一覧を隠さないよう反対窓の側へ。反対窓にプレビューが
-        出ているとき(と、反対窓が畳まれているとき)は、それを隠さないようカーソル行の下へ。"""
-        def on_screen(widget):
-            return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
-
+        """拡張子別メニューの位置。操作している側の窓の中(filer_look.inside_pane)。"""
         screen = self.screen() or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
-        pane, other = on_screen(self.active), on_screen(self.other)
-        if self.preview_on or not self.other.isVisible() or other.width() <= COLLAPSED_PANE_PX:
-            return QPoint(max(area.left(), min(pos.x() + 24, area.right() - size.width())),
-                          max(area.top(), min(pos.y() + 2, area.bottom() - size.height())))
-        view = self.active.view
+        pane = self.active
+        view = pane.view
         row = view.visualRect(view.currentIndex())
-        row.moveTopLeft(view.viewport().mapToGlobal(row.topLeft()))
-        return QPoint(*filer_look.beside(row, pane, other, size, area))
+        if row.isValid():
+            row.moveTopLeft(view.viewport().mapToGlobal(row.topLeft()))
+        else:
+            row = QRect(pos, pos)
+        rect = QRect(pane.mapToGlobal(QPoint(0, 0)), pane.size())
+        return QPoint(*filer_look.inside_pane(
+            row, rect, size, screen.availableGeometry()))
 
     def choose_menu(self, title: str, items, panel=None):
         """文字キーは選択のみ・Enter で実行する小さなメニュー。選んだ値か None。

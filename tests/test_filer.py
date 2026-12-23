@@ -11706,9 +11706,13 @@ def test_ext_menu_panel_keys_headings_and_place():
     area, size = QRect(0, 0, 1900, 1000), QSize(340, 500)
     lp, rp = QRect(0, 0, 900, 900), QRect(904, 0, 900, 900)
     for pane, other in ((lp, rp), (rp, lp)):
-        x, y = filer_look.beside(QRect(10, 850, 800, 20), pane, other, size, area)
-        got = QRect(x, y, 340, 500)
-        assert area.contains(got) and not got.intersects(pane), got
+        # 操作している側の窓の中に出し、カーソル行と反対側には重ねない
+        for top in (20, 380, 850):
+            row = QRect(pane.left() + 10, top, 800, 20)
+            x, y = filer_look.inside_pane(row, pane, size, area)
+            got = QRect(x, y, 340, 500)
+            assert pane.contains(got) and not got.intersects(other), got
+            assert top == 380 or not got.intersects(row), got
 
 
 def test_theme_modern_keeps_classic_default():

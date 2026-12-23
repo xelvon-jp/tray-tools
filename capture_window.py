@@ -3,6 +3,7 @@
 # 描画(ペン/蛍光ペン/テキスト)、ホイールでの透明度変更、Ctrl+ホイールでのズーム、
 # ダブルクリック一時非表示、右クリックメニュー、保存(Ctrl+S)/コピー(Ctrl+C)をここで扱う。
 # (rapture-py/capture_window.py から移設。不具合1〜5を修正)
+import math
 import os
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from PySide6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSize,
     QTimer,
     Signal,
 )
@@ -64,6 +66,7 @@ import rapture_fifo_core
 import rapture_fifo_dialog
 import rapture_ipc
 import rapture_ext
+import rapture_long
 import rapture_session
 import sticky_measure
 from toast import dismiss, show_toast
@@ -85,6 +88,11 @@ MAX_ZOOM = 5.0
 ZOOM_STEP = 1.1
 MIN_OPACITY = 0.2
 OPACITY_STEP = 0.1
+# 縦長キャプチャの付箋: ホイール1目盛りで送る量(論理px)と、右端のスクロール位置の印。
+LONG_WHEEL_STEP = 110
+LONG_BAR_HIT = 16            # 右端のこの幅を押すと、その位置へ飛ぶ(ドラッグで送れる)
+LONG_BAR_WIDTH = 6
+LONG_SCREEN_MARGIN = 12      # 縦長の付箋を画面の下端からこれだけ離す
 # 自分自身が写り込まないよう隠してから撮るまでの待ち。OSの再描画待ち。
 RECAPTURE_DELAY_MS = 150
 # 「何枚目か」バッジ。キャプチャ内容を隠しすぎないよう控えめな大きさ・不透明度にする。
@@ -222,6 +230,10 @@ class CaptureWindow(QWidget):
         self._prefetch_timer = QTimer(self)
         self._prefetch_timer.setSingleShot(True)
         self._prefetch_timer.timeout.connect(self._prefetch_neighbors)
+        self._long_scroll_timer = QTimer(self)
+        self._long_scroll_timer.setTimerType(Qt.PreciseTimer)
+        self._long_scroll_timer.setInterval(rapture_long.ANIMATION_MS)
+        self._long_scroll_timer.timeout.connect(self._long_scroll_step)
         # 描画・テキストの操作履歴(アンドゥ用)は、いま表示中のコマの分のリスト
         # (self.actions_history)。コマごとに持ち、切り替えるたびに差し替える。
         # セッション・サムネ・取り消し履歴などの連番まわりの状態は
@@ -390,6 +402,16 @@ class CaptureWindow(QWidget):
         self._replace_serial = 0
         self._retake_target = None
         self._retake_final_path = None
+        # 縦長キャプチャ(rapture_long.py)。_long は撮っている最中の進行役。
+        # _long_views は、縦長のコマの見せ方 {frame_id: {"size": 撮る範囲の論理サイズ, "offset": 送り位置}}。
+        # 縦長のコマは縮めて収めず、窓の中で送って見る(offset は画像の論理座標)。
+        old_long = getattr(self, "_long", None)
+        self._long = None
+        if old_long is not None:
+            old_long.cancel()
+        self._long_views = {}
+        self._long_target = None          # なめらかに送るときの行き先
+        self._long_dragging = False
         self._phone_busy = False          # スマホへ送るの画面を開いている(開いている間は撮らない)
         self.actions_history = []
         if first_path and self.session_index > 0:
@@ -405,6 +427,9 @@ class CaptureWindow(QWidget):
         """サムネ(高さ thumb_height 論理px)。高DPIでぼけないよう画素は dpr 倍で作る。"""
         dpr = self.devicePixelRatioF() or 1.0
         height = max(1, int(round(self._rapture_cfg["thumb_height"] * dpr)))
+        if image.height() > image.width() * 3:
+            # 縦長の絵をそのまま縮めると糸のように細くなる。先頭の部分だけを見せる。
+            image = image.copy(0, 0, image.width(), image.width())
         thumb = image.scaledToHeight(height, Qt.SmoothTransformation)
         thumb.setDevicePixelRatio(dpr)
         return thumb
@@ -423,7 +448,90 @@ class CaptureWindow(QWidget):
 
     def _image_area_height(self) -> int:
         base = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
-        return int(base.height() * self.zoom_factor)
+        height = int(base.height() * self.zoom_factor)
+        view = self._long_view()
+        return height if view is None else min(height, self._long_room(view))
+
+    # --- 縦長キャプチャのコマ: 窓の中で送って見る ---
+    def _long_view(self):
+        """いま縦長のコマを見ていれば、その見せ方。ふつうのコマなら None。"""
+        if self._unsaved_view or not self._long_views:
+            return None
+        return self._long_views.get(self.session.current_id)
+
+    def _long_room(self, view) -> int:
+        """縦長のコマを見せる高さの上限。窓の位置から画面の下端まで(撮った範囲より小さくはしない)。"""
+        top = self.geometry().top()
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        bottom = screen.availableGeometry().bottom() + 1
+        extra = self._mode_band_height_now() + self._strip_height_now() + LONG_SCREEN_MARGIN
+        return max(view["size"].height(), bottom - top - extra)
+
+    def _long_max_offset(self) -> float:
+        content = self.base_image.height() / (self.base_image.devicePixelRatio() or 1.0)
+        return max(0.0, content - self._image_area_height() / self.zoom_factor)
+
+    def _long_offset(self) -> float:
+        view = self._long_view()
+        return 0.0 if view is None else max(0.0, min(view["offset"], self._long_max_offset()))
+
+    def _long_scroll_to(self, offset: float, smooth: bool = True):
+        view = self._long_view()
+        if view is None:
+            return
+        self._long_target = max(0.0, min(offset, self._long_max_offset()))
+        if not smooth:
+            view["offset"] = self._long_target
+            self._long_target = None
+            self._long_scroll_timer.stop()
+        elif not self._long_scroll_timer.isActive():
+            self._long_scrolled_at = time.monotonic()
+            self._long_scroll_timer.start()
+        self.update()
+
+    def _long_scroll_by(self, delta: float):
+        start = self._long_offset() if self._long_target is None else self._long_target
+        self._long_scroll_to(start + delta)
+
+    def _long_scroll_step(self):
+        view = self._long_view()
+        if view is None or self._long_target is None:
+            self._long_target = None
+            self._long_scroll_timer.stop()
+            return
+        now = time.monotonic()
+        view["offset"] = rapture_long.approach(self._long_offset(), self._long_target,
+                                               now - self._long_scrolled_at, 18)
+        self._long_scrolled_at = now
+        if view["offset"] == self._long_target:
+            self._long_target = None
+            self._long_scroll_timer.stop()
+        self.update()
+
+    def _long_bar_rect(self):
+        """右端の、今どこを見ているかの印。全体が収まっていれば None。"""
+        limit = self._long_max_offset()
+        if self._long_view() is None or limit <= 0:
+            return None
+        area = self._image_area_height()
+        room = area - 8
+        length = max(28.0, room * area / (area + limit * self.zoom_factor))
+        y = 4 + (room - length) * self._long_offset() / limit
+        return QRectF(self.width() - LONG_BAR_WIDTH - 4, y, LONG_BAR_WIDTH, length)
+
+    def _long_bar_press(self, y: float):
+        bar = self._long_bar_rect()
+        if bar is not None:
+            room = max(1.0, self._image_area_height() - 8 - bar.height())
+            self._long_scroll_to((y - 4 - bar.height() / 2) / room * self._long_max_offset(), smooth=False)
+
+    def _draw_long_bar(self, painter: QPainter):
+        bar = self._long_bar_rect()
+        if bar is None:
+            return
+        painter.setPen(QPen(QColor(255, 255, 255, 190), 1))
+        painter.setBrush(QColor(30, 34, 42, 190))
+        painter.drawRoundedRect(bar, LONG_BAR_WIDTH / 2, LONG_BAR_WIDTH / 2)
 
     def _mode_band_rect(self) -> QRect:
         return QRect(0, self._image_area_height(), self.width(), self._mode_band_height_now())
@@ -524,7 +632,7 @@ class CaptureWindow(QWidget):
 
     def _show_placeholder(self, frame):
         thumb = self._thumbs.get(frame.frame_id)
-        if thumb is None or (frame.width, frame.height) != (
+        if thumb is None or frame.frame_id in self._long_views or (frame.width, frame.height) != (
                 self.base_image.width(), self.base_image.height()):
             # サムネが無い・大きさが違う(窓の大きさを変える必要がある)なら、待たずに読む。
             self._pending_full = frame.frame_id
@@ -1098,6 +1206,9 @@ class CaptureWindow(QWidget):
         self._end_token += 1
         if self._end_dialog is not None:
             self._end_dialog.force_close()
+        if self._long is not None:
+            session, self._long = self._long, None
+            session.cancel()
         # 閉じたことを一覧に残す(FIFO は付箋が閉じても続けられる)。
         try:
             self._write_manifest(closed=True)
@@ -1175,7 +1286,7 @@ class CaptureWindow(QWidget):
     def _can_retake(self) -> bool:
         frame = self.session.current()
         return (frame is not None and not frame.excluded and not self._unsaved_view
-                and not self._capturing and not self._phone_busy)
+                and self._long_view() is None and not self._capturing and not self._phone_busy)
 
     def _retake_current(self):
         """いま表示中のコマのファイルを、いまの画面で撮り直して置き換える(番号は変わらない)。
@@ -1569,6 +1680,17 @@ class CaptureWindow(QWidget):
             return None
         logical_w = base.width() / base_dpr
         logical_h = base.height() / base_dpr
+        if self._long_view() is not None:
+            # 縦長のコマは全体を作り直すと重い。見えている所だけを、送るたびに作る。
+            y0 = int(self._long_offset() * base_dpr)
+            rows = math.ceil(self._image_area_height() / zoom * base_dpr) + 2
+            rect = QRect(0, y0, base.width(), min(rows, base.height() - y0))
+            size = QSize(max(1, round(logical_w * zoom * win_dpr)),
+                         max(1, round(rect.height() / base_dpr * zoom * win_dpr)))
+            piece = self.base_image.copy(rect) if self._pending_full is None else base.copy(rect).toImage()
+            pixmap = QPixmap.fromImage(piece.scaled(size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+            pixmap.setDevicePixelRatio(win_dpr)
+            return pixmap
         target_w = max(1, round(logical_w * zoom * win_dpr))
         target_h = max(1, round(logical_h * zoom * win_dpr))
         key = (base.cacheKey(), target_w, target_h, win_dpr)
@@ -1592,7 +1714,20 @@ class CaptureWindow(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         scaled = self._scaled_base_pixmap()
-        if scaled is not None:
+        offset = self._long_offset()
+        if self._long_view() is not None:
+            # 送った分だけずらす。描き込みも画像と一緒に動く(座標は画像の側で持っている)
+            painter.setClipRect(QRect(0, 0, self.width(), self._image_area_height()))
+            if scaled is not None:
+                painter.drawPixmap(0, 0, scaled)
+                painter.scale(self.zoom_factor, self.zoom_factor)
+                painter.translate(0, -offset)
+            else:
+                dpr = self.base_pixmap.devicePixelRatio() or 1.0
+                offset = round(offset * dpr) / dpr      # 画素の境目に合わせる(文字がぼけない)
+                painter.translate(0, -offset)
+                painter.drawPixmap(0, 0, self.base_pixmap)
+        elif scaled is not None:
             # 縮小・拡大時は、あらかじめ高品質に作り直した画像をそのまま(等倍で)貼る
             painter.drawPixmap(0, 0, scaled)
             painter.scale(self.zoom_factor, self.zoom_factor)
@@ -1623,6 +1758,8 @@ class CaptureWindow(QWidget):
         # バッジはウィジェットへの直接描画で済ませる。保存/コピーが使う render_annotated() は
         # base_image と actions_history からしか絵を作らないため、これで保存画像には混ざらない。
         painter.resetTransform()
+        painter.setClipping(False)
+        self._draw_long_bar(painter)
         self._draw_fifo_frame(painter)
         self._draw_fifo_band(painter)
         self._draw_strip(painter)
@@ -1726,7 +1863,7 @@ class CaptureWindow(QWidget):
 
     def _to_image_coords(self, pos) -> QPointF:
         """ウインドウローカル座標(ズーム後の見た目座標)を、元画像座標系に変換する。"""
-        return QPointF(pos.x() / self.zoom_factor, pos.y() / self.zoom_factor)
+        return QPointF(pos.x() / self.zoom_factor, pos.y() / self.zoom_factor + self._long_offset())
 
     # ---------------------------------------------------------------
     # マウス操作: Ctrl+左ドラッグ=ペン描画 / 移動はタイトルバーのドラッグ(OS任せ)
@@ -1746,6 +1883,12 @@ class CaptureWindow(QWidget):
                 if index is not None:
                     self._show_active_index(index, select=kind != "strip")
                 return
+        # 縦長のコマの右端は、スクロールバーとして使う。
+        if (event.button() == Qt.LeftButton and self._long_bar_rect() is not None
+                and event.position().x() >= self.width() - LONG_BAR_HIT):
+            self._long_dragging = True
+            self._long_bar_press(event.position().y())
+            return
         # OCR の範囲指定中は、左ドラッグが矩形の指定になる(描画より優先)。
         if self._ocr_selecting and event.button() == Qt.LeftButton:
             self._ocr_drag_start = self._to_image_coords(event.position())
@@ -1777,6 +1920,9 @@ class CaptureWindow(QWidget):
             }
 
     def mouseMoveEvent(self, event):
+        if self._long_dragging:
+            self._long_bar_press(event.position().y())
+            return
         hit = self._strip_hit(event.position().toPoint())
         if self._scrubbing:
             # 左ボタンを押さえたまま帯をなぞる。帯の外へ出ても、端のコマまで追う。
@@ -1815,6 +1961,9 @@ class CaptureWindow(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._long_dragging and event.button() == Qt.LeftButton:
+            self._long_dragging = False
+            return
         if self._scrubbing and event.button() == Qt.LeftButton:
             self._scrubbing = False
             if self._fifo is not None and not self._unsaved_view and self.session.current_id is not None:
@@ -1848,6 +1997,7 @@ class CaptureWindow(QWidget):
 
     # ---------------------------------------------------------------
     # ホイール: 通常=不透明度変更 / Ctrl+ホイール=ズーム
+    # (縦長のコマ: 通常=上下に送る / Shift+ホイール=不透明度)
     # ---------------------------------------------------------------
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -1863,6 +2013,9 @@ class CaptureWindow(QWidget):
         if event.modifiers() & Qt.ControlModifier:
             factor = ZOOM_STEP if delta > 0 else (1 / ZOOM_STEP)
             self._apply_zoom(self.zoom_factor * factor)
+        elif self._long_max_offset() > 0 and self._long_view() is not None \
+                and not event.modifiers() & Qt.ShiftModifier:
+            self._long_scroll_by(-delta / 120 * LONG_WHEEL_STEP / self.zoom_factor)
         else:
             step = OPACITY_STEP if delta > 0 else -OPACITY_STEP
             floor = MIN_OPACITY
@@ -1878,7 +2031,7 @@ class CaptureWindow(QWidget):
         # 帯は画像の下に足す(画像の位置は動かない)。撮る範囲は画像の大きさで決まるので、
         # 帯の分だけ窓が伸びても撮影範囲は変わらない。
         self.setFixedSize(int(base_size.width() * new_zoom),
-                          int(base_size.height() * new_zoom) + self._mode_band_height_now()
+                          self._image_area_height() + self._mode_band_height_now()
                           + self._strip_height_now())
         self.update()
 
@@ -1962,6 +2115,9 @@ class CaptureWindow(QWidget):
         ホットキー側だけに置いている(付箋にキーを割り当てると、文字を打つつもりの
         操作で意図せず撮ってしまう)。
         自分自身が写り込まないよう、_recapture() と同じく一旦隠してから撮る。"""
+        if self._long is not None:
+            self._long.finish()   # 縦長キャプチャ中は、同じキーで完了(手をページから離さずに済む)
+            return
         if self._capturing:
             return  # 撮っている最中。連打で二重に走らせない
         if self._phone_busy:
@@ -2047,6 +2203,84 @@ class CaptureWindow(QWidget):
                 self.show()
             except RuntimeError:
                 pass
+
+    # ---------------------------------------------------------------
+    # 縦長キャプチャ(rapture_long.py): 今のコマを1枚目にして、スクロールしながらつなぐ
+    # ---------------------------------------------------------------
+    def _can_long_capture(self) -> bool:
+        return (self._long is None and not self._capturing and not self._phone_busy
+                and not self.close_on_escape and self._fifo is None and self._long_view() is None)
+
+    def _begin_long_capture(self):
+        if not self._can_long_capture():
+            return
+        self._flush_full()
+        self._end_modes_for_frame_switch()
+        self._capturing = True     # 始まるまでの間に、ほかの撮影を割り込ませない
+        dismiss()                  # 通知が範囲に掛かっていると、1枚目と合わなくなる
+        self.hide()
+        QTimer.singleShot(RECAPTURE_DELAY_MS, self._start_long_capture)
+
+    def _start_long_capture(self):
+        self._capturing = False
+        try:
+            hotkey = _pretty_hotkey(self._capture_hotkey) if self._capture_hotkey else ""
+            self._long = rapture_long.LongCapture(
+                self.base_image, [self.geometry().topLeft(), self._target_global_pos], hotkey, parent=self)
+            self._long.finished.connect(self._on_long_finished)
+            self._long.canceled.connect(self._on_long_canceled)
+            self._long.start()
+        except RuntimeError:
+            return                 # 待っている間に付箋が閉じられた
+        except Exception as e:  # noqa: BLE001  始められなければ、元の付箋に戻す
+            self._long = None
+            show_toast(f"Rapture\n縦長キャプチャを始められませんでした\n{e}")
+            self.show()
+
+    def _on_long_canceled(self):
+        if self._long is not None:
+            self._long.deleteLater()
+            self._long = None
+            self.show()
+
+    def _on_long_finished(self, image):
+        session, self._long = self._long, None
+        session.deleteLater()
+        try:
+            if image is None:
+                show_toast("Rapture\nスクロールされなかったので、元の1枚のままです")
+                return
+            self._adopt_long_image(image)
+        except Exception as e:  # noqa: BLE001  できた絵を保存できなくても付箋は落とさない
+            show_toast(f"Rapture\n縦長の画像を保存できませんでした\n{e}")
+        finally:
+            self.show()
+
+    def _adopt_long_image(self, image: QImage):
+        """できた縦長の画像を、この付箋の次の1枚として保存して見せる(1枚目は残す)。"""
+        size = (self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0))
+        number = self.session.next_number
+        path = save_image(image, self.capture_settings, stem=self.session_stem, index=number)
+        if path is None:
+            # 保存先に書けなくても、撮ったものは失わせない。見るだけの絵として残す(コピーはできる)。
+            self._drop_unsaved_undo()
+            self._unsaved_view = True
+            self._set_base_image(image)
+            self.actions_history = []
+            self._apply_zoom(1.0)
+            show_toast("Rapture\n保存に失敗しました\n画像は付箋に残しています（コピーできます）")
+            return
+        frame = self.session.add(path, number=number, width=image.width(), height=image.height(),
+                                 dpr=image.devicePixelRatio() or 1.0)
+        self.session_index = self.session.next_number - 1
+        self._thumbs[frame.frame_id] = self._make_thumb(image)
+        self._annotations[frame.frame_id] = []
+        self._long_views[frame.frame_id] = {"size": size, "offset": 0.0}
+        self._commit_compaction()
+        self._last_saved_image = None     # 次の1枚は大きさが違うので、比べる相手にしない
+        self._show_frame(frame.frame_id, image=image, reset_zoom=True, select=False)
+        self._write_manifest()
+        show_toast(f"Rapture\n縦長の画像を保存しました（{image.height():,}px）\n{path.name}")
 
     def _open_save_folder(self):
         """保存先フォルダをエクスプローラで開く。
@@ -2384,6 +2618,8 @@ class CaptureWindow(QWidget):
             f"次の1枚を撮る ({_pretty_hotkey(self._capture_hotkey)})"
             if self._capture_hotkey else "次の1枚を撮る"
         )
+        act_long = menu.addAction("縦長キャプチャを始める（スクロールしながら撮る）")
+        act_long.setEnabled(self._can_long_capture())
         act_exclude = None
         if self._can_exclude() and not self._unsaved_view:
             act_exclude = menu.addAction("このコマを除外 (Delete)")
@@ -2439,6 +2675,8 @@ class CaptureWindow(QWidget):
             self._recapture()
         elif chosen == act_capture_save:
             self.capture_and_save()
+        elif chosen == act_long:
+            self._begin_long_capture()
         elif chosen == act_save:
             self._save()
         elif chosen == act_copy:
@@ -2499,6 +2737,9 @@ class CaptureWindow(QWidget):
         """今この付箋が乗っている位置・大きさの範囲を撮る。再キャプとキャプチャ＆保存の共通処理。"""
         # ズーム中でも元画像の論理サイズを基準にする
         logical_size = self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0)
+        view = self._long_view()
+        if view is not None:
+            logical_size = view["size"]   # 縦長のコマを見ていても、撮るのは元の範囲
         # pos()はトップレベルウインドウでは「ウインドウ枠(タイトルバー込み)の左上」を
         # 返すため、そのまま使うと画像の中身(タイトルバーの下から始まる)より
         # タイトルバーの高さ分上をキャプチャしてしまう。_align_to_target_pos と同じ考え方で、

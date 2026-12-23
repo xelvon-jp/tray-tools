@@ -140,6 +140,17 @@ def grab_region(rect_global: QRect, include_layered: bool = True) -> QImage:
     return qimage
 
 
+def grab_bgra(left: int, top: int, width: int, height: int):
+    """物理ピクセルの矩形を撮り、BGRA の numpy 配列(写し)で返す。縦長キャプチャ(rapture_long)のように
+    続けて撮る呼び出し用。カーソルがちらつかないよう、grab_region の include_layered=False と同じ撮り方をする。"""
+    import numpy as np
+
+    shot = _grab({"left": left, "top": top, "width": width, "height": height}, False)
+    array = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4).copy()
+    array[..., 3] = 255
+    return array
+
+
 def virtual_geometry() -> QRect:
     """全モニタを合算したQRect(Qt論理座標)。全画面オーバーレイや全画面キャプチャの基準にする。"""
     geometry = QRect()

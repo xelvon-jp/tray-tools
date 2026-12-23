@@ -11712,7 +11712,7 @@ def test_ext_menu_panel_keys_headings_and_place():
             x, y = filer_look.inside_pane(row, pane, size, area)
             got = QRect(x, y, 340, 500)
             assert pane.contains(got) and not got.intersects(other), got
-            assert x == pane.left() + pane.width() // 4, x     # 左から4分の1
+            assert x == pane.left() + pane.width() // 8, x     # 左から8分の1
             assert top == 380 or not got.intersects(row), got
 
 

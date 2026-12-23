@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import zipfile
 from pathlib import Path
 
@@ -6523,6 +6524,43 @@ def test_preview_applies_edits():
         orig = result["orig_image"]
         assert orig is not None and orig.width() == 400 and orig.height() == 300, \
             None if orig is None else orig.size().toTuple()
+
+
+def test_preview_edits_come_after_original():
+    """流し見では補正を当てない。止まったら、元の画像のあとに補正した絵が届く。"""
+    import filer
+    import filer_preview
+    from PIL import Image as PilImage
+    from photometa.xmp import Edits
+
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(4):
+            PilImage.new("RGB", (400, 300), (30, 120, 200)).save(str(Path(tmp, f"p{i}.jpg")))
+        got = []
+        host = types.SimpleNamespace(
+            _preview_lock=threading.Lock(), _preview_queue=[], _preview_generation=1,
+            _preview_worker_on=True,
+            bridge=types.SimpleNamespace(preview_ready=types.SimpleNamespace(
+                emit=lambda payload: got.append((payload[1]["title"], payload[1]["image"].width())))))
+        host._preview_settled = lambda *a: filer.FilerWindow._preview_settled(host, *a)
+        item = lambda i: (1, i, str(Path(tmp, f"p{i}.jpg")), "image", F(f"p{i}.jpg"),  # noqa: E731
+                          (800, 600), None, False)
+        real = filer_preview._photo_edits
+        filer_preview._photo_edits = lambda path: Edits(crop=(0, 0.5, 1, 1))
+        try:
+            emit = host.bridge.preview_ready.emit
+
+            def moving(payload):        # 表示されるたびに次へ動く(p0 → p1 → p2 で止まる)
+                emit(payload)
+                if len(got) < 3:
+                    host._preview_queue[:] = [item(len(got))]
+            host.bridge.preview_ready.emit = moving
+            host._preview_queue[:] = [item(0)]
+            filer.FilerWindow._drain_preview(host)
+        finally:
+            filer_preview._photo_edits = real
+        assert got == [("p0.jpg", 400), ("p1.jpg", 400), ("p2.jpg", 400), ("p2.jpg", 200)], got
 
 
 def _wait_preview(w, title, timeout=15.0):

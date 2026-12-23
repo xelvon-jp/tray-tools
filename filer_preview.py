@@ -15,6 +15,7 @@
 #   - そのほか: 名前・サイズ・日時・属性
 # 読み込みは load_preview を読み取りスレッドで呼ぶ(ネットワーク越しでも窓は止まらない)。
 # QImage はスレッドをまたいで渡してよい(QPixmap にするのは UI スレッドで)。
+import math
 import os
 import sys
 
@@ -111,6 +112,8 @@ def _edited_image(path: str, edits, box):
     """補正を当てた画像を (QImage, 元の大きさ, 縮めたか) で返す。失敗したら None。
 
     image_load.read_image と同じ返し方。向きも含めて photometa.render で当てる。
+    補正はどれも比率か角度で決まるので、表示に要る大きさまで縮めてから当てる
+    (元の大きさのまま当てると、1枚に1秒前後かかることがある)。
     """
     try:
         from PIL import Image
@@ -118,23 +121,62 @@ def _edited_image(path: str, edits, box):
         from photometa import render
         from PySide6.QtGui import QImage
 
-        with Image.open(path) as im:
-            img = render.apply_edits(im, edits)
-            img.load()
-        w, h = img.size
         bw, bh = box
-        scaled = False
+        with Image.open(path) as im:
+            fw, fh = im.size
+            if im.getexif().get(274, 1) in (5, 6, 7, 8):
+                fw, fh = fh, fw         # 横倒しで入っている写真(向きは apply_edits が直す)
+            top, left, bottom, right = edits.crop or (0.0, 0.0, 1.0, 1.0)
+            w = max(1, round(right * fw) - round(left * fw))
+            h = max(1, round(bottom * fh) - round(top * fh))
+            scale = min(1.0, bw / w, bh / h)
+            source = im
+            if scale < 0.75:
+                # 切り抜いた後でも箱より少し大きく残る寸法へ。JPEG は展開の段階で縮む(速い)
+                need = (max(1, math.ceil(im.size[0] * scale * 1.2)),
+                        max(1, math.ceil(im.size[1] * scale * 1.2)))
+                exif = im.getexif()
+                im.draft("RGB", need)
+                if im.mode in ("RGB", "RGBA", "L") and need[0] < im.size[0]:
+                    source = im.resize(need, Image.BOX)
+                    source.info["exif"] = exif.tobytes()
+            img = render.apply_edits(source, edits)
+            img.load()
+        original = (w, h)
+        w, h = img.size
+        scaled = scale < 1.0
         if w > bw or h > bh:
-            scale = min(bw / w, bh / h)
-            img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))),
+            fit = min(bw / w, bh / h)
+            img = img.resize((max(1, round(w * fit)), max(1, round(h * fit))),
                              Image.LANCZOS)
-            scaled = True
         rgb = img.convert("RGB")
         qimg = QImage(rgb.tobytes(), rgb.size[0], rgb.size[1], rgb.size[0] * 3,
                       QImage.Format.Format_RGB888).copy()
-        return qimg, (w, h), scaled
+        return qimg, original, scaled
     except Exception:  # noqa: BLE001  当てられなければ通常の読み込みに任せる
         return None
+
+
+EDITS_NOT_FOR = ("heic", "heif", "psd", "svg")      # 補正(crs:)を当てない形式
+
+
+def with_edits(result: dict, box):
+    """元の画像で作った結果(load_preview の edits=False)から、補正を当てた結果を作る。
+
+    補正の無い写真・当てられない写真なら None(元の表示のままでよい)。"""
+    path = result.get("path") or ""
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if result.get("kind") != "image" or result.get("image") is None or ext in EDITS_NOT_FOR:
+        return None
+    edits = _photo_edits(path)
+    if edits is None:
+        return None
+    edited = _edited_image(path, edits, box)
+    if edited is None:
+        return None
+    image, original, scaled = edited
+    return dict(result, image=image, note=f"{original[0]}×{original[1]}", scaled=scaled,
+                orig_image=result["image"])     # orig_image は「元画像（押している間）」用
 
 
 def _read_folder(path: str):
@@ -171,8 +213,10 @@ def _log_failure(where: str, exc: Exception) -> None:
         pass
 
 
-def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None) -> dict:
+def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None, edits=True) -> dict:
     """プレビューの中身を作る(読み取りスレッドで呼ぶ)。
+
+    edits=False なら写真の補正を当てず、元の画像だけを返す(速い。続きは with_edits)。
 
     archive は (書庫ファイル, 中のフォルダ) で、書庫の中のファイルのとき。小さいものだけ
     一時フォルダへ取り出して読み、大きいものは情報だけにする。"""
@@ -212,21 +256,11 @@ def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None) -> d
             text, label = _read_rich(path)
             result.update(rich=(kind, text), note=label)
         elif kind == "image":
-            edited = None
-            orig_image = None
-            ext = os.path.splitext(path)[1].lstrip(".").lower()
-            if archive is None and ext not in ("heic", "heif", "psd", "svg"):
-                edits = _photo_edits(path)
-                if edits is not None:
-                    edited = _edited_image(path, edits, box)
-            if edited is not None:
-                image, original, scaled = edited
-                raw, _raw_size, _raw_scaled = _read_image(path, *box)
-                orig_image = raw   # 「元画像（押している間）」用
-            else:
-                image, original, scaled = _read_image(path, *box)
+            image, original, scaled = _read_image(path, *box)
             result.update(image=image, note=f"{original[0]}×{original[1]}" if original else "",
-                          scaled=scaled, orig_image=orig_image)
+                          scaled=scaled, orig_image=None)
+            if edits and archive is None:
+                result = with_edits(result, box) or result
         elif kind == "folder":
             dirs, files, names = _read_folder(path)
             result.update(lines=[f"{dirs} フォルダ / {files} ファイル", ""] + names

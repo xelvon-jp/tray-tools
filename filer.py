@@ -227,6 +227,7 @@ LIVE_FILTER_IMMEDIATE = 3000
 LIVE_FILTER_DELAY_MS = 150
 # プレビュー: カーソルが止まってからこれだけ待って読む(連打で読み込みを積まない)。
 PREVIEW_DELAY_MS = 120
+PREVIEW_EDITS_DELAY = 0.18      # 写真の補正を当てるのは、この秒数カーソルが止まってから
 # 画像ビュアの回転・反転のキー(仮想キーコード → core.ImageTurn の操作)。
 IMAGE_TURN_KEYS = {82: "R", 76: "L", 72: "H", 86: "V"}
 # 画像の読み込み中にオートリピートを捨てる、カーソルを動かすキー。
@@ -6985,8 +6986,11 @@ class FilerWindow(QWidget):
                     return
                 generation, seq, path, kind, entry, box, archive, odd = \
                     self._preview_queue.pop(0)
+            # 写真は、まず補正を当てない元の画像を出す(流し見で補正のある写真だけもたつかないように)
+            photo = kind == "image" and archive is None
+            options = {"edits": False} if photo else {}
             try:
-                result = filer_preview.load_preview(path, kind, entry, box, archive)
+                result = filer_preview.load_preview(path, kind, entry, box, archive, **options)
             except Exception as e:  # noqa: BLE001  1件の失敗で行列を止めない
                 result = {"kind": "info", "title": entry.name, "image": None,
                           "lines": core.info_lines(entry.name, entry)
@@ -6996,8 +7000,26 @@ class FilerWindow(QWidget):
             result["turn_odd"] = odd
             try:
                 self.bridge.preview_ready.emit((generation, result))
+                if photo and self._preview_settled(generation):
+                    edited = filer_preview.with_edits(result, box)
+                    if edited is not None and self._preview_settled(generation, 0):
+                        self.bridge.preview_ready.emit((generation, edited))
             except RuntimeError:
                 pass
+            except Exception:  # noqa: BLE001  補正が当てられなくても、元の画像は出ている
+                _log_exception("previewEdits")
+
+    def _preview_settled(self, generation, wait: float = PREVIEW_EDITS_DELAY) -> bool:
+        """wait 秒のあいだ次の要求が来なければ True(読み取りスレッドで待つ)。"""
+        until = time.monotonic() + wait
+        while True:
+            with self._preview_lock:
+                if self._preview_queue or generation != self._preview_generation:
+                    return False
+            left = until - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.01))
 
     def _on_preview_ready(self, payload) -> None:
         try:

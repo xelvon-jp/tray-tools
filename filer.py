@@ -100,6 +100,7 @@ import filer_core as core
 import filer_everything
 import filer_extmenu
 import filer_launch
+import filer_look
 import filer_phone
 import filer_sftp
 import filer_weblinks
@@ -594,9 +595,13 @@ class RowDelegate(QStyledItemDelegate):
         # 字の色はファイルの種類(フォルダ/システム/隠し/読み込み専用/通常)で決まる。
         # マーク行でも変えない(あふｗの「通常ファイルの色とマーク背景」と同じ見え方)。
         fg = self.pane.text_color(entry, index.column(), marked)
+        modern = filer_look.is_modern(self.pane.window_.theme)
         painter.save()
         try:
-            if marked:
+            if modern:
+                filer_look.paint_row_back(painter, rect, self.pane.view.viewport().width(),
+                                          colors, marked, is_cursor, active)
+            elif marked:
                 # マークは灰色のグラデーション。行全体で1本に見えるよう、列ごとではなく
                 # ビューポートの左端〜右端を基準にする。
                 width = max(self.pane.view.viewport().width(), 1)
@@ -604,7 +609,7 @@ class RowDelegate(QStyledItemDelegate):
                 gradient.setColorAt(0.0, QColor(colors["mark"]))
                 gradient.setColorAt(1.0, QColor(colors.get("mark_end") or colors["mark"]))
                 painter.fillRect(rect, QBrush(gradient))
-            if is_cursor:
+            if is_cursor and not modern:
                 # カーソル行は背景を塗らず、下線だけ(あふｗのカーソル表示)。
                 thick = CURSOR_LINE_ACTIVE if active else CURSOR_LINE_INACTIVE
                 color = colors["cursor"] if active else colors["cursor_inactive"]
@@ -617,6 +622,15 @@ class RowDelegate(QStyledItemDelegate):
             painter.setPen(QColor(fg))
             painter.setFont(option.font)
             text_rect = rect.adjusted(4, 0, -4, 0)
+            if modern and index.column() == COL_NAME and entry is not None:
+                height = QFontMetrics(option.font).height()
+                width = filer_look.icon_width(self.pane.window_.theme, height)
+                if width:
+                    kind = filer_look.kind_of(entry.name, entry.is_dir, entry.is_parent)
+                    filer_look.draw_glyph(
+                        painter, QRect(rect.left() + 8, rect.top(), width, rect.height()), kind,
+                        filer_look.kind_color(kind, colors["background"]), round(height * 0.85))
+                text_rect = rect.adjusted(8 + width + 4, 0, -4, 0)
             align = Qt.AlignVCenter | (
                 Qt.AlignRight if index.column() == COL_SIZE else Qt.AlignLeft)
             fm = QFontMetrics(option.font)
@@ -1200,13 +1214,17 @@ class Pane(QWidget):
             # Windows の MS ゴシックは「字の高さ = ピクセル換算の字の大きさ」(10pt→13px)。
             # Menlo は同じ大きさでも2px高いので、Windows の行の高さに合わせる。
             row_height = min(row_height, max(1, round(self.pane_font.pointSizeF() * 96 / 72)))
+        row_height += filer_look.row_padding(self.window_.theme, row_height)
         header.setDefaultSectionSize(row_height)
+        # 列の幅の見本の字。字ごとに幅の違うフォントで M を使うと広すぎる
+        wide = self._wide_char = "0" if filer_look.is_modern(self.window_.theme) else "M"
         self._col_widths = {
             col: fm.horizontalAdvance(sample) + 8
-            for col, sample in ((COL_EXT, ".MMMMM"), (COL_SIZE, "9,999,999,999 "),
+            for col, sample in ((COL_EXT, "." + wide * 5), (COL_SIZE, "9,999,999,999 "),
                                 (COL_DATE, "26/10/23 12:34:56 "))}
         self._col_widths[COL_RATING] = self._rating_col_width(fm)
-        self._name_min = fm.horizontalAdvance("M" * 12)
+        self._name_min = (fm.horizontalAdvance(wide * 12)
+                          + filer_look.icon_width(self.window_.theme, fm.height()))
         self.fit_columns()
         self._fit_ext_column()
 
@@ -1221,8 +1239,8 @@ class Pane(QWidget):
         if not widths or not entries:
             return
         fm = QFontMetrics(self.pane_font)
-        need = fm.horizontalAdvance(".MMMMM") + 8
-        cap = fm.horizontalAdvance("M" * 24) + 8
+        need = fm.horizontalAdvance("." + self._wide_char * 5) + 8
+        cap = fm.horizontalAdvance(self._wide_char * 24) + 8
         for entry in entries:
             if entry.is_parent:
                 continue
@@ -1294,8 +1312,9 @@ class Pane(QWidget):
             # 縦スクロールバーは濃紺の地でも見える色で(素のままだと地に埋もれる)。
             f" QScrollBar:vertical {{ background-color: {background}; width: 12px;"
             f" margin: 0px; }}"
-            f" QScrollBar::handle:vertical {{ background-color: #54687f;"
-            f" min-height: 24px; }}"
+            f" QScrollBar::handle:vertical {{ min-height: 24px; background-color:"
+            + (f" {c['cursor_inactive']}; border-radius: 4px; margin: 0px 2px; }}"
+               if filer_look.is_modern(self.window_.theme) else " #54687f; }") +
             f" QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical"
             f" {{ height: 0px; }}"
             f" QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical"
@@ -1331,6 +1350,11 @@ class Pane(QWidget):
             ruled = core.row_color_for(entry, self.window_.row_color_rules)
             if ruled:
                 color = ruled
+            elif (filer_look.is_modern(self.window_.theme) and kind == "text"
+                  and column in (COL_SIZE, COL_DATE)):
+                color = colors["footer_text"]   # 大きさと日時は控えめに(名前を目立たせる)
+        if filer_look.is_modern(self.window_.theme):
+            color = filer_look.readable(color, colors["mark"] if marked else colors["background"])
         return color
 
     def drive_root(self):
@@ -3107,7 +3131,8 @@ class _ChooserMenu(QMenu):
         plain = not (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
         char = text.upper() if len(text) == 1 else ""
         matches = [a for a in self.actions()
-                   if a.isEnabled() and not a.isSeparator() and _menu_key_of(a) == char] \
+                   if a.isEnabled() and not a.isSeparator()
+                   and char in (_menu_key_of(a), a.property("filer_menu_alias"))] \
             if plain and char and char.isprintable() and not char.isspace() else []
         # 英数字のほか、項目の頭にある記号も選択だけにする。
         if plain and len(text) == 1 and (text.isalnum() or matches):
@@ -3124,6 +3149,21 @@ class _ChooserMenu(QMenu):
             event.accept()  # 対応する項目が無い文字も、実行には使わない
             return
         super().keyPressEvent(event)
+
+
+class _PanelMenu(_ChooserMenu):
+    """Ctrl+Enter の拡張子別メニュー。動きは _ChooserMenu のまま、描き方だけ替える。"""
+
+    def __init__(self, parent, colors, accent):
+        super().__init__(parent)
+        self._colors, self._accent = colors, accent
+
+    def paintEvent(self, event):  # noqa: N802 (Qt の上書き)
+        try:
+            filer_look.paint_panel(self, self._colors, self._accent)
+        except Exception:  # noqa: BLE001  描けなくてもメニューは使えるように
+            _log_exception("panelMenu")
+            super().paintEvent(event)
 
 
 def _menu_key_of(action) -> str:
@@ -3215,7 +3255,9 @@ class FilerWindow(QWidget):
         self.app_settings = app_settings if app_settings is not None else {}
         self.settings_path = settings_path
         section = _section(self.app_settings)
-        self.colors = dict(DEFAULT_COLORS)
+        # 見た目のテーマ(Shift+Z で選ぶ。既定はあふｗ風)。filer.colors の指定はその上に重ねる
+        self.theme = filer_look.theme_of(section)
+        self.colors = {**DEFAULT_COLORS, **filer_look.THEMES[self.theme]}
         user_colors = section.get("colors")
         if isinstance(user_colors, dict):
             self.colors.update({k: v for k, v in user_colors.items()
@@ -3366,7 +3408,8 @@ class FilerWindow(QWidget):
 
         families = section.get("font_families")
         if not (isinstance(families, list) and families):
-            families = DEFAULT_FONT_FAMILIES
+            families = (filer_look.MODERN_FONTS if filer_look.is_modern(self.theme)
+                        else DEFAULT_FONT_FAMILIES)
         self.list_font = QFont()
         self.list_font.setFamilies([str(f) for f in families])
         self.list_font.setStyleHint(QFont.Monospace)
@@ -3406,7 +3449,10 @@ class FilerWindow(QWidget):
         # 実行ファイル側の汎用アイコンを拾う環境でも窓のアイコンが勝つ。
         self.setWindowIcon(affx_icon.qicon())
         self.setObjectName("filerWindow")
-        self.setStyleSheet(f"#filerWindow {{ background-color: {self.colors['background']}; }}")
+        sheet = f"#filerWindow {{ background-color: {self.colors['background']}; }}"
+        if filer_look.is_modern(self.theme):
+            sheet += f" QSplitter::handle {{ background-color: {self.colors['background']}; }}"
+        self.setStyleSheet(sheet)
         self.active_side = section.get("active") if section.get("active") in ("left", "right") else "left"
 
         self.bridge = ListBridge(self)
@@ -5246,22 +5292,19 @@ class FilerWindow(QWidget):
             [shared, local, common], resolver, in_archive=pane.archive is not None,
             hide_internal=({"VIEW", "PLAY"} if self.player_mode
                          else {"VIEW"} if self.viewer_mode else frozenset()))
-        items = []
-        for line in lines:
-            items.append(None if line.separator else (line.key or "?", line.label, line))
+        items = self._layer_items(lines, local, common)
         if not items:
             self.cmd_open_assoc()
             return
         items.append(None)
         if self._box_menu_ok():
             # Box Drive の中: Box 自身の右クリック項目「Box.comで表示」を実行する項目を足す
-            used = {str(i[0]).upper() for i in items if i} | {"M"}
+            used = {str(i[0]).upper() for i in items if isinstance(i, tuple)} | {"M"}
             key = next((k for k in "BWXVJ" if k not in used), "?")
-            items.append(None)
             items.append((key, "Box.comで開く", ("box_open",)))
         register_path = self._launcher_register_path(pane, kind_entry)
         if register_path:
-            used = {str(i[0]).upper() for i in items if i} | {"M"}
+            used = {str(i[0]).upper() for i in items if isinstance(i, tuple)} | {"M"}
             key = next((k for k in "LKR" if k not in used), "?")
             items.append((key, "ランチャ登録する", ("register_launcher", register_path)))
         items.append(("M", "メニューを編集", ("edit",)))
@@ -5269,12 +5312,50 @@ class FilerWindow(QWidget):
         subject = (f"{len(targets)} 件" if len(targets) > 1 else kind_entry.name)
         import filer_preview
         accent = filer_preview.VIEWER_ACCENT if (self.viewer_mode or self.player_mode) else "#3b4a9c"
-        choice = self.choose_menu(kind, items, panel={
-            "title": f"{subject} ／ {kind}", "accent": accent})
+        choice = self.choose_menu(kind, items, panel=self._ext_menu_panel(
+            pane, kind_entry, targets, subject, kind, accent,
+            {str(i[0]).upper() for i in items if isinstance(i, tuple)}))
         if choice is None:
             return
         ctx = self._menu_context(pane, targets)
         self.run_menu_choice(choice, kind, ctx, resolver)
+
+    @staticmethod
+    def _layer_items(lines, local, common) -> list:
+        """メニューの行を choose_menu の項目にする。区切りには、次の層の名前を見出しに付ける。"""
+        headings = {id(line): name for layer, name in ((local, "この PC"), (common, "共通"))
+                    for line in layer or []}
+        items = []
+        for i, line in enumerate(lines):
+            if line.separator:
+                before = headings.get(id(lines[i - 1])) if i else None
+                heading = headings.get(id(lines[i + 1])) if i + 1 < len(lines) else None
+                items.append(heading if heading and heading != before else None)
+            else:
+                items.append((line.key or "?", line.label, line))
+        return items
+
+    def _ext_menu_panel(self, pane, entry, targets, subject, kind, accent, keys) -> dict:
+        """拡張子別メニューの頭に出すもの。小さな絵は、この PC の中にある画像1枚のときだけ
+        (書庫の中・オンライン専用・ネットワークの先は、読むのに時間がかかるので出さない)。"""
+        panel = {"title": subject, "accent": accent, "keys": keys,
+                 "glyph": filer_look.kind_of(entry.name, entry.is_dir)}
+        if len(targets) > 1:
+            size = core.format_bytes(sum(e.size for e in targets if not e.is_dir))
+            panel["info"] = f"{kind} ・ 合計 {size}"
+            return panel
+        parts = ["フォルダ" if entry.is_dir else kind]
+        if not entry.is_dir:
+            parts.append(core.format_bytes(entry.size))
+        if entry.mtime:
+            parts.append(core.format_mtime(entry.mtime).strip())
+        panel["info"] = " ・ ".join(parts)
+        if (kind in filer_look.THUMB_EXTS and pane.archive is None
+                and 0 < entry.size <= filer_look.THUMB_MAX_BYTES
+                and not entry.attrs & core._ONLINE_ONLY_ATTRS
+                and not self._is_network_cached(pane.path)):
+            panel["image"] = os.path.join(pane.path, entry.name)
+        return panel
 
     def run_menu_choice(self, choice, kind, ctx, resolver) -> None:
         pane = self.active
@@ -6516,10 +6597,8 @@ class FilerWindow(QWidget):
         resolver = self.menu_resolver()
         lines = filer_extmenu.visible_layers(
             [shared, local, common], resolver, in_archive=False)
-        items = []
-        for line in lines:
-            items.append(None if line.separator else (line.key or "?", line.label, line))
-        used = {str(i[0]).upper() for i in items if i} | {"M"}
+        items = self._layer_items(lines, (), ())
+        used = {str(i[0]).upper() for i in items if isinstance(i, tuple)} | {"M"}
 
         def free_key(candidates):
             for key in candidates:
@@ -9067,9 +9146,14 @@ class FilerWindow(QWidget):
             ("A", "写真フォルダモード：自動", "photo_auto", override == "auto"),
             ("N", "写真フォルダモード：常にオン", "photo_on", override == "on"),
             ("F", "写真フォルダモード：常にオフ", "photo_off", override == "off"),
+            None,
+            *((str(i), f"見た目：{label}", f"theme:{name}", self.theme == name)
+              for i, (name, label) in enumerate(filer_look.THEME_LABELS, 1)),
         ])
         choice = self._exec_menu(menu, chosen)
-        if choice in ("photo_auto", "photo_on", "photo_off"):
+        if isinstance(choice, str) and choice.startswith("theme:"):
+            self.set_theme(choice.split(":", 1)[1])
+        elif choice in ("photo_auto", "photo_on", "photo_off"):
             value = choice.split("_", 1)[1]
             pane = self.active
             pane.set_photo_override(value)
@@ -9077,6 +9161,18 @@ class FilerWindow(QWidget):
             self.log(f"設定: 写真フォルダモードを{label}にしました（この窓・このフォルダの間だけ）")
         elif choice is not None:
             self.toggle_attr_filter(choice)
+
+    def set_theme(self, name: str) -> None:
+        """見た目のテーマを保存する。色は窓の部品を作るときに決まるので、反映は再起動で。"""
+        if name == self.theme:
+            return
+        save_values(self.app_settings, self.settings_path, {"theme": name})
+        label = dict(filer_look.THEME_LABELS)[name]
+        self.log(f"設定: 見た目を「{label}」にしました（あっふを開き直すと変わります）")
+        if self.confirm("見た目の切り替え",
+                        f"見た目を「{label}」にします。\nあっふを再起動して切り替えますか？\n\n"
+                        "戻すときも Shift+Z から選べます。", default_yes=True):
+            self.restart_filer()
 
     def toggle_attr_filter(self, which: str) -> None:
         """隠し/システムファイルの表示を切り替えて、両窓を並べ直す(カーソルは同じ項目に
@@ -9828,29 +9924,40 @@ class FilerWindow(QWidget):
         項目はチェック付きで出す(Shift+Z の ON/OFF)。None は区切り線。先頭の項目を選んだ
         状態にしておく(開いてすぐ Enter で先頭が実行できるように)。
 
-        panel を渡すと、大きめの字・上に帯(対象の名前)・下に操作の案内を付けたパネルの
-        見た目になる(拡張子別メニュー用)。panel = {"title": 帯の文字, "accent": 帯の色}。"""
-        menu = _ChooserMenu(self)
-        menu.setTitle(title)
-        sheet = _menu_style_sheet(self.colors)
-        if panel is not None:
-            sheet += (f"QMenu {{ border: 2px solid {panel['accent']}; font-size: 14pt; }}"
-                      f"QMenu::item {{ padding: 6px 28px 6px 10px; }}")
+        panel を渡すと、拡張子別メニューの見た目になる(filer_look.paint_panel)。
+        panel = {"title": 対象の名前, "accent": 帯の色, "info": 2行目, "image": 小さな絵の元,
+        "glyph": 絵の名前}。items に文字列を入れると、見出し付きの区切りになる。"""
+        if panel is None:
+            menu = _ChooserMenu(self)
+            menu.setStyleSheet(_menu_style_sheet(self.colors))
+        else:
+            menu = _PanelMenu(self, self.colors, panel["accent"])
+            menu.setStyleSheet(filer_look.panel_style(self.colors, panel["accent"]))
             menu.setMinimumWidth(340)
-        menu.setStyleSheet(sheet)
-        if panel is not None:
-            menu.addAction(self._menu_label_action(
-                menu, panel["title"],
-                f"background-color: {panel['accent']}; color: #ffffff; padding: 6px 12px;"
-                " font-size: 11pt;"))
+            menu.addAction(self._menu_widget_action(
+                menu, filer_look.PanelHeader(panel, self.colors)))
+        menu.setTitle(title)
         chosen = {}
+        used = set()
         for item in items:
-            if item is None:
-                menu.addSeparator()
+            if item is None or isinstance(item, str):
+                menu.addSeparator().setProperty("filer_heading", item or "")
                 continue
             key, label, value = item[:3]
+            alias = ""
+            if panel is not None:
+                # 同じ文字が重なったら、後の項目には空いている文字を付ける。元の文字を
+                # 続けて押して次へ進む操作も残す(alias)。
+                if key.upper() in used:
+                    alias = key.upper()
+                    key = filer_extmenu.suggest_key(label, used | panel.get("keys", set()))
+                used.add(key.upper())
             action = menu.addAction(f"&{key}:{label}")
             action.setProperty("filer_menu_key", key)
+            action.setProperty("filer_menu_alias", alias)
+            action.setProperty("filer_label", label)
+            if panel is not None:
+                action.setProperty("filer_glyph", filer_look.menu_glyph(value))
             if len(item) > 3:
                 action.setCheckable(True)
                 action.setChecked(bool(item[3]))
@@ -9859,20 +9966,23 @@ class FilerWindow(QWidget):
         if first is not None:
             menu.setActiveAction(first)
         if panel is not None:
-            menu.addSeparator()
             menu.addAction(self._menu_label_action(
-                menu, "頭文字で選択　Enter 実行　Esc 閉じる",
-                f"color: {self.colors['system']}; padding: 4px 12px; font-size: 10pt;"))
+                menu, "文字で選択　Enter 実行　Esc 閉じる",
+                f"color: {self.colors['footer_text']}; padding: 6px 12px 2px 12px; font-size: 9pt;"))
         return menu, chosen
 
     def _menu_label_action(self, menu, text: str, style: str):
-        """メニューの中に置く、選べない1行(帯・案内)。"""
-        from PySide6.QtWidgets import QWidgetAction
-
+        """メニューの中に置く、選べない1行(案内)。"""
         label = QLabel(text)
         label.setStyleSheet(style)
+        return self._menu_widget_action(menu, label)
+
+    def _menu_widget_action(self, menu, widget):
+        from PySide6.QtWidgets import QWidgetAction
+
         action = QWidgetAction(menu)
-        action.setDefaultWidget(label)
+        action.setDefaultWidget(widget)
+        action.setProperty("filer_panel_widget", True)
         action.setEnabled(False)       # 矢印キーの移動で止まらない・選べない
         return action
 
@@ -9888,20 +9998,33 @@ class FilerWindow(QWidget):
         if first is not None:
             QTimer.singleShot(0, lambda: menu.setActiveAction(first) if menu.isVisible() else None)
         pos = self._menu_pos()
-        if getattr(menu, "center_on_pane", False):
-            # 作業中の窓の真ん中へ(大きさは出してみないと分からないので、先に決めさせる)
+        if isinstance(menu, _PanelMenu):
+            # 大きさは出してみないと分からないので、先に決めさせる
             menu.ensurePolished()
-            size = menu.sizeHint()
-            view = self.active.view
-            mid = view.viewport().mapToGlobal(view.viewport().rect().center())
-            pos = QPoint(mid.x() - size.width() // 2, mid.y() - size.height() // 2)
+            pos = self._panel_pos(pos, menu.sizeHint())
         return chosen.get(menu.exec(pos))
+
+    def _panel_pos(self, pos, size):
+        """拡張子別メニューの位置。一覧を隠さないよう反対窓の側へ。反対窓にプレビューが
+        出ているとき(と、反対窓が畳まれているとき)は、それを隠さないようカーソル行の下へ。"""
+        def on_screen(widget):
+            return QRect(widget.mapToGlobal(QPoint(0, 0)), widget.size())
+
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        area = screen.availableGeometry()
+        pane, other = on_screen(self.active), on_screen(self.other)
+        if self.preview_on or not self.other.isVisible() or other.width() <= COLLAPSED_PANE_PX:
+            return QPoint(max(area.left(), min(pos.x() + 24, area.right() - size.width())),
+                          max(area.top(), min(pos.y() + 2, area.bottom() - size.height())))
+        view = self.active.view
+        row = view.visualRect(view.currentIndex())
+        row.moveTopLeft(view.viewport().mapToGlobal(row.topLeft()))
+        return QPoint(*filer_look.beside(row, pane, other, size, area))
 
     def choose_menu(self, title: str, items, panel=None):
         """文字キーは選択のみ・Enter で実行する小さなメニュー。選んだ値か None。
-        panel を渡すと、窓の中央に出すパネルの見た目になる(build_menu 参照)。"""
+        panel を渡すと拡張子別メニューの見た目になる(build_menu 参照)。"""
         menu, chosen = self.build_menu(title, items, panel)
-        menu.center_on_pane = panel is not None
         return self._exec_menu(menu, chosen)
 
     def choose_menu_deletable(self, title: str, items):

@@ -8676,8 +8676,8 @@ def test_window_ext_menu():
             assert labels[0].startswith("&P:開く"), labels
             # PhotoCuller は tools に無く App Paths でも見つからないので出ない
             assert not any("PhotoCuller" in t for t in labels), labels
-            # 末尾は共通メニューの3項目 →「メニューを編集」。追加は編集 GUI の中へ移った
-            assert labels[-4:] == ["&O:関連付けで開く", "&S:エクスプローラで選択",
+            # 末尾は共通メニューの3項目(O と S は上の層が使っているので空いている文字になる)→「メニューを編集」。追加は編集 GUI の中へ移った
+            assert labels[-4:] == ["&A:関連付けで開く", "&B:エクスプローラで選択",
                                    "&R:プロパティ", "&M:メニューを編集"], labels
             assert not any("ツールを追加" in t for t in labels), labels
             # P(先頭のまま Enter)は今の窓でそのフォルダを開く(末尾 \ 付き → 中を開く)
@@ -11669,6 +11669,94 @@ def test_photo_no_extra_entries():
             w.deleteLater()
 
 
+def test_ext_menu_panel_keys_headings_and_place():
+    """Ctrl+Enter のメニュー: 重なった文字は振り直し(元の文字の連打でも選べる)、区切りに
+    見出し、一覧を隠さない位置。"""
+    import filer
+    import filer_look
+    from PySide6.QtCore import QRect, QSize, Qt
+    from PySide6.QtTest import QTest
+
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        w, left, right, jp = _menu_window(tmp)
+        try:
+            panel = {"title": "a.jpg", "accent": "#3b4a9c", "info": "jpg", "keys": {"A", "R"}}
+            menu, chosen = w.build_menu("t", [
+                ("A", "自動補正", 1), "この PC", ("A", "Adobe Photoshop", 2),
+                "共通", ("R", "プロパティ", 3)], panel)
+            acts = list(chosen)
+            keys = [a.property("filer_menu_key") for a in acts]
+            assert keys[0] == "A" and keys[2] == "R" and len(set(keys)) == 3, keys
+            heads = [a.property("filer_heading") for a in menu.actions() if a.isSeparator()]
+            assert heads == ["この PC", "共通"], heads
+            menu.popup(w.mapToGlobal(w.rect().center()))
+            QTest.qWait(20)
+            assert menu.activeAction() is acts[0]
+            QTest.keyClick(menu, Qt.Key_A)
+            QTest.keyClick(menu, Qt.Key_A)
+            assert menu.activeAction() is acts[1]           # 前の指の動きのまま次へ進める
+            QTest.keyClick(menu, Qt.Key_R)
+            QTest.keyClick(menu, getattr(Qt, f"Key_{keys[1]}"))
+            assert menu.activeAction() is acts[1]
+            menu.hide()
+        finally:
+            w.close()
+            w.deleteLater()
+    area, size = QRect(0, 0, 1900, 1000), QSize(340, 500)
+    lp, rp = QRect(0, 0, 900, 900), QRect(904, 0, 900, 900)
+    for pane, other in ((lp, rp), (rp, lp)):
+        x, y = filer_look.beside(QRect(10, 850, 800, 20), pane, other, size, area)
+        got = QRect(x, y, 340, 500)
+        assert area.contains(got) and not got.intersects(pane), got
+
+
+def test_theme_modern_keeps_classic_default():
+    import filer
+    import filer_look
+
+    app = _qapp()
+    assert filer_look.theme_of({}) == filer_look.theme_of({"theme": "zzz"}) == "classic"
+    for name, colors in filer_look.THEMES.items():
+        assert set(colors) <= set(filer.DEFAULT_COLORS), name
+        merged = {**filer.DEFAULT_COLORS, **colors}
+        assert filer_look.contrast(merged["text"], merged["dialog_cursor"]) >= 4.5, name
+        for key in ("text", "directory", "footer_text"):
+            assert filer_look.contrast(merged[key], merged["background"]) >= 4.5, (name, key)
+        for ext_color in ("#00ff00", "#ffff80", "#0000ff", "#804000"):
+            assert filer_look.contrast(
+                filer_look.readable(ext_color, merged["background"]), merged["background"]) >= 4.0
+    heights = {}
+    for theme in ("classic", "modern_dark", "modern_light"):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "写真.jpg").write_bytes(b"x")
+            Path(tmp, "sub").mkdir()
+            section = {"left_path": tmp, "right_path": tmp, "theme": theme,
+                       "colors": {"text": "#abcdef"}}
+            path = Path(tmp, "settings.json")
+            path.write_text(json.dumps({"filer": section}), encoding="utf-8")
+            w = filer.FilerWindow({"filer": section}, str(path))
+            try:
+                assert w.colors["text"] == "#abcdef"        # 手書きの色はテーマより勝つ
+                w.show()
+                w.start()
+                _wait(w)
+                w.left.marks.add("写真.jpg")
+                w.grab()
+                from PySide6.QtGui import QFontMetrics
+                heights[theme] = (w.left.view.verticalHeader().defaultSectionSize()
+                                  - QFontMetrics(w.left.pane_font).height())
+                w.confirm = lambda *a, **k: False
+                w.set_theme("modern_light" if theme == "classic" else "classic")
+                saved = json.loads(path.read_text(encoding="utf-8"))["filer"]
+                assert saved["theme"] != theme and saved["left_path"]
+            finally:
+                w.close()
+                w.deleteLater()
+                app.processEvents()
+    assert heights["classic"] <= 0 < heights["modern_dark"], heights
+
+
 def test_menu_selected_row_color():
     """C / M / Shift+Z などのメニュー(_ChooserMenu)の選んでいる行は、地とはっきり違う色
     (dialog_cursor)で、字(text)とのコントラストも十分。"""
@@ -13088,6 +13176,8 @@ FULL_ONLY = frozenset({
     "test_window_everything_search",
     "test_window_ext_colors_and_settings_dialog",
     "test_window_ext_menu",
+    "test_ext_menu_panel_keys_headings_and_place",
+    "test_theme_modern_keeps_classic_default",
     "test_window_ext_menu_property_and_archive",
     "test_window_ext_menu_register_launcher",
     "test_window_ext_menu_unregistered_kind_opens_own_page",

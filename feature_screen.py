@@ -581,6 +581,9 @@ class ScreenFeature:
             self._with_hotkey("🪄 背景を透過…", hotkey_config.get("bg_remove")),
             self.start_bg_remove,
         )
+        # コピーした HTML(Copilot が作った資料など)を、編集できる PowerPoint にする。
+        # 変換は別プロセス(html_pptx.py)。終わると通知が出て、できたファイルが開く。
+        self.menu.addAction("📊 コピーした HTML を PowerPoint に", self.start_html_pptx)
         # フォルダブックマークはメニューに出さない(Win+J とあふｗの Alt+J から呼ぶ。
         # メニューから呼ぶことはほぼ無く、隣の「あっふ」と同じ 📁 で紛らわしい)。
         # 機能とホットキーは残してあり、ファイラの J もこのブックマークをそのまま使う。
@@ -1952,6 +1955,22 @@ class ScreenFeature:
     # ---------------------------------------------------------------
     # 背景を透過(bg_remove.py。窓は別プロセス)
     # ---------------------------------------------------------------
+    def start_html_pptx(self) -> None:
+        """コピーした HTML を PowerPoint にする。中身の確認と結果の通知は、別プロセスの側で行う。"""
+        try:
+            import subprocess
+
+            import traytools_send
+
+            script = Path(__file__).resolve().parent / "html_pptx.py"
+            subprocess.Popen([traytools_send.pythonw_executable(), str(script), "--clipboard"],
+                             creationflags=traytools_send.DETACHED_PROCESS | traytools_send.CREATE_NEW_PROCESS_GROUP,
+                             close_fds=True, cwd=str(script.parent))
+            self._notify("PowerPoint に変換", "作っています。十数秒ほどで開きます")
+        except Exception as e:  # noqa: BLE001  メニューのスロット。投げ切ると常駐ごと落ちる
+            self._log_failure("PowerPoint への変換")
+            self._notify("PowerPoint に変換", f"始められませんでした\n{e}")
+
     def start_bg_remove(self):
         """クリップボードの画像を背景透過の窓で開く。
 

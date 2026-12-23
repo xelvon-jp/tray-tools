@@ -167,6 +167,117 @@ def test_block_rows_and_clear():
     assert not edit.has_block_selection()
 
 
+# ---------------------------------------------------------------
+# 秀丸を実際に動かして採った結果との突き合わせ(2026-12-24)
+# ---------------------------------------------------------------
+MIX = "abcdefgh\nあいうえお\naあbいcう\nabc"
+
+
+def _keys(edit, *keys):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    table = {"TAB": (Qt.Key_Tab, "\t"), "BTAB": (Qt.Key_Backtab, ""),
+             "BS": (Qt.Key_Backspace, "\b"), "DEL": (Qt.Key_Delete, "\x7f"),
+             "ENTER": (Qt.Key_Return, "\r"), "ESC": (Qt.Key_Escape, "\x1b")}
+    for key in keys:
+        code, text = table.get(key, (Qt.Key_X, key))
+        assert edit.block_key(
+            QKeyEvent(QEvent.KeyPress, code, Qt.NoModifier, text)), key
+
+
+def _typed(text, rect, *keys):
+    from editor.text_edit import TextEdit
+    from PySide6.QtGui import QFont
+    app()
+    edit = TextEdit()
+    edit.setFont(QFont("MS Gothic", 10))
+    edit.setPlainText(text)
+    edit.set_block_selection((rect[1], rect[0]), (rect[3], rect[2]))
+    _keys(edit, *keys)
+    return edit.toPlainText().split("\n")
+
+
+def test_hidemaru_mixed_width():
+    for rect, keys, want in (
+            ((2, 0, 4, 3), "XY", ["abXYefgh", "あXYうえお", "aXYいcう", "abXY"]),
+            ((0, 0, 0, 3), ["TAB", "X"],
+             ["\tXabcdefgh", "\tXあいうえお", "\tXaあbいcう", "\tXabc"]),
+            # Tab は選んだ文字を消さない。続けて打つと置き換える
+            ((2, 0, 4, 2), ["TAB"],
+             ["ab\tcdefgh", "あ\tいうえお", "a\tあbいcう", "abc"]),
+            ((2, 0, 4, 3), ["TAB", "TAB"],
+             ["ab\t\tcdefgh", "あ\t\tいうえお", "a\t\tあbいcう", "ab\t\tc"]),
+            ((2, 0, 4, 3), ["TAB", "X"], ["abXefgh", "あXうえお", "aXいcう", "abX"]),
+            ((2, 0, 4, 3), ["X", "TAB", "X"],
+             ["abX\tXefgh", "あX\tXうえお", "aX\tXいcう", "abX\tX"]),
+            ((2, 0, 4, 3), [" ", "TAB"],
+             ["ab \tefgh", "あ \tうえお", "a \tいcう", "ab \t"]),
+            ((2, 0, 4, 3), ["X", "BS", "BS"], ["aefgh", "うえお", "いcう", "a"]),
+            ((2, 0, 4, 3), ["X", "DEL"], ["abXfgh", "あXえお", "aXcう", "abX"]),
+            ((2, 0, 4, 2), ["\u3000"], ["ab\u3000efgh", "あ\u3000うえお", "a\u3000いcう", "abc"]),
+            ((2, 0, 4, 2), ["ENTER"], ["ab", "efgh", "あうえお", "aいcう", "abc"])):
+        got = _typed(MIX, rect, *keys)
+        assert got == want, (rect, keys, got)
+
+
+def test_hidemaru_tab_rows_and_short_rows():
+    tabs = "0123456789\na\tbcd\nあ\tい\n\tx"
+    # タブは範囲に全体が入ったときだけ選ばれる。桁は画面のタブ(8)で数える
+    assert _typed(tabs, (2, 0, 5, 3), "X") == ["01X56789", "aX\tbcd", "あX\tい", "X\tx"]
+    assert _typed(tabs, (2, 0, 8, 3), "X") == ["01X89", "aXbcd", "あXい", "Xx"]
+    assert _typed(tabs, (8, 0, 8, 3), "TAB") == ["01234567\t89", "a\t\tbcd", "あ\t\tい", "\t\tx"]
+    from PySide6.QtGui import QFont, QFontInfo
+    if QFontInfo(QFont("MS Gothic", 10)).fixedPitch():   # 実際の字の幅で数える
+        assert _typed("①②③\n“”…", (2, 0, 2, 1), "X") == ["①X②③", "“X”…"]
+    # 左の桁まで届かない行は触らない
+    assert _typed("abcdef\nab\n\nabcdef", (5, 0, 5, 3), "TAB") == ["abcde\tf", "ab", "", "abcde\tf"]
+
+
+def test_zero_width_never_eats_fullwidth():
+    # 桁3は「い」の真ん中。秀丸は「い」を消すが、こちらは前に入れるだけ
+    assert _typed(MIX, (3, 0, 3, 3), "TAB") == ["abc\tdefgh", "あ\tいうえお", "aあ\tbいcう", "abc\t"]
+
+
+def test_unindent_undo_and_emoji():
+    assert _typed("\ta\n    b\nc", (0, 0, 0, 2), "BTAB") == ["a", "b", "c"]
+    edit = make_edit("😀a\nbcd")
+    edit.set_block_selection((0, 2), (1, 2))
+    _keys(edit, "X", "Y")
+    assert edit.toPlainText() == "😀XYa\nbcXYd"
+    edit.undo()
+    edit.undo()
+    edit.restore_rect_after_undo()
+    assert edit.toPlainText() == "😀a\nbcd" and edit.block_range() == (0, 1, 2, 2)
+
+
+def test_rect_copy_pastes_as_rect():
+    from PySide6.QtGui import QTextCursor
+    from editor.text_edit import TextEdit
+    app()
+    edit = TextEdit()
+    edit.setPlainText("あ1\nい2\nxyz")
+    edit.set_block_selection((0, 0), (1, 2))
+    edit.copy()
+    edit.clear_block_selection()
+    cursor = edit.textCursor()
+    cursor.setPosition(edit.document().findBlockByNumber(2).position() + 2)
+    edit.setTextCursor(cursor)
+    edit.paste()
+    assert edit.toPlainText() == "あ1\nい2\nxyあz\n  い"
+
+
+def test_alt_shift_arrows_make_rect():
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from editor.text_edit import TextEdit
+    app()
+    edit = TextEdit()
+    edit.setPlainText("abc\nabc")
+    for key in (Qt.Key_Down, Qt.Key_Right, Qt.Key_Right):
+        edit.keyPressEvent(QKeyEvent(QEvent.KeyPress, key, Qt.AltModifier | Qt.ShiftModifier, ""))
+    assert edit.block_text() == "ab\nab"
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

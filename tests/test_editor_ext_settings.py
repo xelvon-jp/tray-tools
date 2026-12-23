@@ -144,10 +144,10 @@ def test_text_edit_tab_width():
         before = edit.tabStopDistance()
         edit.set_font_size(edit.font_size() + 6)
         assert edit.tabStopDistance() > before
-        # 解除すると Qt の既定の距離に戻る。
+        # 解除すると既定の8文字に戻る。
         edit.set_tab_width(None)
         assert edit.tab_width() is None
-        assert edit.tabStopDistance() == 80.0
+        assert abs(edit.tabStopDistance() - edit._char_width() * 8) < 4
     finally:
         edit.deleteLater()
 
@@ -219,7 +219,7 @@ def test_extension_font_and_tab_width():
             assert window._edit.font().family() == "MS Gothic"
             assert window._edit.font_size() == 10
             assert window._edit.tab_width() is None
-            # 全体(Qt の既定 80px)より、2文字ぶんのほうが狭い。
+            # 全体(既定の8文字)より、2文字ぶんのほうが狭い。
             assert py_distance < window._edit.tabStopDistance()
         finally:
             close_window(window)

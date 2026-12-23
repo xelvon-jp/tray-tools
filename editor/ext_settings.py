@@ -16,7 +16,7 @@
 #   font_family        フォント名
 #   font_size          フォントの大きさ(pt)
 #   tab_width          タブの表示幅(半角の文字数。全体の既定は None
-#                      = Qt の既定のまま触らない)
+#                      = 既定の8文字)
 #
 # タブキーでスペースを入れる等の「タブとスペースの扱い」は、既存の
 # 設定が無い(タブは常にタブ文字)うえ、文書の内容を変える新しい
@@ -85,7 +85,7 @@ def _clean_int(value, minimum, maximum):
 def sanitize_item(key, value):
     """1項目の値を確かめて、使える形ならその値、駄目なら None。
 
-    tab_width の None は「全体の既定(Qt の既定)」として意味のある
+    tab_width の None は「全体の既定(8文字)」として意味のある
     値なので、呼び側は戻り値が None のとき「不正」と「既定」の
     区別が要るなら、事前に None かどうかを見てから呼ぶこと。"""
     if key == "wrap_mode":
@@ -108,7 +108,7 @@ def sanitize_item(key, value):
 
 
 def sanitize_tab_width(value):
-    """全体のタブ幅の設定値。None は Qt の既定(触らない)。"""
+    """全体のタブ幅の設定値。None は既定の8文字。"""
     if value is None:
         return None
     return _clean_int(value, TAB_WIDTH_MIN, TAB_WIDTH_MAX)

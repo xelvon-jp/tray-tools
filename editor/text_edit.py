@@ -101,9 +101,10 @@ FALLBACK_FONT_SIZE = 10
 PREEDIT_TARGET_BACKGROUND = "#1f5fbf"
 PREEDIT_TARGET_FOREGROUND = "#ffffff"
 
-# タブの表示幅(ピクセル)の Qt の既定。タブ幅(文字数)の指定が無い
-# ときは触らないが、一度指定したあとで解除するときはこの値に戻す。
-DEFAULT_TAB_STOP_DISTANCE = 80.0
+# タブ幅(文字数)の指定が無いときの表示幅。Qt の既定(80 ピクセル)は
+# 文字の桁の途中で止まり、矩形や桁合わせがずれるので、秀丸と同じ
+# 半角8文字にする。
+DEFAULT_TAB_WIDTH = 8
 
 # 行番号エリアの色は配色(editor/colors.py)が持つ。標準の組の値が
 # 従来の (242,242,242) / (144,144,144) と同じにしてある。
@@ -230,7 +231,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         super().__init__(parent)
         self._line_numbers = True
         self._wrap_column = None
-        # タブの表示幅(半角の文字数)。None は Qt の既定のまま
+        # タブの表示幅(半角の文字数)。None は既定の8文字
         # 触らない(距離を設定しない)。
         self._tab_width = None
         self._updating_margins = False
@@ -253,7 +254,8 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             lambda *_args: self._update_area_width())
         self._update_area_width()
         # エディタの矩形は、貼り付けで行が足りなければ足せる。
-        self.init_rect_selection(fixed_rows=False)
+        self.init_rect_selection(fixed_rows=False, measured=True)
+        self._refresh_tab_stop()
         # 表示(第3段)。配色は既定(標準)で始め、窓が設定の組で上書きする。
         self._show_invisibles = False
         self._current_line_enabled = True
@@ -1044,7 +1046,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
     # block_key が矩形を解いただけで、F7 等は空振りしていた)。
     def cut(self):
         if self.has_block_selection():
-            QGuiApplication.clipboard().setText(self.block_text())
+            self._rect_copy()
             self.block_delete(backward=True)
             return
         # 通常の選択は素の cut に任せる (クリップボードへ出す
@@ -1054,7 +1056,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
 
     def copy(self):
         if self.has_block_selection():
-            QGuiApplication.clipboard().setText(self.block_text())
+            self._rect_copy()
             return
         super().copy()
 
@@ -1063,6 +1065,12 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             text = QGuiApplication.clipboard().text()
             if text:
                 self.block_paste(text)
+            return
+        mime = QGuiApplication.clipboard().mimeData()
+        if (mime is not None and mime.hasFormat(rect_edit.RECT_MIME)
+                and not self.textCursor().hasSelection()):
+            # 矩形でコピーしたものは、選択が無くても矩形のまま貼る。
+            self.paste_rect_at_cursor(mime.text())
             return
         super().paste()
 
@@ -1153,6 +1161,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
                 super().keyPressEvent(event)
             finally:
                 self.undo_redo_finished.emit()
+            self.restore_rect_after_undo()
             return
         if (self.has_block_selection()
                 and event.key() in _MODIFIER_KEYS):
@@ -1160,7 +1169,13 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         if (self.has_block_selection()
                 and self._block_clipboard_key(event)):
             return
-        if self.has_block_selection() and self.block_key(event):
+        if self.has_block_selection():
+            if self.block_key(event):
+                return
+        elif self.rect_extend_key(event):
+            return
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste()
             return
         name = _MOVE_KEYS.get(event.key())
         if name is not None:
@@ -1239,11 +1254,8 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
     def _move_cursor_to_block(self) -> None:
         """変換中の文字が矩形の位置に出るよう、カーソルを矩形の
         先頭行・左の桁へ寄せる(行が短ければ行末)。"""
-        first, _last, d0, _d1 = self.block_range()
-        block = self.document().findBlockByNumber(first)
         cursor = self.textCursor()
-        position = block.position() + rect_edit.index_at_col(
-            block.text(), d0, "left")
+        position = self.rect_first_position()
         if cursor.position() != position or cursor.hasSelection():
             cursor.setPosition(position)
             self.setTextCursor(cursor)
@@ -1357,7 +1369,7 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
     # ---------------------------------------------------------------
     def set_tab_width(self, width):
         """タブの表示幅を、半角の文字数で指定する。None で解除
-        (Qt の既定の距離に戻す)。距離の実体は setTabStopDistance で、
+        (既定の8文字に戻す)。距離の実体は setTabStopDistance で、
         フォントの文字幅から計算するので、フォントが変わったら
         changeEvent 側で計算し直す。"""
         if width is not None:
@@ -1376,12 +1388,10 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
         return self._tab_width
 
     def _refresh_tab_stop(self):
-        if self._tab_width is None:
-            self.setTabStopDistance(DEFAULT_TAB_STOP_DISTANCE)
-            return
-        width = self._char_width()
+        width = self._rect_half()
         if width > 0:
-            self.setTabStopDistance(width * self._tab_width)
+            self.setTabStopDistance(
+                width * (self._tab_width or DEFAULT_TAB_WIDTH))
 
     def _char_width(self) -> float:
         """半角1文字の幅(ピクセル)。取れなければ 0。"""
@@ -1432,9 +1442,8 @@ class TextEdit(rect_edit.RectEditMixin, QPlainTextEdit):
             self._update_area_width()
             self._area.update()
             # タブの表示幅は文字幅から計算するので、フォントが
-            # 変わったら距離も計算し直す(指定が無ければ触らない)。
-            if self._tab_width is not None:
-                self._refresh_tab_stop()
+            # 変わったら距離も計算し直す。
+            self._refresh_tab_stop()
 
     def paint_line_number_area(self, event):
         painter = QPainter(self._area)

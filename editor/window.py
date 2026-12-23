@@ -141,7 +141,7 @@
 # 画面)。適用はタブ(ビュー)ごとで、文書を読み込んだときと名前を
 # 付けて保存したときに、その拡張子の実効値へ合わせ直す。無題は
 # 全体に従う。全体のタブ幅は editor 節の tab_width(無いときは
-# Qt の既定のまま触らない)。Ctrl+ホイールの大きさ変更は、効いて
+# 既定の8文字)。Ctrl+ホイールの大きさ変更は、効いて
 # いる大きさの出どころ(その拡張子の上書きか全体か)へ書き戻す。
 # タブキーでスペースを入れる類の扱いは無い(タブは常にタブ文字)。
 #
@@ -366,7 +366,7 @@ AI_PROFILES_KEY = "copilot_profiles"
 EXTENSION_SETTINGS_KEY = "extension_settings"
 
 # 全体のタブ幅(settings の editor 節 tab_width のキー)。値は半角の
-# 文字数で、無いときは Qt の既定のまま触らない(None)。拡張子別の
+# 文字数で、無いときは既定の8文字(None)。拡張子別の
 # 上書きの受けにもなる(editor/ext_settings.py の tab_width)。
 
 
@@ -852,7 +852,7 @@ class EditorWindow(QMainWindow):
     highlight_pattern / pattern_applying(適用中の印。起動時の保険で
     読む)/ keymap(キー割り当ての上書き分。コンストラクタの
     keymap_overrides でも受ける)/ extension_settings(拡張子別の
-    上書き分)/ tab_width(全体のタブ幅。無いときは Qt の既定)/
+    上書き分)/ tab_width(全体のタブ幅。無いときは既定の8文字)/
     ai_target(AI の投げ先の選択)/ copilot_profiles(投げ先の
     カスタム)を読み(無いキーは既定)、表示やフォントや正規表現が変わったら、
     差分を on_settings_change(辞書を受ける関数)へ流すので、保存は
@@ -4455,7 +4455,7 @@ class EditorWindow(QMainWindow):
 
     def _tab_width_for_convert(self):
         """タブ・スペース変換で使うタブ幅。そのタブの実効値
-        (拡張子別の上書きがあればそれ)。全体の既定(Qt の既定)の
+        (拡張子別の上書きがあればそれ)。全体の既定(8文字)の
         ときは 8 として数える。"""
         width = self._effective_display(self._current_view())["tab_width"]
         return 8 if width is None else width

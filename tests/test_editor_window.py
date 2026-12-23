@@ -3074,6 +3074,8 @@ def test_block_copy_keeps_mixed_newlines():
             cursor = edit.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
             edit.setTextCursor(cursor)
+            # (矩形の印があると矩形のまま貼るので、文字だけにする)
+            QGuiApplication.clipboard().setText("aa\r\nbb\ncc")
             edit.paste()
             assert edit.toPlainText() == "aa\nbb\ncc\nddaa\nbb\ncc"
             assert _kinds(window) == [

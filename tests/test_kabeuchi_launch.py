@@ -291,11 +291,52 @@ def test_module_does_not_import_heavy_packages():
 # ---------------------------------------------------------------
 # 設定・ホットキー
 # ---------------------------------------------------------------
+def test_ptt_script_location():
+    assert kl.ptt_script({}) == ROOT / "kabeuchi_stt" / "ptt.py"
+    assert kl.ptt_script({"kabeuchi": {"ptt_script": " C:\\x\\ptt.py "}}) == Path("C:\\x\\ptt.py")
+    assert kl.ptt_script({"kabeuchi": None}) == kl.ptt_script(None)
+
+
+def test_ptt_start_does_not_toggle_off_when_running():
+    calls = []
+    spawner = lambda settings, script: calls.append(script)  # noqa: E731
+    assert kl.ptt_start({}, running=lambda: True, spawner=spawner) is False and not calls
+    assert kl.ptt_start({}, running=lambda: False, spawner=spawner) is True and len(calls) == 1
+    assert kl.ptt_running(lambda _p: ["a", kl.PTT_SERVER_NAME]) and not kl.ptt_running(lambda _p: ["a"])
+
+    def broken(_path):
+        raise OSError
+    assert kl.ptt_running(broken) is False
+
+
+def test_ptt_restart_waits_until_gone():
+    try:
+        import feature_screen
+    except Exception as e:  # noqa: BLE001
+        print(f"SKIP-INNER: feature_screen を読み込めません ({type(e).__name__})")
+        return
+    feat = object.__new__(feature_screen.ScreenFeature)
+    log, alive = [], [True, True, False]
+    feat.stop_ptt = lambda: log.append("stop")
+    feat.start_ptt = lambda: log.append("start")
+    feat._notify = lambda *a: log.append("notify")
+    real_running, real_timer = kl.ptt_running, feature_screen.QTimer
+    try:
+        kl.ptt_running = lambda: alive.pop(0) if alive else True
+        feature_screen.QTimer = SimpleNamespace(singleShot=lambda _ms, f: f())
+        feat.restart_ptt()
+        assert log == ["stop", "start"], log
+        feat.restart_ptt()                                 # いつまでも終わらなければ、起こさずに知らせる
+        assert log[2:] == ["stop", "notify"], log
+    finally:
+        kl.ptt_running, feature_screen.QTimer = real_running, real_timer
+
+
 def test_settings_defaults_have_no_hotkey_assigned():
     import settings as settings_module
 
     section = settings_module.DEFAULT_SETTINGS["kabeuchi"]
-    assert section == {"python": "", "hotkey": ""}, section   # 既定の割り当てはしない
+    assert section == {"python": "", "hotkey": "", "ptt_script": ""}, section   # 既定の割り当てはしない
     assert kl.configured_hotkey(settings_module.DEFAULT_SETTINGS) == ""
     assert "kabeuchi" not in settings_module.DEFAULT_SETTINGS["hotkeys"]
     assert kl.configured_hotkey({"kabeuchi": {"hotkey": " ctrl+alt+k "}}) == "ctrl+alt+k"

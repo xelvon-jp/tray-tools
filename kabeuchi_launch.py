@@ -227,3 +227,55 @@ def start(settings=None, *, sender=send_show, spawner=spawn) -> str:
         pass
     spawner(settings)
     return "spawned"
+
+
+# ---------------------------------------------------------------
+# 押している間だけ音声入力(ptt.py。窓もトレイアイコンも持たない)
+# ---------------------------------------------------------------
+PTT_SERVER_NAME = "kabeuchi_stt_ptt"      # ptt.py の SERVER と同じ
+PTT_QUIT_COMMAND = b"quit"
+
+
+def ptt_script(settings) -> Path:
+    """ptt.py の場所。settings.json の kabeuchi.ptt_script(空なら同梱の kabeuchi_stt/ptt.py)。"""
+    try:
+        value = (settings or {}).get("kabeuchi", {}).get("ptt_script", "")
+    except AttributeError:
+        value = ""
+    if isinstance(value, str) and value.strip():
+        return Path(os.path.expandvars(os.path.expanduser(value.strip())))
+    return SCRIPT_PATH.with_name("ptt.py")
+
+
+def ptt_running(listdir=os.listdir) -> bool:
+    """動いているか。つなぐと「終わって」の合図とみなされるので、名前付きパイプの一覧を見るだけにする。"""
+    try:
+        return PTT_SERVER_NAME in listdir("\\\\.\\pipe\\")
+    except OSError:
+        return False
+
+
+def ptt_stop(timeout_ms: int = 500) -> bool:
+    """「終わって」を送る。届いたら True(終わるまでは1〜2秒かかる)。"""
+    from PySide6.QtNetwork import QLocalSocket
+
+    sock = QLocalSocket()
+    try:
+        sock.connectToServer(PTT_SERVER_NAME)
+        if not sock.waitForConnected(timeout_ms):
+            return False
+        sock.write(PTT_QUIT_COMMAND)
+        sock.flush()
+        sock.waitForBytesWritten(timeout_ms)
+        sock.disconnectFromServer()
+        return True
+    finally:
+        sock.abort()
+
+
+def ptt_start(settings=None, *, running=ptt_running, spawner=spawn) -> bool:
+    """起こす。もう動いていれば何もしない(ptt.py は、動いているときに起こすと終わる作りのため)。"""
+    if running():
+        return False
+    spawner(settings, script=ptt_script(settings))
+    return True

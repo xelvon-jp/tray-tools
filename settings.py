@@ -720,9 +720,12 @@ DEFAULT_SETTINGS = {
     #   hotkey  … 窓を開くホットキー。既定は割り当てなし(空)。割り当てるなら、Claude アプリなど
     #             常用アプリのショートカットと重ならない組み合わせを選ぶこと。
     #             壁打ち文字起こし自身の録音ホットキーは kabeuchi_stt\settings.json 側
+    #   ptt_script … 「押している間だけ音声入力」の ptt.py の場所。空なら同梱の kabeuchi_stt\ptt.py。
+    #             そのファイルが無い PC では、メニューに出さない
     "kabeuchi": {
         "python": "",
         "hotkey": "",
+        "ptt_script": "",
     },
     # 窓の配置(window_layout.py)。画面アイコンの「🪟 窓の配置」から使う。
     #   presets … [{name, items: [{exe, title, rect: [l, t, r, b], zoomed}]}]

@@ -219,6 +219,7 @@ git pull
 📥 フォルダ監視移動 ▸  今すぐチェック / ルール（有効・無効）/ ルールの追加・編集
 🎙 一人会議を開始…
 🎙 コダマ…   ※別プロセス（旧・壁打ち文字起こし）。要 setup.py --with-whisper（下の「壁打ち文字起こし」）
+🎤 押している間だけ音声入力 ▶（起動／再起動／終了）   ※ptt.py がある PC だけに出る（場所は settings.json の kabeuchi.ptt_script）
 🤖 Copilot ▸          状態監視バー / エージェントループ
 💬 AI状態監視 ▸      Claude のセッション状態 / 進捗パネル（Copilot の手番も。hooks/README.md）
 ──────

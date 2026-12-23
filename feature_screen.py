@@ -748,6 +748,13 @@ class ScreenFeature:
             self._with_hotkey("🎙 コダマ…", kabeuchi_launch.configured_hotkey(app_settings)),
             self.start_kabeuchi,
         )
+        # 押している間だけ音声入力(KODaMA の ptt.py)。窓を持たないので、ここから入切する。
+        self._ptt_menu = self.menu.addMenu("🎤 押している間だけ音声入力")
+        self._ptt_start_action = self._ptt_menu.addAction("▶ 起動", self.start_ptt)
+        self._ptt_restart_action = self._ptt_menu.addAction("🔄 再起動", self.restart_ptt)
+        self._ptt_stop_action = self._ptt_menu.addAction("■ 終了", self.stop_ptt)
+        self._ptt_menu.aboutToShow.connect(self._refresh_ptt_menu)
+        self._ptt_menu.menuAction().setVisible(kabeuchi_launch.ptt_script(app_settings).exists())
         self._agent_loop_menu = self.menu.addMenu(AGENT_LOOP_MENU_TITLE)
         # 状態監視バーを出すかどうか。表示だけの入切で、監視は止めない
         # (監視の生死は _sync_copilot_watchdog がバー/パネルの表示から決める)。
@@ -1978,6 +1985,43 @@ class ScreenFeature:
         except Exception as e:  # noqa: BLE001
             self._log_failure("壁打ち文字起こしの開始")
             self._notify("壁打ち文字起こし", f"起動できませんでした\n{e}")
+
+    def _refresh_ptt_menu(self) -> None:
+        """動いているときだけ「再起動」「終了」を、止まっているときだけ「起動」を押せるようにする。"""
+        running = kabeuchi_launch.ptt_running()
+        self._ptt_menu.setToolTip("動作中" if running else "停止中")
+        self._ptt_start_action.setText("✔ 動作中" if running else "▶ 起動")
+        self._ptt_start_action.setEnabled(not running)
+        self._ptt_restart_action.setEnabled(running)
+        self._ptt_stop_action.setEnabled(running)
+
+    def start_ptt(self) -> None:
+        """音声入力を起こす。準備ができると、画面の下に「音声入力を使えます」と出る。"""
+        try:
+            kabeuchi_launch.ptt_start(self.app_settings)
+        except Exception as e:  # noqa: BLE001  メニューのスロット。投げ切ると常駐ごと落ちる
+            self._log_failure("音声入力の開始")
+            self._notify("音声入力", f"起動できませんでした\n{e}")
+
+    def stop_ptt(self) -> None:
+        try:
+            kabeuchi_launch.ptt_stop()
+        except Exception as e:  # noqa: BLE001
+            self._log_failure("音声入力の終了")
+            self._notify("音声入力", f"終了できませんでした\n{e}")
+
+    def restart_ptt(self) -> None:
+        """終わるのを待ってから起こす。待つ間も常駐を止めないよう、タイマーで見に行く。"""
+        self.stop_ptt()
+        self._wait_ptt_gone(40)
+
+    def _wait_ptt_gone(self, tries: int) -> None:
+        if not kabeuchi_launch.ptt_running():
+            self.start_ptt()
+        elif tries > 0:
+            QTimer.singleShot(250, lambda: self._wait_ptt_gone(tries - 1))
+        else:
+            self._notify("音声入力", "前の音声入力が終わらないため、再起動できませんでした")
 
     def start_script_runner(self) -> None:
         """スクリプト実行パネルを開く。窓は別プロセス(script_runner_launch)。

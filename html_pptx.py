@@ -743,6 +743,27 @@ def tell(message: str) -> None:
         pass
 
 
+def has_app(suffix: str) -> bool:
+    """この拡張子を開くアプリがあるか(「アプリを選んでください」の窓は、無いものとして扱う)。"""
+    import ctypes
+    buf, size = ctypes.create_unicode_buffer(1024), ctypes.c_uint(1024)
+    if ctypes.windll.shlwapi.AssocQueryStringW(0, 2, suffix, "open", buf, ctypes.byref(size)) != 0:
+        return False
+    return bool(buf.value) and "openwith" not in buf.value.lower()
+
+
+def open_result(path: Path) -> None:
+    """できたファイルを開く。PowerPoint などが無い PC では、保存したフォルダを開いて場所を見せる。"""
+    try:
+        if has_app(path.suffix):
+            os.startfile(str(path))
+        else:
+            import subprocess
+            subprocess.Popen(f'explorer.exe /select,"{path}"')
+    except OSError:
+        pass                                                  # 開けなくても、保存は終わっている(通知に場所が出ている)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="HTML を、編集できる PowerPoint にする")
     ap.add_argument("source", nargs="?", help="HTML ファイル")
@@ -779,7 +800,7 @@ def main(argv=None) -> int:
         note = f"画像にした部分 {info['pictures']} か所" if info["pictures"] else "すべて編集できる形です"
         tell(f"PowerPoint を作りました（{info['slides']}枚・{note}）\n{path}")
         if not a.no_open:
-            os.startfile(str(path))
+            open_result(path)
         return 0
     except ConvertError as e:
         tell(f"PowerPoint にできませんでした\n{e}")

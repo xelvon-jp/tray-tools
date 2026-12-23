@@ -93,6 +93,22 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+class OpenTest(unittest.TestCase):
+    def test_without_powerpoint_the_folder_is_shown(self):
+        opened, shown = [], []
+        real = hp.has_app, os.startfile, subprocess.Popen
+        os.startfile, subprocess.Popen = opened.append, shown.append
+        try:
+            hp.has_app = lambda _s: False
+            hp.open_result(Path("C:/x/a b.pptx"))
+            hp.has_app = lambda _s: True
+            hp.open_result(Path("C:/x/c.pptx"))
+        finally:
+            hp.has_app, os.startfile, subprocess.Popen = real
+        self.assertEqual((len(opened), len(shown)), (1, 1))
+        self.assertIn('/select,"', shown[0])
+
+
 class PageTest(unittest.TestCase):
     def test_long_page_is_cut_between_items(self):
         items = [text(str(n), y=n * 50, h=40) for n in range(40)]

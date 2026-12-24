@@ -7512,7 +7512,17 @@ class FilerWindow(QWidget):
         """同名の確認窓。(記号, 新しい名前, 残りも同じか) か、取り消しなら None。
         (テストではここを差し替える)"""
         dialog = filer_collision.CollisionDialog(self, info, suggestion, dest_dir)
-        if dialog.exec() != QDialog.Accepted:
+        # Mac では、日本語入力がオンだと ↑↓ や F / N の1字が変換中の字に取られる。
+        # この窓の間だけ英数にし、閉じたら戻す(ピッカーと同じ)。
+        mac = sys.platform == "darwin"
+        if mac:
+            filer_shell.ime_off()
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+        finally:
+            if mac:
+                filer_shell.ime_restore()
+        if not accepted:
             return None
         return dialog.action, dialog.newname, dialog.apply_all
 

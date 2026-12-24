@@ -141,7 +141,7 @@ Windows 側の確認結果は main に別のコミットで足す。
 - `.app` は `Enter` で開く(中は F7「パッケージの中を開く」)。F7「このアプリケーションで開く」、`Ctrl+Enter` の共有メニューの読み替え、`J`・ランチャの Mac のパスとアプリ、`Alt+W` は Xcode の FileMerge、`Ins`(Help で届く)。
 - Finder の ZIP の日本語名の文字化け。EDDy の保存でタグ・隠し・作成日時を引き継ぐ。ExifTool の起動が Mac で必ず失敗していた(`creationflags`)。
 - Windows に影響しうる点: `filer_core.py` の比較を `fold_name` に置き換えた。`filer_collision.py` の計画の作り。`_ChooserMenu` に `showEvent` / `mouseMoveEvent`(Mac 以外は元の処理へ渡すだけ)。
-- 確認: `test_filer.py` 110/110、`test_filer_mac.py` 28/28、`test_editor_window.py` 189/189。画面で見た範囲と残りは [チェックリスト](mac-port-checklist.md) の末尾。
+- 確認: `test_filer.py` 110/110、`test_filer_mac.py` 29/29、`test_editor_window.py` 189/189。画面で見た範囲と残りは [チェックリスト](mac-port-checklist.md) の末尾。
 
 #### 2026-12-24 ブランチ `mac-port/rapture`: Rapture を本体のコードのまま Mac で動かす
 - 入口は `rapture_mac.py`(メニューバー・ホットキー・待機役の世話)。Windows の `feature_screen.py` の

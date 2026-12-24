@@ -614,6 +614,27 @@ def test_window_copy_merges_folder_and_opens_app():
             QApplication.processEvents()
 
 
+def test_collision_window_turns_ime_off():
+    """同名の確認窓の間だけ日本語入力を切り、取り消しでも元へ戻す。"""
+    import types
+    import filer
+    import filer_collision
+    import filer_shell_mac as sh
+    from PySide6.QtWidgets import QDialog
+    calls = []
+    saved = sh.ime_off, sh.ime_restore, filer_collision.CollisionDialog
+    try:
+        sh.ime_off = lambda: calls.append("off")
+        sh.ime_restore = lambda: calls.append("restore")
+        for code, want in ((QDialog.Accepted, ("F", None, False)), (QDialog.Rejected, None)):
+            filer_collision.CollisionDialog = lambda *a, code=code: types.SimpleNamespace(
+                exec=lambda: calls.append("exec") or code, action="F", newname=None, apply_all=False)
+            assert filer.FilerWindow.ask_collision(None, None, "", "") == want
+        assert calls == ["off", "exec", "restore"] * 2, calls
+    finally:
+        sh.ime_off, sh.ime_restore, filer_collision.CollisionDialog = saved
+
+
 def test_unsafe_transfers_change_nothing():
     """自分の中へ・ファイルとフォルダの置き換え・元が無い、は断って何も変えない。"""
     import filer_shell_mac as sh

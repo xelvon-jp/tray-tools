@@ -58,7 +58,7 @@ def _long_window():
     array, _rows = stripes()
     image = QImage(array.tobytes(), array.shape[1], array.shape[0],
                    array.shape[1] * 3, QImage.Format_RGB888).copy()
-    window._adopt_long_image(image)
+    window._adopt_long_images([image])    # 付箋の大きさ(size)は本番と同じくここで決まる
     return window
 
 

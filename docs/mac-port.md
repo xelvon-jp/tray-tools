@@ -195,3 +195,10 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 差分は filer.py に 15 行（`_mac_own_menubar`: darwin のときだけ空の QMenuBar を窓に付ける）、tests/test_filer_mac.py に1件、docs。Windows の経路は `sys.platform != "darwin"` で即 return。
 - Windows で確認: py_compile・import、test_window_layout_and_font / preview_text_viewer / update_restart / picker_guard_accept_empty / ask_overwrite_defaults が ok、test_unified_picker 36/36、test_editor_keymap 17/17。
 - 取り込み: mac-port/menubar（df3aa5a）を main に `merge --no-ff`。Mac の実機では Ctrl+R の頭文字ジャンプを陽太さん本人が確認済み。EDDy を開いたときのメニューと他の Cmd 系ショートカットの確認は未了（アリス側で実施予定）。
+
+## Windows 側 回帰確認と取り込み: mac-port/rapture（2026-12-24）
+- Mac 側（アリス MBA サブ）: c38cf47 本体、98ff7c4 で範囲選択の Windows の経路を元のコードに戻した。Mac の入口は rapture_mac.py。capture_mac / mac_native / ocr_mac / pipe_mac / window_tools_mac を追加。
+- Windows に残る変更は、capture_process.py の `_DETACH_KWARGS`（中身は DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP のまま）、capture_window.py の `_open_path()`（Windows は os.startfile）、各ファイルの darwin 分岐だけ。範囲・凍結画像・モニタ矩形の計算は元のまま。
+- Windows で確認: capture/rapture 系 20 本と test_rapture_mac を、ブランチと main(ca13b47) の両方で回して同じ結果（offscreen）。落ちたのは test_rapture_export の 2 件だけで、main でも同じ（ca13b47 で `_adopt_long_image` に `size` が増え、テストが追いついていない。Mac 移植とは無関係）。Mac で落ちる fifo / fifo_diag / queue / safety / sticky_gone は Windows では通る。
+- 実機: 取り込み後に tray-tools を再起動し、陽太さんが Windows で範囲選択→付箋を確認（問題なし）。モニターは 2 枚・倍率は両方 100% なので、倍率混在は未確認。
+- 取り込み: mac-port/rapture（98ff7c4）を main に `merge --no-ff`。

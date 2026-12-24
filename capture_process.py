@@ -89,6 +89,14 @@ from traytools_send import (
     pythonw_executable,
 )
 
+if sys.platform == "darwin":
+    import capture_mac
+    import pipe_mac
+    # Mac に creationflags は無い(渡すと ValueError)。新しいセッションにして本体から切り離す。
+    _DETACH_KWARGS = {"start_new_session": True}
+else:
+    _DETACH_KWARGS = {"creationflags": DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP}
+
 # import(Python と Qt の読み込み)を終えた時刻。spawn の道の計測用(_PROC_START_MS と対)。
 _IMPORTED_MS = rapture_timing.now_ms()
 
@@ -213,7 +221,7 @@ def _list_pipes(prefix: str) -> list:
     パイプはプロセスが終われば消えるので、一覧に出るものは生きているプロセス。本体が
     再起動して手元の参照を失っても、これで見つけ直せる(それが別プロセス化の目的)。"""
     try:
-        names = os.listdir(PIPE_DIR)
+        names = pipe_mac.list_names() if sys.platform == "darwin" else os.listdir(PIPE_DIR)
     except OSError as e:
         print(f"[rapture] 名前付きパイプの一覧を取れません: {e}", file=sys.stderr)
         return []
@@ -248,6 +256,9 @@ def send(pipe_name: str, command: str, args=None) -> None:
     QLocalSocket ではなく素の open() で書くのは traytools_send.py と同じ理由
     (Windows では QLocalServer の待ち受けはただの名前付きパイプなので、これで届く)。"""
     payload = json.dumps({"command": command, "args": args or []}, ensure_ascii=False)
+    if sys.platform == "darwin":
+        pipe_mac.write(pipe_name, (payload + "\n").encode("utf-8"))
+        return
     with open(f"{PIPE_DIR}\\{pipe_name}", "wb") as pipe:
         pipe.write((payload + "\n").encode("utf-8"))
 
@@ -382,7 +393,7 @@ def spawn(image: QImage, global_pos: QPoint, settings_path=None,
     try:
         proc = subprocess.Popen(
             argv,
-            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            **_DETACH_KWARGS,
             close_fds=True,
         )
     except OSError:
@@ -411,7 +422,7 @@ def prewarm(settings_path=None) -> int:
         argv += ["--settings-path", str(settings_path)]
     proc = subprocess.Popen(
         argv,
-        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        **_DETACH_KWARGS,
         close_fds=True,
     )
     return proc.pid
@@ -970,7 +981,10 @@ class _WarmHost:
         付箋になったあとはこのタイマーを止めてあるので、表示中の付箋がこれで消えることは
         無い(それをやると別プロセス化の目的そのものを壊す)。"""
         try:
-            alive = MAIN_PIPE_NAME in os.listdir(PIPE_DIR)
+            if sys.platform == "darwin":
+                alive = pipe_mac.is_listening(MAIN_PIPE_NAME)
+            else:
+                alive = MAIN_PIPE_NAME in os.listdir(PIPE_DIR)
         except OSError:
             alive = True  # 判断が付かないなら残る側に倒す
         if alive:
@@ -1045,6 +1059,8 @@ def main(argv=None) -> int:
 
     # QApplication に自前の引数を渡さない(Qtが解釈しようとするのを避ける)。
     app = QApplication([sys.argv[0]])
+    if sys.platform == "darwin":
+        capture_mac.setup_app(app)
     # 終了の合図は lastWindowClosed に任せない。ダブルクリックの一時非表示や
     # キャプチャ＆保存の最中は付箋を hide() しており、そこで畳まれると撮り直しの
     # 途中でプロセスが消えてしまう。閉じられて実体が壊れたときだけ終わらせる。

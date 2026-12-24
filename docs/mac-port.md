@@ -11,7 +11,8 @@
 
 ## 範囲
 - まずは「あっふ（filer）」だけを Mac に持っていく。
-- 画面キャプチャ(Rapture)・音声出力切替・ホットキー類は Windows 専用のまま。今回は対象外。
+- 画面キャプチャ(Rapture)も対象にした(2026-12-24)。範囲選択と付箋は Windows と同じコードを使う。
+- 音声出力切替・そのほかのホットキー類は Windows 専用のまま。
 
 ## 設計
 - Windows 専用の処理（filer_shell.py の SHFileOperation、filer_contextmenu.py など）は、
@@ -142,6 +143,26 @@ Windows 側の確認結果は main に別のコミットで足す。
 - Windows に影響しうる点: `filer_core.py` の比較を `fold_name` に置き換えた。`filer_collision.py` の計画の作り。`_ChooserMenu` に `showEvent` / `mouseMoveEvent`(Mac 以外は元の処理へ渡すだけ)。
 - 確認: `test_filer.py` 110/110、`test_filer_mac.py` 28/28、`test_editor_window.py` 189/189。画面で見た範囲と残りは [チェックリスト](mac-port-checklist.md) の末尾。
 
+#### 2026-12-24 ブランチ `mac-port/rapture`: Rapture を本体のコードのまま Mac で動かす
+- 入口は `rapture_mac.py`(メニューバー・ホットキー・待機役の世話)。Windows の `feature_screen.py` の
+  うち Rapture の流れだけを持つ。**撮ってから付箋を開くまでの流れを変えるときは両方を直すこと。**
+- Mac 用の新しいモジュール: `capture_mac.py`(撮影・窓の高さ・実 Control とホイールの読み替え)、
+  `window_tools_mac.py`(窓の一覧)、`pipe_mac.py`(名前付きパイプの代わりの Unix ソケット)、
+  `ocr_mac.py`(Vision)、`mac_native.py`(メニューバー・Carbon のホットキー)。
+- 既存ファイルは `sys.platform == "darwin"` の分岐を足した: `capture_grab` `capture_overlay`
+  `capture_process` `capture_window` `ocr_win` `pipe_sender` `rapture_ipc` `rapture_session`。
+- **Windows に影響しうる点**(結果は同じはずだが確認してほしい):
+  - `capture_overlay`: Mac だけカーソルのある1枚に絞る分岐を足した(Windows の範囲の計算は元のまま)。
+  - `capture_process`: `creationflags=...` を `**_DETACH_KWARGS` に変えた(Windows の中身は同じ2つのフラグ)。
+  - `capture_window`: `os.startfile` 2 か所を `_open_path()` に変えた(Windows は `os.startfile` を呼ぶだけ)。
+- Mac での違い: 範囲選択はカーソルのある画面1枚だけ。ホットキーは settings.json の `hotkeys_mac`
+  (既定 Ctrl+Alt+Shift+R / Ctrl+Alt+S)。付箋のタスクバー用の処理は無い。
+- 確認: Mac で `tests/test_rapture_mac.py`(新設、Mac だけで動く)。既存の test_capture_* / test_rapture_* は
+  変更の前後で失敗が増えていない。前から Mac で落ちるもの: test_rapture_export・test_rapture_fifo・
+  _fifo_diag・_fifo_queue・_fifo_safety・_fifo_sticky_gone。実画面で待機役→付箋→連番の2枚目まで確認。
+- Mac で要るもの: mss・numpy・opencv-python-headless・pyobjc-framework-Quartz・pyobjc-framework-Vision(OCR)。
+- Mac で未対応: 連番の貼り付け(Rapture FIFO)、背景を透過。未確認: 縦長キャプチャ、複数画面。
+
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）
 - 結果: **このブランチで増えた失敗は 0 件**。落ちたものは全部 main（bd76420）でも同じように落ちる。
@@ -175,8 +196,8 @@ Windows 側の確認結果は main に別のコミットで足す。
 
 
 ## PC から Mac のフォルダを見る（SMB, 2026-12-13）
-- Mac: システム設定→一般→共有→ファイル共有で Windows ファイル共有をオンにし、yotanagato にチェック（パスワードは本人が入力）。共有名 `yotanagato`＝ホーム全体、yotanagato だけ読み/書き、ゲスト不可。反映は `sudo sharing -e yotanagato -g 000`。
-- PC: `net use \\yotaMacBook-Air.local\yotanagato * /user:yotanagato /persistent:yes`（パスワードは本人が入力）。名前は mDNS で解決でき、IP（DHCP）が変わっても同じパスで開ける。
+- Mac: システム設定→一般→共有→ファイル共有で Windows ファイル共有をオンにし、<ユーザー名> にチェック（パスワードは本人が入力）。共有名 `<ユーザー名>`＝ホーム全体、<ユーザー名> だけ読み/書き、ゲスト不可。反映は `sudo sharing -e <ユーザー名> -g 000`。
+- PC: `net use \\<Mac の名前>.local\<ユーザー名> * /user:<ユーザー名> /persistent:yes`（パスワードは本人が入力）。名前は mDNS で解決でき、IP（DHCP）が変わっても同じパスで開ける。
 - あっふ側の改造は不要。一覧・Enter・Alt+C コピー（50MB を 1.5 秒、ハッシュ一致）を確認。小ファイル100個の作成は約2.2秒。
 - Mac では Documents/Desktop/Downloads は SMB 越しに見えない（macOS のプライバシー保護）。必要なら Mac 側で「フルディスクアクセス」の対象に smbd を許可。
 
@@ -184,3 +205,10 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 差分は filer.py に 15 行（`_mac_own_menubar`: darwin のときだけ空の QMenuBar を窓に付ける）、tests/test_filer_mac.py に1件、docs。Windows の経路は `sys.platform != "darwin"` で即 return。
 - Windows で確認: py_compile・import、test_window_layout_and_font / preview_text_viewer / update_restart / picker_guard_accept_empty / ask_overwrite_defaults が ok、test_unified_picker 36/36、test_editor_keymap 17/17。
 - 取り込み: mac-port/menubar（df3aa5a）を main に `merge --no-ff`。Mac の実機では Ctrl+R の頭文字ジャンプを陽太さん本人が確認済み。EDDy を開いたときのメニューと他の Cmd 系ショートカットの確認は未了（アリス側で実施予定）。
+
+## Windows 側 回帰確認と取り込み: mac-port/rapture（2026-12-24）
+- Mac 側（アリス MBA サブ）: c38cf47 本体、98ff7c4 で範囲選択の Windows の経路を元のコードに戻した。Mac の入口は rapture_mac.py。capture_mac / mac_native / ocr_mac / pipe_mac / window_tools_mac を追加。
+- Windows に残る変更は、capture_process.py の `_DETACH_KWARGS`（中身は DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP のまま）、capture_window.py の `_open_path()`（Windows は os.startfile）、各ファイルの darwin 分岐だけ。範囲・凍結画像・モニタ矩形の計算は元のまま。
+- Windows で確認: capture/rapture 系 20 本と test_rapture_mac を、ブランチと main(ca13b47) の両方で回して同じ結果（offscreen）。落ちたのは test_rapture_export の 2 件だけで、main でも同じ（ca13b47 で `_adopt_long_image` に `size` が増え、テストが追いついていない。Mac 移植とは無関係）。Mac で落ちる fifo / fifo_diag / queue / safety / sticky_gone は Windows では通る。
+- 実機: 取り込み後に tray-tools を再起動し、陽太さんが Windows で範囲選択→付箋を確認（問題なし）。モニターは 2 枚・倍率は両方 100% なので、倍率混在は未確認。
+- 取り込み: mac-port/rapture（98ff7c4）を main に `merge --no-ff`。

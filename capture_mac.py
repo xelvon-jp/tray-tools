@@ -27,6 +27,13 @@ def overlay_screens() -> list:
     return [screen] if screen is not None else []
 
 
+def overlay_geometry() -> QRect:
+    geometry = QRect()
+    for screen in overlay_screens():
+        geometry = geometry.united(screen.geometry())
+    return geometry
+
+
 def grab(rect_global: QRect) -> QImage:
     """Qt の論理座標の矩形を撮る。複数の画面にかかっていれば、それぞれを撮ってつなぐ。"""
     center = QGuiApplication.screenAt(rect_global.center()) or QGuiApplication.primaryScreen()

@@ -18,7 +18,7 @@ if sys.platform == "darwin":
     import window_tools_mac as window_tools
 else:
     import window_tools
-from capture_grab import device_bounds_to_logical, grab_region, overlay_geometry, overlay_screens
+from capture_grab import device_bounds_to_logical, grab_region, virtual_geometry
 
 # ウィンドウ単位キャプチャ(クリックでカーソル下のウィンドウ全体を選ぶ)の枠。
 # ドラッグ中の選択枠 QPen(QColor(0, 200, 255), 2) と一目で区別が付くよう、
@@ -61,11 +61,14 @@ class SelectionOverlay(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
         # 全モニタ分のQRect(論理座標)を合算し、マルチモニタでも1枚のオーバーレイでカバーする
-        # (Mac はカーソルのある1枚だけ。capture_grab.overlay_screens)
-        geometry = overlay_geometry()
-        self._geometry = geometry
-        self._origin = geometry.topLeft()
-        self.setGeometry(geometry)
+        virtual_geometry = QRect()
+        for screen in QGuiApplication.screens():
+            virtual_geometry = virtual_geometry.united(screen.geometry())
+        if sys.platform == "darwin":  # Mac はカーソルのある1枚だけ
+            import capture_mac
+            virtual_geometry = self._mac_geometry = capture_mac.overlay_geometry()
+        self._origin = virtual_geometry.topLeft()
+        self.setGeometry(virtual_geometry)
 
         self._start = None
         self._current = None
@@ -309,8 +312,9 @@ class FrozenSelectionOverlay(SelectionOverlay):
         image / monitor_rects: テスト用に凍結画像・モニタ矩形(物理px, 凍結画像の座標)を外から渡す口。
         None なら従来どおり実際の画面を撮り、実際のモニタ矩形を使う。"""
         super().__init__()
-        # 覆う範囲と凍結画像の範囲をそろえる(OS が窓の大きさを変えても影響されないよう、size() は使わない)
-        geometry = self._geometry
+        geometry = virtual_geometry()
+        if sys.platform == "darwin":
+            geometry = self._mac_geometry
         self._image = image if image is not None else grab_region(geometry)
         self._dpr = self._image.devicePixelRatio() or 1.0
 
@@ -365,7 +369,11 @@ class FrozenSelectionOverlay(SelectionOverlay):
 
             if monitor_rects is None:
                 monitor_rects = []
-                for screen in overlay_screens():
+                screens = QGuiApplication.screens()
+                if sys.platform == "darwin":
+                    import capture_mac
+                    screens = capture_mac.overlay_screens()
+                for screen in screens:
                     g = screen.geometry().translated(-self._origin)
                     monitor_rects.append((
                         int(round(g.left() * self._dpr)), int(round(g.top() * self._dpr)),

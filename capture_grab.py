@@ -157,22 +157,6 @@ def grab_bgra(left: int, top: int, width: int, height: int):
     return array
 
 
-def overlay_screens() -> list:
-    """範囲選択のオーバーレイが覆う画面。Windows は全モニタ、Mac はカーソルのある1枚。"""
-    if sys.platform == "darwin":
-        import capture_mac
-        return capture_mac.overlay_screens()
-    return list(QGuiApplication.screens())
-
-
-def overlay_geometry() -> QRect:
-    """範囲選択のオーバーレイが覆う範囲(Qt論理座標)。"""
-    geometry = QRect()
-    for screen in overlay_screens():
-        geometry = geometry.united(screen.geometry())
-    return geometry
-
-
 def virtual_geometry() -> QRect:
     """全モニタを合算したQRect(Qt論理座標)。全画面オーバーレイや全画面キャプチャの基準にする。"""
     geometry = QRect()

@@ -142,8 +142,7 @@ Windows 側の確認結果は main に別のコミットで足す。
 - 既存ファイルは `sys.platform == "darwin"` の分岐を足した: `capture_grab` `capture_overlay`
   `capture_process` `capture_window` `ocr_win` `pipe_sender` `rapture_ipc` `rapture_session`。
 - **Windows に影響しうる点**(結果は同じはずだが確認してほしい):
-  - `capture_overlay`: 覆う範囲を `capture_grab.overlay_geometry()` から取るようにした(Windows は全モニタの合算のまま)。
-    凍結画像も同じ値で撮る。複数モニタ・倍率の混在で範囲がずれないかを見てほしい。
+  - `capture_overlay`: Mac だけカーソルのある1枚に絞る分岐を足した(Windows の範囲の計算は元のまま)。
   - `capture_process`: `creationflags=...` を `**_DETACH_KWARGS` に変えた(Windows の中身は同じ2つのフラグ)。
   - `capture_window`: `os.startfile` 2 か所を `_open_path()` に変えた(Windows は `os.startfile` を呼ぶだけ)。
 - Mac での違い: 範囲選択はカーソルのある画面1枚だけ。ホットキーは settings.json の `hotkeys_mac`

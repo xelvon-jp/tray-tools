@@ -132,6 +132,16 @@ Windows 側の確認結果は main に別のコミットで足す。
 - Windows への影響: `sys.platform != "darwin"` で何もせずに戻る。import に `QMenuBar` を足した。
 - 未確認: Mac 実機で Cmd+R が頭文字ジャンプになるか、EDDy を開いたときのメニュー、他の Cmd 系ショートカット。Windows での回帰確認(アカリ)。
 
+### 2026-12-24 ブランチ `mac-port/affx-parity`: あっふ・EDDy を Windows 版の使い勝手に近づける
+- **データが消えうる不具合**: `filer_shell_mac.py` は「上書き」指定のとき、同名フォルダを丸ごと消してから写していた。中身を合わせる形にし、ファイルは写し終わってから置き換える。Finder のタグなども残る(`copyfile`)。
+- 同名フォルダの複写・移動: Windows はシェルが確認を出すが、Mac には無く失敗していた。`filer_collision.plan_transfer(merge_folders=True)`(Mac だけ)で、中の同名ファイルを同じ窓で1つずつ聞く。
+- メニューを開いてすぐの `Enter`: Mac では、外にあるマウスの知らせで先頭の選択が外れていた。
+- 属性(隠し・読み込み専用・オンライン専用)を `core.walk_attrs` で読み替え。`Shift+Z` が効く。濁点の分かれた名前は、比べるときだけ1文字の形にそろえる(`core.fold_name`。Windows では `casefold()` のまま)。
+- `.app` は `Enter` で開く(中は F7「パッケージの中を開く」)。F7「このアプリケーションで開く」、`Ctrl+Enter` の共有メニューの読み替え、`J`・ランチャの Mac のパスとアプリ、`Alt+W` は Xcode の FileMerge、`Ins`(Help で届く)。
+- Finder の ZIP の日本語名の文字化け。EDDy の保存でタグ・隠し・作成日時を引き継ぐ。ExifTool の起動が Mac で必ず失敗していた(`creationflags`)。
+- Windows に影響しうる点: `filer_core.py` の比較を `fold_name` に置き換えた。`filer_collision.py` の計画の作り。`_ChooserMenu` に `showEvent` / `mouseMoveEvent`(Mac 以外は元の処理へ渡すだけ)。
+- 確認: `test_filer.py` 110/110、`test_filer_mac.py` 28/28、`test_editor_window.py` 189/189。画面で見た範囲と残りは [チェックリスト](mac-port-checklist.md) の末尾。
+
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）
 - 結果: **このブランチで増えた失敗は 0 件**。落ちたものは全部 main（bd76420）でも同じように落ちる。

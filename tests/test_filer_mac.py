@@ -9,6 +9,7 @@
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -496,6 +497,121 @@ def test_folder_overwrite_merges():
             assert (b / "x.txt").read_text() == "new" and (b / "keep.txt").read_text() == "keep"
             assert (b / "s" / "y.txt").exists() and a.exists() != move
             assert sorted(p.name for p in b.iterdir()) == ["keep.txt", "s", "x.txt"]
+
+
+def test_folder_merge_asks_for_each_file():
+    """あっふの複写・移動: 同名フォルダは中のファイルごとに聞いて合わせる。"""
+    import filer_collision as fc
+    import filer_shell_mac as sh
+    for move in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a", "F"), Path(tmp, "b", "F")
+            (a / "s").mkdir(parents=True)
+            (b / "s").mkdir(parents=True)
+            for name in ("1.txt", "2.txt", "s/3.txt", ".DS_Store"):
+                (a / name).write_text("new")
+                (b / name).write_text("old")
+            (a / "only_a.txt").write_text("a")
+            (b / "only_b.txt").write_text("b")
+            asked = []
+
+            def ask(info, _suggestion):
+                asked.append((info.where + info.name, info.index, info.total))
+                return ("N" if info.name == "2.txt" else "F"), None, False
+            plan = fc.plan_transfer([str(a)], str(b.parent), ask, merge_folders=True, move=move)
+            assert asked == [("F/1.txt", 1, 3), ("F/2.txt", 2, 3), ("F/s/3.txt", 3, 3)], asked
+            assert plan.focus == "F" and plan.skipped == 1 and not plan.plain
+            func = sh.move_files_named if move else sh.copy_files_named
+            assert func([s for s, _ in plan.named], [d for _, d in plan.named],
+                        extra_flags=sh.FOF_NOCONFIRMATION) == (0, False)
+            if move:
+                fc.remove_emptied(plan.merged)
+            got = {str(p.relative_to(b)): p.read_text() for p in b.rglob("*.txt")}
+            assert got == {"1.txt": "new", "2.txt": "old", "s/3.txt": "new",
+                           "only_a.txt": "a", "only_b.txt": "b"}, got
+            left = sorted(str(p.relative_to(a)) for p in a.rglob("*")) if a.exists() else None
+            assert left == (["2.txt"] if move else [".DS_Store", "1.txt", "2.txt", "only_a.txt",
+                                                    "s", "s/3.txt"]), left
+            assert fc.plan_transfer([str(a)], str(b.parent), lambda i, s: None,
+                                    merge_folders=True).cancelled
+    # 自分の中へは下りない
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "F", "F").mkdir(parents=True)
+        plan = fc.plan_transfer([tmp + "/F"], tmp + "/F", lambda i, s: None, merge_folders=True)
+        assert plan.plain and not plan.merged
+
+
+def test_menu_keeps_first_item_when_mouse_is_outside():
+    """開いた直後に先頭が選ばれたまま。メニューの外のマウスの知らせで外れない(Enter ですぐ実行)。"""
+    import filer
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    from test_filer import _qapp
+    _qapp()
+    menu = filer._ChooserMenu()
+    first = menu.addAction("&O:反対窓にコピー")
+    menu.addAction("&R:別名")
+    hits = []
+    first.triggered.connect(lambda *a: hits.append(1))
+    menu.popup(QPoint(50, 50))
+    menu.setActiveAction(first)
+    for x in range(8):
+        pos = QPointF(-60 - x, -60)
+        QApplication.sendEvent(menu, QMouseEvent(QEvent.MouseMove, pos, menu.mapToGlobal(pos),
+                                                 Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+    assert menu.activeAction() is first
+    QTest.keyClick(menu, Qt.Key_Return)
+    assert hits == [1]
+    menu.close()
+
+
+def test_window_copy_merges_folder_and_opens_app():
+    """窓から: 同名フォルダの複写で中のファイルごとに聞く。.app の Enter は中へ入らず開く。"""
+    import filer
+    import filer_shell_mac as sh
+    from PySide6.QtWidgets import QApplication
+    from test_filer import _make_tree, _qapp, _wait
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        for side, text in ((left, "new"), (right, "old")):
+            (side / "同名").mkdir()
+            (side / "同名" / "x.txt").write_text(text)
+        (right / "同名" / "keep.txt").write_text("keep")
+        (left / "T.app" / "Contents").mkdir(parents=True)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow({"filer": {"left_path": str(left), "right_path": str(right)}},
+                              str(settings_path))
+        saved = sh.open_path
+        opened, asked = [], []
+        try:
+            sh.open_path = opened.append
+            w.show()
+            w.start()
+            _wait(w)
+            w.ask_collision = lambda info, s, d: asked.append((info.where, d)) or ("F", None, False)
+            w.left.set_cursor(w.left._row_of("同名"))
+            w.cmd_copy_direct()
+            for _ in range(200):
+                QApplication.processEvents()
+                time.sleep(0.01)
+                if w._op_running is None and not w._op_queue:
+                    break
+            assert asked == [("同名/", str(right / "同名"))], asked
+            assert (right / "同名" / "x.txt").read_text() == "new"
+            assert (right / "同名" / "keep.txt").read_text() == "keep"
+            _wait(w)
+            w.left.set_cursor(w.left._row_of("T.app"))
+            w.cmd_enter()
+            assert opened == [str(left / "T.app")] and w.left.path == str(left), opened
+        finally:
+            sh.open_path = saved
+            w.close()
+            w.deleteLater()
+            QApplication.processEvents()
 
 
 def test_unsafe_transfers_change_nothing():

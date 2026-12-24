@@ -46,6 +46,7 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QDrag,
     QFont,
@@ -3120,6 +3121,21 @@ class _ChooserMenu(QMenu):
 
     deletable = False
     delete_action = None
+    _opened_at = None       # Mac: 開いたときのマウスの位置
+
+    def showEvent(self, event):  # noqa: N802 (Qt の上書き)
+        self._opened_at = QCursor.pos()
+        super().showEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802 (Qt の上書き)
+        # Mac では、メニューの外にあるマウスの知らせだけで選択が外れ、開いてすぐの Enter が
+        # 効かなくなる。外の動きと、開いてから動いていないマウスは無視する。
+        if sys.platform == "darwin" and (
+                not self.rect().contains(event.position().toPoint())
+                or event.globalPosition().toPoint() == self._opened_at):
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt の上書き)
         if self.deletable and event.key() == Qt.Key_Delete:
@@ -7475,8 +7491,9 @@ class FilerWindow(QWidget):
             tolerance = core.DEFAULT_TIME_TOLERANCE
         plan = filer_collision.plan_transfer(
             paths, dst.path,
-            lambda info, suggestion: self.ask_collision(info, suggestion, dst.path),
-            tolerance)
+            lambda info, suggestion: self.ask_collision(
+                info, suggestion, os.path.dirname(info.dest) if info.where else dst.path),
+            tolerance, merge_folders=sys.platform == "darwin", move=move)
         if plan.cancelled:
             self.log(f"{label}: 取り消しました")
             return
@@ -7485,7 +7502,11 @@ class FilerWindow(QWidget):
         if plan.plain:
             self._enqueue_transfer(move, plan.plain, src, dst)
         if plan.named:
-            self._enqueue_named_transfer(move, plan.named, dst, overwrite=plan.overwrite)
+            self._enqueue_named_transfer(move, plan.named, dst, overwrite=plan.overwrite,
+                                         plan=plan if plan.merged else None)
+        elif move and plan.merged:
+            filer_collision.remove_emptied(plan.merged)     # 中が空のフォルダ同士だった
+            src.reload()
 
     def ask_collision(self, info, suggestion, dest_dir):
         """同名の確認窓。(記号, 新しい名前, 残りも同じか) か、取り消しなら None。
@@ -7569,7 +7590,8 @@ class FilerWindow(QWidget):
         waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
         self.log(f"キューに追加: {op['label']} {len(paths)}件 → {dst.path}{waiting}")
 
-    def _enqueue_named_transfer(self, move, pairs, dst_pane, overwrite=False) -> None:
+    def _enqueue_named_transfer(self, move, pairs, dst_pane, overwrite=False,
+                                plan=None) -> None:
         """同名の確認で決めた (元パス, 先フルパス) の組を、複写か移動でキューへ。
         overwrite のときは Windows の上書き確認を出さない(確認窓で決めたため)。"""
         label = "移動" if move else "複写"
@@ -7578,6 +7600,9 @@ class FilerWindow(QWidget):
               "dest": os.path.dirname(pairs[0][1]), "dst_pane": dst_pane,
               "from_stash": False, "overwrite": overwrite,
               "focus": os.path.basename(pairs[0][1])}
+        if plan is not None:        # Mac のフォルダの統合: 行き先は中のファイルでなく元の窓で見る
+            op.update(dest=dst_pane.path, focus=plan.focus,
+                      emptied=plan.merged if move else [])
         self._op_queue.append(op)
         self._pump_op_queue()
         waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
@@ -7619,6 +7644,7 @@ class FilerWindow(QWidget):
                         [s for s, _ in op["pairs"]],
                         [d for _, d in op["pairs"]], hwnd,
                         flags | (filer_shell.FOF_NOCONFIRMATION if op.get("overwrite") else 0))
+                    filer_collision.remove_emptied(op.get("emptied") or [])
                 else:
                     result = func(op["paths"], op["dest"], hwnd, flags)
             except Exception:  # noqa: BLE001  結果として戻し、窓は落とさない

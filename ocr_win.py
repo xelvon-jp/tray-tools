@@ -12,6 +12,7 @@
 import asyncio
 import importlib.util
 import re
+import sys
 
 # 認識に優先する言語(下のタグで始まるものを available から探す)。
 _PREFERRED = ("ja",)
@@ -19,6 +20,9 @@ _PREFERRED = ("ja",)
 
 def available() -> bool:
     """WinRT の OCR 一式が import できるか。入口を出すかの判定に使う。"""
+    if sys.platform == "darwin":
+        import ocr_mac
+        return ocr_mac.available()
     try:
         return importlib.util.find_spec("winrt.windows.media.ocr") is not None
     except Exception:
@@ -135,6 +139,9 @@ def recognize_png(png_bytes: bytes) -> str:
     呼ばれる前提(イベントループはここで回す)。失敗は例外で上げる。"""
     if not png_bytes:
         raise ValueError("画像が空です")
+    if sys.platform == "darwin":
+        import ocr_mac
+        return layout_text(ocr_mac.recognize_lines(png_bytes))
     return asyncio.run(_recognize(png_bytes))
 
 

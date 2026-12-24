@@ -81,6 +81,16 @@ class _OcrBridge(QObject):
 
     done = Signal(object)
 
+
+def _open_path(path) -> None:
+    """関連付けで開く(フォルダなら Windows はエクスプローラ、Mac は Finder)。"""
+    if sys.platform == "darwin":
+        import capture_mac
+        capture_mac.open_path(path)
+    else:
+        os.startfile(path)
+
+
 PEN_WIDTH_CHOICES = [1, 2, 3, 5, 8, 12]
 HIGHLIGHTER_WIDTH_MULTIPLIER = 4
 HIGHLIGHTER_ALPHA = 90
@@ -1222,6 +1232,10 @@ class CaptureWindow(QWidget):
 
     def _open_frame_location(self, frame):
         try:
+            if sys.platform == "darwin":
+                import capture_mac
+                capture_mac.reveal(frame.path)
+                return
             subprocess.Popen(["explorer", f"/select,{frame.path}"])
         except OSError as e:
             show_toast(f"Rapture\n開けませんでした\n{e}")
@@ -1786,6 +1800,9 @@ class CaptureWindow(QWidget):
             self._aligned_once = True
             QTimer.singleShot(0, self._align_to_target_pos)
         self._apply_taskbar_identity()
+        if sys.platform == "darwin":
+            import capture_mac
+            capture_mac.float_window(self, capture_mac.LEVEL_STICKY if self.always_on_top else 0)
 
     def _apply_taskbar_identity(self):
         """タスクバーのボタンを中クリックしたとき、新しい撮影が始まるようにする。
@@ -2462,7 +2479,7 @@ class CaptureWindow(QWidget):
             return
         try:
             os.makedirs(folder, exist_ok=True)
-            os.startfile(folder)
+            _open_path(folder)
         except OSError as e:
             # Qtのスロット内で例外を投げ切ると常駐アプリごと落ちるので必ず受ける。
             show_toast(f"Rapture\n保存先を開けませんでした\n{folder}\n{e}")
@@ -2954,7 +2971,7 @@ class CaptureWindow(QWidget):
         """設定ダイアログUIは持たないため、settings.jsonを既定アプリ(メモ帳等)で開く。"""
         if self.settings_path and os.path.exists(self.settings_path):
             try:
-                os.startfile(self.settings_path)
+                _open_path(self.settings_path)
             except OSError:
                 QMessageBox.information(self, "設定", f"設定ファイル: {self.settings_path}")
         else:

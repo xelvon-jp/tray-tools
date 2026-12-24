@@ -122,6 +122,9 @@ def grab_region(rect_global: QRect, include_layered: bool = True) -> QImage:
 
     include_layered=False は「毎フレーム撮り続ける」呼び出し(画面ミラー)用。理由は _grab を参照。
     """
+    if sys.platform == "darwin":
+        import capture_mac
+        return capture_mac.grab(rect_global)
     screen = QGuiApplication.screenAt(rect_global.center()) or QGuiApplication.primaryScreen()
     dpr = screen.devicePixelRatio() or 1.0
 
@@ -145,10 +148,29 @@ def grab_bgra(left: int, top: int, width: int, height: int):
     続けて撮る呼び出し用。カーソルがちらつかないよう、grab_region の include_layered=False と同じ撮り方をする。"""
     import numpy as np
 
+    if sys.platform == "darwin":
+        import capture_mac
+        return capture_mac.grab_bgra(left, top, width, height)
     shot = _grab({"left": left, "top": top, "width": width, "height": height}, False)
     array = np.frombuffer(shot.bgra, np.uint8).reshape(shot.height, shot.width, 4).copy()
     array[..., 3] = 255
     return array
+
+
+def overlay_screens() -> list:
+    """範囲選択のオーバーレイが覆う画面。Windows は全モニタ、Mac はカーソルのある1枚。"""
+    if sys.platform == "darwin":
+        import capture_mac
+        return capture_mac.overlay_screens()
+    return list(QGuiApplication.screens())
+
+
+def overlay_geometry() -> QRect:
+    """範囲選択のオーバーレイが覆う範囲(Qt論理座標)。"""
+    geometry = QRect()
+    for screen in overlay_screens():
+        geometry = geometry.united(screen.geometry())
+    return geometry
 
 
 def virtual_geometry() -> QRect:
@@ -179,6 +201,8 @@ def device_bounds_to_logical(bounds) -> QRect:
     Win32のRECTは right/bottom が排他なので、幅は right - left。
     QRect(QPoint(left, top), QPoint(right, bottom)) で作ると縦横が1pxずつ大きくなる。"""
     left, top, right, bottom = bounds
+    if sys.platform == "darwin":  # window_tools_mac の矩形は最初から論理座標
+        return QRect(int(left), int(top), int(right - left), int(bottom - top))
     dpr = dpr_at_device_point((left + right) // 2, (top + bottom) // 2)
     return QRect(
         int(left / dpr),

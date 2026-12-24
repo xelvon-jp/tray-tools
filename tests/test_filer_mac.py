@@ -140,7 +140,7 @@ def test_window_mac_branches():
         try:
             sh.open_path = lambda p: calls.append(("open", p))
             sh.reveal_folder = lambda p: calls.append(("reveal_folder", p))
-            sh.open_terminal_at = lambda p: calls.append(("terminal", p))
+            sh.open_terminal_at = lambda p, app="Terminal": calls.append(("terminal", p))
             sh.reveal_in_finder = lambda ps: calls.append(("finder", list(ps)))
             sh.show_info = lambda ps: calls.append(("info", list(ps)))
             sh.quick_look = lambda ps: calls.append(("ql", list(ps)))
@@ -159,9 +159,11 @@ def test_window_mac_branches():
             w.cmd_context_menu()
             assert len(menus) == 1, menus
             labels = [a.text() for a in menus[0].actions()]
-            assert labels == ["開く", "Finder で表示", "情報を見る", "クイックルック"], labels
+            assert [t for t in labels if t != "このアプリケーションで開く"] == [
+                "開く", "Finder で表示", "情報を見る", "クイックルック"], labels
             for action in menus[0].actions():
-                action.trigger()
+                if action.menu() is None:
+                    action.trigger()
             assert [c[0] for c in calls[-4:]] == ["open", "finder", "info", "ql"], calls
             # プロパティ
             w.spawn_properties([str(left / "alpha.txt")])
@@ -475,6 +477,145 @@ def test_filer_window_has_own_empty_menubar():
         assert not hasattr(d, "_mac_menubar")
     finally:
         filer.sys.platform = saved
+
+
+def test_folder_overwrite_merges():
+    """同名フォルダの上書きは中身を合わせる(送り先だけにあるものを消さない)。"""
+    import filer_shell_mac as sh
+    for fn, move in ((sh.copy_files, False), (sh.move_files, True)):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a", "F"), Path(tmp, "b", "F")
+            (a / "s").mkdir(parents=True)
+            b.mkdir(parents=True)
+            (a / "x.txt").write_text("new")
+            (a / "s" / "y.txt").write_text("y")
+            (b / "x.txt").write_text("old")
+            (b / "keep.txt").write_text("keep")
+            assert fn([str(a)], str(b.parent))[0] != 0 and (b / "x.txt").read_text() == "old"
+            assert fn([str(a)], str(b.parent), extra_flags=sh.FOF_NOCONFIRMATION) == (0, False)
+            assert (b / "x.txt").read_text() == "new" and (b / "keep.txt").read_text() == "keep"
+            assert (b / "s" / "y.txt").exists() and a.exists() != move
+            assert sorted(p.name for p in b.iterdir()) == ["keep.txt", "s", "x.txt"]
+
+
+def test_unsafe_transfers_change_nothing():
+    """自分の中へ・ファイルとフォルダの置き換え・元が無い、は断って何も変えない。"""
+    import filer_shell_mac as sh
+    with tempfile.TemporaryDirectory() as tmp:
+        a, b = Path(tmp, "a"), Path(tmp, "b")
+        (b / "n").mkdir(parents=True)
+        a.mkdir()
+        (a / "n").write_text("1")
+        force = sh.FOF_NOCONFIRMATION
+        assert sh.copy_files([str(a / "n")], str(b), extra_flags=force)[0] != 0 and (b / "n").is_dir()
+        assert sh.copy_files([str(a)], str(a), extra_flags=force)[0] != 0
+        assert sh.move_files([str(a)], str(a), extra_flags=force)[0] != 0
+        assert sh.move_files([str(a / "n")], str(a), extra_flags=force)[0] != 0
+        assert sh.copy_files([str(a / "none")], str(b), extra_flags=force)[0] != 0
+        assert (a / "n").read_text() == "1" and [p.name for p in a.iterdir()] == ["n"]
+        # 大文字小文字だけの改名は通る
+        assert sh.move_files_named([str(a / "n")], [str(a / "N")])[0] == 0
+        assert [p.name for p in a.iterdir()] == ["N"]
+
+
+def test_attributes_and_nfd_names():
+    import stat
+    import unicodedata
+    import filer_core as core
+    import filer_shell_mac as sh
+    with tempfile.TemporaryDirectory() as tmp:
+        nfd = unicodedata.normalize("NFD", "がぎぐ.txt")
+        Path(tmp, nfd).write_text("x")
+        Path(tmp, ".dot").write_text("x")
+        path = Path(tmp, "a.txt")
+        path.write_text("x")
+        flags = core.ATTR_FLAGS
+        sh.set_attributes(str(path), flags["hidden"] | flags["readonly"])
+        entries = core.read_folder(tmp)[1]
+        by = {e.name: e for e in entries}
+        assert core.attr_letters(by["a.txt"]) == "RH" and by[".dot"].hidden
+        sh.set_attributes(str(path), 0)
+        assert not sh.current_attributes(str(path)) & stat.FILE_ATTRIBUTE_HIDDEN
+        # 打った字(1文字の形)で、濁点の分かれた名前が見つかる
+        name = next(e.name for e in entries if e.name.endswith("ぐ.txt") or e.name == nfd)
+        assert core.build_name_matcher("がぎ*", "exact")(name)
+        assert core.live_filter_entries(entries, core.parse_live_filter("ぎぐ"))
+
+
+def test_zip_names_from_finder_and_windows():
+    """Finder の ZIP(印の無い UTF-8)と、日本の Windows の ZIP(Shift_JIS)の両方が読める。"""
+    import subprocess
+    import zipfile
+    import filer_archive
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp, "資料")
+        src.mkdir()
+        (src / "がぎぐ.txt").write_text("x", encoding="utf-8")
+        mac = str(Path(tmp, "mac.zip"))
+        subprocess.run(["/usr/bin/ditto", "-c", "-k", "--keepParent", str(src), mac], check=True)
+        assert "資料/がぎぐ.txt" in filer_archive.get_index(mac).members
+        win = str(Path(tmp, "win.zip"))
+        with zipfile.ZipFile(win, "w") as z:
+            z.writestr("ABCDEFGH.txt", "x")
+        data = Path(win).read_bytes().replace(b"ABCDEFGH", "表資料能".encode("cp932"))
+        Path(win).write_bytes(data)
+        index = filer_archive.get_index(win)
+        assert list(index.members) == ["表資料能.txt"], list(index.members)
+        out = Path(tmp, "out")
+        out.mkdir()
+        for archive, inner in ((mac, "資料"), (win, "表資料能.txt")):
+            index = filer_archive.get_index(archive)
+            filer_archive.extract(index, filer_archive.plan_extract(index, "", [inner]), str(out))
+        assert (out / "資料" / "がぎぐ.txt").read_text() == "x" and (out / "表資料能.txt").exists()
+
+
+def test_menus_and_apps_on_mac():
+    import filer_extmenu as m
+    import filer_shell_mac as sh
+    app = sh.find_app("TextEdit")
+    assert app and sh.is_app(app) and sh.app_display_name(app)
+    assert m.os_argv([app, "/x/y.txt"]) == ["/usr/bin/open", "-a", app, "/x/y.txt"]
+    shared, _local = m.find_menus("folder", m.MENU_DIR, tempfile.gettempdir())
+    assert not any("explorer" in (l.command or "").lower() for l in shared + m.common_items())
+    line = next(l for l in m.common_items() if l.label == "Finder で表示")
+    argv, _cwd = m.build_external(line, {"targets": ["/x/a b.txt"], "P": "/x"}, m.Resolver())
+    assert argv == ["/usr/bin/open", "-R", "/x/a b.txt"], argv
+    assert sh.assoc_apps("txt") and sh.assoc_app_name("a.txt")
+
+
+def test_launcher_accepts_mac_paths():
+    import command_launcher
+    import launcher
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        Path(tmp, "Sub").mkdir()
+        assert launcher.resolve_typed_path(tmp), tmp
+        assert launcher.resolve_typed_path("~/")[0] == os.path.expanduser("~")
+        assert launcher.tab_text("x", (launcher.KIND_JUMP, tmp)) == tmp + "/"
+        assert "Sub" in str(launcher.list_subfolders(tmp))
+    assert command_launcher._mac_argv("/Applications/X.app --new") == [
+        "/usr/bin/open", "-a", "/Applications/X.app", "--args", "--new"]
+    assert command_launcher._mac_argv("/bin/echo 'a b'") == ["/bin/echo", "a b"]
+
+
+def test_eddy_save_keeps_mac_attributes():
+    """EDDy の保存で、Finder のタグ・隠し・作成日時・文字コードが残る。"""
+    import subprocess
+    from editor import document
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "あ.txt")
+        path.write_bytes("日本語\r\n".encode("cp932"))
+        subprocess.run(["/usr/bin/xattr", "-w", "com.test", "v", str(path)], check=True)
+        subprocess.run(["/usr/bin/SetFile", "-d", "01/02/2020 03:04:05", str(path)], check=False)
+        os.chflags(path, 0x8000)
+        born = path.stat().st_birthtime
+        document._atomic_write(str(path), "漢字\r\n".encode("cp932"))
+        after = path.stat()
+        assert path.read_bytes() == "漢字\r\n".encode("cp932")
+        assert after.st_flags & 0x8000 and abs(after.st_birthtime - born) < 1
+        value = subprocess.run(["/usr/bin/xattr", "-p", "com.test", str(path)],
+                               capture_output=True, text=True).stdout.strip()
+        assert value == "v", value
 
 
 def main() -> int:

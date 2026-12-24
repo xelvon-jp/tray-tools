@@ -14,6 +14,7 @@
 #   中のパスに .. や絶対パス・ドライブ名を含むエントリ(zip slip)は一覧にも出さず、
 #   展開もしない(build_index で除き、展開の直前にも safe_relpath でもう一度確かめる)。
 import os
+import sys
 import shutil
 import tempfile
 import threading
@@ -138,6 +139,13 @@ def decode_zip_name(info) -> str:
     name = info.filename
     if info.flag_bits & 0x800:
         return name
+    if sys.platform == "darwin" and not name.isascii():
+        # Finder の「圧縮」で作った ZIP は、UTF-8 なのに印が付かない。UTF-8 として
+        # 正しく読めるならそちらを採る(Shift_JIS の名前が UTF-8 としても正しいことはまず無い)。
+        try:
+            return core.nfc(name.encode("cp437").decode("utf-8"))
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
     try:
         return name.encode("cp437").decode("cp932")
     except (UnicodeEncodeError, UnicodeDecodeError):

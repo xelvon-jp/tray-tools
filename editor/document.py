@@ -341,7 +341,14 @@ def _capture_file_attrs(path):
     saved = {"mode": stat.S_IMODE(st.st_mode), "windows": None}
     if sys.platform == "win32":
         saved["windows"] = _windows_file_attrs(path)
+    elif sys.platform == "darwin":
+        saved["mac"] = _mac_file_attrs(path, st)
     return saved
+
+
+def _mac_file_attrs(path, st):
+    """Mac の控え: 拡張属性(Finder のタグなど)・隠しの印・作成日時。"""
+    return _mac_xattrs(path), st.st_flags & 0x8000, st.st_birthtime
 
 
 def _restore_file_attrs(path, saved):
@@ -356,10 +363,63 @@ def _restore_file_attrs(path, saved):
             _apply_windows_file_attrs(path, saved["windows"])
         except Exception:  # noqa: BLE001  引き継ぎは最善を尽くすだけ
             pass
+    if saved.get("mac"):
+        try:
+            _apply_mac_file_attrs(path, saved["mac"])
+        except Exception:  # noqa: BLE001  引き継ぎは最善を尽くすだけ
+            pass
     try:
         os.chmod(path, saved["mode"])
     except OSError:
         pass
+
+
+if sys.platform == "darwin":
+    import ctypes
+
+    def _libsystem():
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.c_int]
+        lib.listxattr.restype = ctypes.c_ssize_t
+        lib.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p,
+                                 ctypes.c_void_p, ctypes.c_size_t,
+                                 ctypes.c_uint32, ctypes.c_int]
+        lib.getxattr.restype = ctypes.c_ssize_t
+        lib.setxattr.argtypes = lib.getxattr.argtypes
+        lib.setxattr.restype = ctypes.c_int
+        return lib
+
+    def _mac_xattrs(path):
+        """拡張属性を [(名前, 値)] で返す。読めないものは飛ばす。"""
+        lib, raw = _libsystem(), os.fsencode(path)
+        size = lib.listxattr(raw, None, 0, 0)
+        if size <= 0:
+            return []
+        names = ctypes.create_string_buffer(size)
+        size = lib.listxattr(raw, names, size, 0)
+        found = []
+        for name in names.raw[:max(size, 0)].split(b"\0"):
+            length = lib.getxattr(raw, name, None, 0, 0, 0) if name else -1
+            if length < 0:
+                continue
+            value = ctypes.create_string_buffer(max(length, 1))
+            length = lib.getxattr(raw, name, value, length, 0, 0)
+            if length >= 0:
+                found.append((name, value.raw[:length]))
+        return found
+
+    def _apply_mac_file_attrs(path, saved):
+        xattrs, hidden, birthtime = saved
+        lib, raw = _libsystem(), os.fsencode(path)
+        for name, value in xattrs:
+            lib.setxattr(raw, name, value, len(value), 0, 0)
+        if hidden:
+            os.chflags(path, os.stat(path).st_flags | hidden)
+        from Foundation import NSDate, NSFileManager
+        NSFileManager.defaultManager().setAttributes_ofItemAtPath_error_(
+            {"NSFileCreationDate": NSDate.dateWithTimeIntervalSince1970_(birthtime)},
+            path, None)
 
 
 if sys.platform == "win32":

@@ -376,7 +376,7 @@ def make_tab_text(state=None):
         if kind == "file":
             folder = os.path.dirname(data.get("path") or "")
             if folder:
-                return folder.rstrip("\\/") + "\\"
+                return folder.rstrip("\\/") + ("/" if os.sep == "/" else "\\")
         return None
 
     return tab_text

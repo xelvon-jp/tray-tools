@@ -8165,7 +8165,9 @@ def test_extmenu_common_and_layers():
     assert [l.label for l in lines] == ["関連付けで開く"], lines
     # リポジトリの共通定義は3項目で、種類別の定義と重なる項目は種類別に残っていない
     items = m.common_items()
-    assert [l.label for l in items] == ["関連付けで開く", "エクスプローラで選択", "プロパティ"]
+    assert [l.label for l in items] == [
+        "関連付けで開く", "Finder で表示" if sys.platform == "darwin" else "エクスプローラで選択",
+        "プロパティ"]
     for name in ("folder", "jpg", "mp4", "md"):
         shared, _l = m.find_menus(name, m.MENU_DIR, None)
         labels = [l.label for l in shared or []]

@@ -145,6 +145,9 @@ def classify(output: str) -> str:
     """pip などの出力から理由の数字を決める。"""
     text = (output or "").lower()
     rules = (
+        # 暗号化のやり取りの途中で切られた。証明書ではなく、プロキシを通さずに出ようとしたときの形
+        # (環境2。pip は通るのに huggingface.co だけがこうなり、プロキシの指定で直った。2026-12-24)
+        ("4", ("unexpected_eof_while_reading", "eof occurred in violation of protocol")),
         ("5", ("certificate_verify_failed", "sslerror", "ssl: ", "certificate verify")),
         ("4", ("407 proxy", "error 407", "407 client error", "proxyerror", "cannot connect to proxy", "403 forbidden", "error 403",
                "403 client error", "tunnel connection failed")),

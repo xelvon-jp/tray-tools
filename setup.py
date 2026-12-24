@@ -721,6 +721,7 @@ def _print_model_help(key: str) -> None:
     print("  自動で取れないときは、ブラウザで次のファイルを「ダウンロード」に保存して、もう一度実行してください:")
     for url in setup_code.model_pages(key):
         print(f"    {url}")
+    print("  （文字がそのまま表示されたら、Ctrl+S で元の名前のまま保存します）")
     print(f"  使えている PC の「{spec['folder']}」フォルダを持ってきて「ファイルのある場所」で選ぶ方法もあります。")
 
 
@@ -744,6 +745,8 @@ def run_code(text: str, sources=()) -> str:
         except setup_code.ModelError as e:
             print(f"  失敗: {e}")
             failed[key] = e.reason
+            if e.reason in ("3", "4"):
+                print("  会社の PC では、まず「プロキシ」の欄に アドレス:ポート を入れて、もう一度実行してください。")
             _print_model_help(key)
         except SystemExit:
             failed[key] = setup_code.classify(_pip_output)

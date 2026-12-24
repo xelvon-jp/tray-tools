@@ -62,6 +62,8 @@ def test_classify():
     }
     for digit, text in cases.items():
         assert code.classify(text) == digit, (digit, code.classify(text))
+    assert code.classify("URLError: <urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] "
+                         "EOF occurred in violation of protocol (_ssl.c:1028)>") == "4"
     assert code.classify("HTTPError: HTTP Error 403: Forbidden") == "4"
 
 

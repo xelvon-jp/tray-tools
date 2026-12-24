@@ -9,10 +9,12 @@
 #   ここで同名に当たったら、FOF_NOCONFIRMATION なら上書き、FOF_RENAMEONCOLLISION なら
 #   「〜 のコピー」の名前で複製、どちらも無ければその1件を飛ばして失敗コードを返す。
 # - ドライブ一覧 … "/" と /Volumes 配下。
+import errno
 import os
 import shutil
 import subprocess
 import threading
+import uuid
 
 import filer_core
 
@@ -125,30 +127,151 @@ def _remove(path: str) -> None:
         os.remove(path)
 
 
+# copyfile(3) のフラグ。CLONE は APFS なら複製(一瞬・場所を取らない)、できなければ普通に写す。
+# shutil.copy2 は Finder のタグなどの拡張属性を落とすので使わない。
+_COPYFILE_CLONE = 1 << 24
+_COPYFILE_NOFOLLOW_SRC = 1 << 18
+_libc = None
+
+
+def _copy_file(src: str, dst: str) -> None:
+    """ファイル(かリンク)1つを、日時・権限・Finder のタグごと写す。dst は無いこと。"""
+    global _libc
+    if _libc is None:
+        import ctypes  # noqa: PLC0415
+        _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        _libc.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+        _libc.copyfile.restype = ctypes.c_int
+    import ctypes  # noqa: PLC0415
+    if _libc.copyfile(os.fsencode(src), os.fsencode(dst), None,
+                      _COPYFILE_CLONE | _COPYFILE_NOFOLLOW_SRC) != 0:
+        code = ctypes.get_errno() or ERROR_GENERIC
+        raise OSError(code, os.strerror(code) if code < 1000 else "copyfile", src)
+
+
+def _temp_name(dst: str) -> str:
+    """写している途中の仮の名前(同じフォルダの中)。長い名前でも作れるよう、元の名前は使わない。"""
+    return os.path.join(os.path.dirname(dst), f".affx_{uuid.uuid4().hex}.tmp")
+
+
+def _is_real_dir(path: str) -> bool:
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def _place_file(src: str, dst: str, move: bool) -> None:
+    """ファイル1つを dst へ置く(あれば置き換える)。写し終わるまで元の dst には触らない。"""
+    if move:
+        try:
+            os.rename(src, dst)        # 同じボリュームなら一瞬。dst があれば置き換わる
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+    temp = _temp_name(dst)
+    try:
+        _copy_file(src, temp)
+        os.replace(temp, dst)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+    if move:
+        os.remove(src)
+
+
+def _place_tree(src: str, dst: str, move: bool) -> None:
+    """フォルダを dst へ。dst が既にあれば、Windows と同じく中身を合わせる(dst だけにあるものは残す)。
+    読めないものがあっても残りは続け、最後に最初の失敗を投げる。失敗したものは移動元に残る。"""
+    if move and not os.path.lexists(dst):
+        try:
+            os.rename(src, dst)
+            return
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+    created = not os.path.isdir(dst)
+    if created:
+        os.mkdir(dst)
+    first = None
+    for name in os.listdir(src):
+        a, b = os.path.join(src, name), os.path.join(dst, name)
+        try:
+            if _is_real_dir(a):
+                if os.path.lexists(b) and not os.path.isdir(b):
+                    raise FileExistsError(errno.EEXIST, "同じ名前のファイルがあります", b)
+                _place_tree(a, b, move)
+            else:
+                if _is_real_dir(b):
+                    raise IsADirectoryError(errno.EISDIR, "同じ名前のフォルダがあります", b)
+                _place_file(a, b, move)
+        except OSError as exc:
+            first = first or exc
+    if created:
+        try:
+            _copy_dir_meta(src, dst)
+        except OSError:
+            pass                       # 日時などが写らないだけ
+    if first is not None:
+        raise first
+    if move:
+        os.rmdir(src)
+
+
+def _copy_dir_meta(src: str, dst: str) -> None:
+    """フォルダの日時・権限・タグを写す(中身を入れ終わってから)。"""
+    import ctypes  # noqa: PLC0415
+    # COPYFILE_ACL | STAT | XATTR
+    if _libc is None or _libc.copyfile(os.fsencode(src), os.fsencode(dst), None, 0b111) != 0:
+        shutil.copystat(src, dst)
+    ctypes.set_errno(0)
+
+
+def _same_item(a: str, b: str) -> bool:
+    try:
+        return os.path.samestat(os.lstat(a), os.lstat(b))
+    except OSError:
+        return False
+
+
+def _inside_itself(src: str, dst: str) -> bool:
+    """フォルダを自分の中へ入れようとしているか。"""
+    root = os.path.realpath(src)
+    parent = os.path.realpath(os.path.dirname(dst))
+    return parent == root or parent.startswith(root.rstrip("/") + "/")
+
+
 def _transfer_one(src: str, dst: str, move: bool, flags: int) -> int:
     """1件を複写/移動する。0 が成功。"""
+    os.lstat(src)                      # 元が無ければここで失敗させる(先に送り先へ触らない)
+    src_dir = _is_real_dir(src)
+    if src_dir and _inside_itself(src, dst):
+        return ERROR_GENERIC
     if os.path.lexists(dst):
-        if os.path.samefile(src, dst) if os.path.exists(dst) else False:
-            if move:
+        same = _same_item(src, dst)
+        if move and same:
+            # 大文字小文字だけの改名(a.txt → A.txt)は通す。同じ場所への移動は断る。
+            if os.path.basename(src) == os.path.basename(dst):
                 return ERROR_ALREADY_EXISTS
-            if not flags & FOF_RENAMEONCOLLISION:
-                return ERROR_ALREADY_EXISTS
+            os.rename(src, dst)
+            return 0
         if flags & FOF_RENAMEONCOLLISION:
             dst = os.path.join(os.path.dirname(dst), _copy_name(os.path.dirname(dst),
                                                                 os.path.basename(dst)))
-        elif flags & FOF_NOCONFIRMATION:
-            _remove(dst)
-        else:
+        elif same:
             return ERROR_ALREADY_EXISTS
+        elif not flags & FOF_NOCONFIRMATION:
+            return ERROR_ALREADY_EXISTS
+        elif src_dir != os.path.isdir(dst):
+            return ERROR_ALREADY_EXISTS     # ファイルとフォルダは置き換えない(Windows と同じ)
     parent = os.path.dirname(dst)
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
-    if move:
-        shutil.move(src, dst)
-    elif os.path.isdir(src) and not os.path.islink(src):
-        shutil.copytree(src, dst, symlinks=True)
+    if src_dir:
+        _place_tree(src, dst, move)
     else:
-        shutil.copy2(src, dst, follow_symlinks=False)
+        _place_file(src, dst, move)
     return 0
 
 
@@ -230,10 +353,18 @@ def delete_files(sources, hwnd: int = 0, permanent: bool = False, extra_flags: i
 # ---------------------------------------------------------------
 # ファイル情報の編集(R): 名前・更新日時
 # ---------------------------------------------------------------
+_UF_HIDDEN = 0x8000
+
+
 def set_attributes(path: str, attrs: int) -> None:
-    """Windows の属性(読み込み専用・隠し・システム)は Mac には無いので、
-    読み込み専用だけを書き込み権限で表す。隠し・システムは何もしない。"""
-    mode = os.stat(path).st_mode
+    """読み込み専用は書き込み権限、隠しは Finder の不可視の印で表す。
+    システム・アーカイブに当たるものは Mac に無いので何もしない。"""
+    st = os.stat(path)
+    mode = st.st_mode
+    hidden = bool(attrs & filer_core.ATTR_FLAGS["hidden"])
+    # 「.」で始まる名前は、印が無くても隠しに見える。印は付け外ししない。
+    if hidden != bool(st.st_flags & _UF_HIDDEN) and not os.path.basename(path).startswith("."):
+        os.chflags(path, st.st_flags | _UF_HIDDEN if hidden else st.st_flags & ~_UF_HIDDEN)
     if attrs & filer_core.ATTR_FLAGS["readonly"]:
         os.chmod(path, mode & ~0o222)
     else:
@@ -241,13 +372,10 @@ def set_attributes(path: str, attrs: int) -> None:
 
 
 def current_attributes(path: str) -> int:
-    attrs = 0
     try:
-        if not os.access(path, os.W_OK):
-            attrs |= filer_core.ATTR_FLAGS["readonly"]
+        return filer_core.walk_attrs(os.stat(path), os.path.basename(path))
     except OSError:
-        pass
-    return attrs
+        return 0
 
 
 def apply_file_info(folder: str, plan: dict) -> str:
@@ -272,12 +400,149 @@ def desktop_path() -> str:
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
+_type_names = {}
+
+
 def file_type_name(name: str, is_dir: bool = False) -> str:
-    """種類の名前。Mac では拡張子から作る(Finder の「種類」は引かない)。"""
+    """種類の名前(Finder の「種類」と同じもの)。引けなければ拡張子から作る。"""
     if is_dir:
         return "フォルダ"
-    ext = os.path.splitext(name)[1].lstrip(".")
-    return f"{ext.upper()} ファイル" if ext else "ファイル"
+    ext = os.path.splitext(name)[1].lstrip(".").lower()
+    if not ext:
+        return "ファイル"
+    if ext not in _type_names:
+        text = ""
+        try:
+            kind = _uttype().typeWithFilenameExtension_(ext)
+            text = str(kind.localizedDescription() or "") if kind is not None else ""
+        except Exception:  # noqa: BLE001  種類が出ないだけ
+            pass
+        _type_names[ext] = text or f"{ext.upper()} ファイル"
+    return _type_names[ext]
+
+
+# ---------------------------------------------------------------
+# アプリ(.app)。Windows の exe とレジストリの関連付けに当たるもの
+# ---------------------------------------------------------------
+APP_DIRS = ("/Applications", "/Applications/Utilities", "~/Applications",
+            "/System/Applications", "/System/Applications/Utilities")
+
+
+def is_app(path) -> bool:
+    return str(path).lower().rstrip("/").endswith(".app") and os.path.isdir(path)
+
+
+def app_display_name(path: str) -> str:
+    """アプリの表示名(計算機.app なら「計算機」)。"""
+    name = ""
+    try:
+        from Foundation import NSFileManager  # noqa: PLC0415
+        name = str(NSFileManager.defaultManager().displayNameAtPath_(path) or "")
+    except Exception:  # noqa: BLE001
+        pass
+    name = name or os.path.basename(path.rstrip("/"))
+    return name[:-4] if name.lower().endswith(".app") else name
+
+
+def find_app(name: str):
+    """アプリを名前で探す("vlc" / "vlc.exe" / "VLC.app")。無ければ None。"""
+    stem = os.path.basename((name or "").strip())
+    if stem.lower().endswith((".exe", ".app")):
+        stem = stem[:-4]
+    if not stem:
+        return None
+    for folder in APP_DIRS:
+        path = os.path.join(os.path.expanduser(folder), stem + ".app")
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def list_apps() -> list:
+    """[(表示名, パス), ...]。アプリの置き場の直下にあるもの。同じ名前は先に見つけた方。"""
+    found = {}
+    for folder in APP_DIRS:
+        folder = os.path.expanduser(folder)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.startswith(".") or not is_app(path):
+                continue
+            title = app_display_name(path)
+            found.setdefault(title.casefold(), (title, path))
+    finder = "/System/Library/CoreServices/Finder.app"
+    if os.path.isdir(finder):
+        found.setdefault("finder", ("Finder", finder))
+    return sorted(found.values(), key=lambda item: item[0].casefold())
+
+
+def _uttype():
+    """UTType クラス。pyobjc の追加パッケージを入れずに済むよう、フレームワークから直に取る。"""
+    import objc  # noqa: PLC0415
+    objc.loadBundle("UniformTypeIdentifiers", {},
+                    "/System/Library/Frameworks/UniformTypeIdentifiers.framework")
+    return objc.lookUpClass("UTType")
+
+
+def _content_type(kind: str):
+    UTType = _uttype()
+    if kind == "folder":
+        return UTType.typeWithIdentifier_("public.folder")
+    return UTType.typeWithFilenameExtension_(kind.lower().lstrip("."))
+
+
+def assoc_app(ext: str):
+    """その拡張子を開く既定のアプリ(.app のパス)。無ければ None。"""
+    try:
+        from AppKit import NSWorkspace  # noqa: PLC0415
+        kind = _content_type(ext) if ext else None
+        url = NSWorkspace.sharedWorkspace().URLForApplicationToOpenContentType_(kind) if kind else None
+        return str(url.path()) if url is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def assoc_apps(kind: str, limit: int = 40) -> list:
+    """その拡張子("folder" も可)を開けるアプリのパス。既定のアプリが先頭。"""
+    found = []
+    try:
+        from AppKit import NSWorkspace  # noqa: PLC0415
+        content = _content_type(kind) if kind else None
+        if content is None:
+            return []
+        first = assoc_app(kind)
+        urls = NSWorkspace.sharedWorkspace().URLsForApplicationsToOpenContentType_(content)
+        for path in ([first] if first else []) + [str(u.path()) for u in urls]:
+            if path not in found and os.path.isdir(path):
+                found.append(path)
+    except Exception:  # noqa: BLE001  候補が出ないだけ
+        pass
+    return found[:limit]
+
+
+def open_with(app: str, paths) -> None:
+    """そのアプリで開く。失敗は OSError。"""
+    try:
+        done = subprocess.run(["/usr/bin/open", "-a", app, *map(str, paths)],
+                              capture_output=True, timeout=15)
+    except subprocess.SubprocessError as e:
+        raise OSError(str(e)) from e
+    if done.returncode != 0:
+        raise OSError(done.stderr.decode("utf-8", "replace").strip() or "開けません")
+
+
+XCODE_DEVELOPER = "/Applications/Xcode.app/Contents/Developer"
+
+
+def compare_command(left: str, right: str):
+    """Alt+W の比較(WinMerge の代わりの FileMerge)の (引数, 環境変数)。Xcode が無ければ None。"""
+    tool = os.path.join(XCODE_DEVELOPER, "usr", "bin", "opendiff")
+    if not os.path.isfile(tool):
+        return None
+    return [tool, left, right], dict(os.environ, DEVELOPER_DIR=XCODE_DEVELOPER)
 
 
 def disk_space(root: str):
@@ -350,7 +615,9 @@ def list_drives(label_timeout: float = 1.0) -> list:
 # タスクバー(Windows 専用。Mac では何もしない)
 # ---------------------------------------------------------------
 def assoc_app_name(name: str) -> str:
-    return ""
+    """そのファイルを開く既定のアプリの名前。分からなければ ""。"""
+    app = assoc_app(os.path.splitext(name)[1].lstrip("."))
+    return app_display_name(app) if app else ""
 
 
 def set_taskbar_identity(hwnd: int, app_id: str, command: str, *args, **kwargs) -> None:
@@ -506,10 +773,11 @@ def reveal_folder(folder: str) -> None:
     open_path(folder)
 
 
-def open_terminal_at(folder: str) -> None:
-    """F9 の「作業フォルダでシェルを新しい窓で開く」。Mac では Terminal でそのフォルダを開く。"""
+def open_terminal_at(folder: str, app: str = "Terminal") -> None:
+    """F9 の「作業フォルダでシェルを新しい窓で開く」。Mac では Terminal でそのフォルダを開く。
+    settings の filer.shell にアプリの名前("iTerm" など)を書けば、それで開く。"""
     try:
-        result = subprocess.run(["open", "-a", "Terminal", str(folder)],
+        result = subprocess.run(["open", "-a", app, str(folder)],
                                 capture_output=True, timeout=10)
     except subprocess.SubprocessError as e:
         raise OSError(str(e)) from e

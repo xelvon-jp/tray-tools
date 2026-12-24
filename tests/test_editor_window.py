@@ -116,7 +116,8 @@ def test_open_sjis_crlf_and_save_roundtrip():
         try:
             assert window.text() == "1行目\n日本語です\n"
             assert window._enc_label.text().startswith("SJIS / CRLF")
-            assert window.windowTitle() == "a.txt - EDDy 1.0"
+            from editor.window import EDDY_VERSION
+            assert window.windowTitle() == f"a.txt - EDDy {EDDY_VERSION}"
             assert window.save()  # 触らずに上書き保存 → バイト列は不変
             assert Path(path).read_bytes() == data
         finally:
@@ -388,12 +389,13 @@ def test_window_title_shows_app_name_eddy():
     後ろに付く。"""
     from editor.window import APP_NAME, EDDY_VERSION
     assert APP_NAME == "EDDy"
-    assert EDDY_VERSION == "1.0"
+    import re
+    assert re.fullmatch(r"\d+\.\d+", EDDY_VERSION), EDDY_VERSION
     window = make_window()
     try:
-        assert window.windowTitle() == "無題 - EDDy 1.0"
+        assert window.windowTitle() == f"無題 - EDDy {EDDY_VERSION}"
         type_text(window, "x")
-        assert window.windowTitle() == "無題 * - EDDy 1.0"
+        assert window.windowTitle() == f"無題 * - EDDy {EDDY_VERSION}"
     finally:
         discard_close(window)
     # 付随する窓(grep のダイアログ)も EDDy を名乗る。

@@ -27,7 +27,8 @@
 import os
 import re
 import shutil
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import filer_core as core
@@ -79,7 +80,45 @@ SEPARATOR = MenuLine(separator=True)
 
 _ITEM_RE = re.compile(r'^"([^"]*)"\s*(.*)$')
 _TOOL_RE = re.compile(r"^\{tool:([^{}]+)\}$", re.I)
-_UNQUOTED_EXE_RE = re.compile(r"^([^\"$]+?\.(?:exe|com|bat|cmd))(?=\s|$)", re.I)
+IS_MAC = sys.platform == "darwin"
+_UNQUOTED_EXE_RE = re.compile(
+    r"^([^\"$]+?\.(?:exe|com|bat|cmd" + ("|app" if IS_MAC else "") + r"))(?=\s|$)", re.I)
+
+# 共有のメニュー(filer_menus/*.txt)は Windows の書き方なので、Mac では同じ働きのものに読み替える。
+# (コマンドの頭(小文字), 置き換えるコマンドの頭, 表示名)。ファイルそのものは変えない。
+_MAC_COMMANDS = (
+    ("explorer.exe /select,", "/usr/bin/open -R", "Finder で表示"),
+    ("explorer.exe", "/usr/bin/open", "Finder で開く"),
+    ("notepad.exe", "/usr/bin/open -e", "テキストエディット"),
+    ("mspaint.exe", "/usr/bin/open -a Preview", "プレビュー"),
+    ("&shell", "&SHELL", "ターミナル"),
+)
+
+
+def for_this_os(items):
+    """読んだメニューの並びを、この OS で動く形にする(Windows ではそのまま返す)。"""
+    if not IS_MAC or not items:
+        return items
+    result = []
+    for line in items:
+        low = (line.command or "").lower()
+        for head, command, label in _MAC_COMMANDS:
+            if low == head or low.startswith(head + " "):
+                line = replace(line, label=label, command=command + line.command[len(head):])
+                break
+        result.append(line)
+    return result
+
+
+def os_argv(argv: list) -> list:
+    """起こす引数の並び。Mac のアプリ(.app)はフォルダなので、open に頼んで起こす。"""
+    if IS_MAC and argv and argv[0].lower().rstrip("/").endswith(".app"):
+        return ["/usr/bin/open", "-a", *argv]
+    return argv
+
+
+def _is_app(path) -> bool:
+    return IS_MAC and str(path).lower().rstrip("/").endswith(".app") and os.path.isdir(path)
 
 
 # ---------------------------------------------------------------
@@ -198,7 +237,7 @@ def find_menus(kind: str, shared_dir=None, local_dir=None):
         items = read_menu_file(local_dir / f"{name}.txt")
         if items is not None:
             local = (local or []) + items
-    return shared, local
+    return for_this_os(shared), for_this_os(local)
 
 
 # ---------------------------------------------------------------
@@ -241,7 +280,11 @@ def split_command(text: str) -> list:
 # ツールと exe の探し方
 # ---------------------------------------------------------------
 def registry_app_path(exe_name: str):
-    """App Paths に登録された exe のパス(HKLM → HKCU)。無ければ None。"""
+    """App Paths に登録された exe のパス(HKLM → HKCU)。無ければ None。
+    Mac では同じ名前のアプリ(vlc → VLC.app)を探す。"""
+    if IS_MAC:
+        import filer_shell_mac
+        return filer_shell_mac.find_app(exe_name)
     try:
         import winreg
     except ImportError:
@@ -281,13 +324,13 @@ class Resolver:
         if not text:
             return None
         if os.path.isabs(text) or "\\" in text or "/" in text:
-            return text if self.exists(text) else None
+            return text if self.exists(text) or _is_app(text) else None
         name = text if os.path.splitext(text)[1] else text + ".exe"
         try:
             found = self.app_path(name) if self.app_path else None
         except OSError:
             found = None
-        if found and self.exists(found):
+        if found and (self.exists(found) or _is_app(found)):
             return found
         try:
             found = self.which(text) if self.which else None
@@ -419,7 +462,7 @@ COMMON_KIND = "common"      # 種類の一覧には出さない(全種類に付�
 
 def common_items(shared_dir=None) -> list:
     """共通メニュー(全種類に出す GitHub 側の定義)。無ければ空。"""
-    return read_menu_file(Path(shared_dir or MENU_DIR) / COMMON_FILE) or []
+    return for_this_os(read_menu_file(Path(shared_dir or MENU_DIR) / COMMON_FILE) or [])
 
 
 def _quote_join(paths) -> str:
@@ -471,7 +514,7 @@ def build_external(line: MenuLine, ctx: dict, resolver: Resolver):
     if found is None:
         return None
     argv, cwd, rest = found
-    return argv + expand_args(rest, ctx), cwd or ctx.get("cwd") or ctx.get("P") or None
+    return os_argv(argv + expand_args(rest, ctx)), cwd or ctx.get("cwd") or ctx.get("P") or None
 
 
 def strip_quotes(text: str) -> str:
@@ -919,6 +962,9 @@ def open_with_candidates(kind: str, registry=None, exists=os.path.isfile,
     HKCR\\.ext の既定の ProgId・OpenWithProgids・OpenWithList。ProgId は
     HKCR\\<ProgId>\\shell\\open\\command、exe 名は HKCR\\Applications\\<exe>\\shell\\open\\command
     (無ければ App Paths)。フォルダ: HKCR\\Directory\\shell\\*\\command と Folder\\shell\\*\\command。"""
+    if IS_MAC and registry is None:
+        import filer_shell_mac
+        return filer_shell_mac.assoc_apps(kind, limit)
     registry = registry or Registry()
     found = []
     seen = set()
@@ -978,7 +1024,11 @@ def open_with_candidates(kind: str, registry=None, exists=os.path.isfile,
 
 
 def file_description(path: str) -> str:
-    """exe のバージョン情報の FileDescription(無ければ "")。ctypes の version.dll だけで読む。"""
+    """exe のバージョン情報の FileDescription(無ければ "")。ctypes の version.dll だけで読む。
+    Mac ではアプリの表示名。"""
+    if IS_MAC:
+        import filer_shell_mac
+        return filer_shell_mac.app_display_name(path) if _is_app(path) else ""
     try:
         import ctypes
         from ctypes import wintypes

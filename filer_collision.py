@@ -8,6 +8,8 @@ N 複写しない / R 改名して複写 / Shift+Enter で以後同一設定)と
 - 計画(plan_transfer)は Qt を使わない。窓は ask に渡された関数(テストでは差し替える)。
 - フォルダ同士の同名は、中身の統合になる(シェルがファイルごとに確認する)ので、ここでは
   聞かない。ただし左右が同じフォルダのコピーで、フォルダ自身と同名になるときは聞く。
+  Mac には任せられるシェルの確認が無いので、merge_folders=True で中のファイルまで見て、
+  同名のファイルを1つずつ同じ窓で聞く(片方にしか無いものは残る・足される)。
 """
 import os
 import time
@@ -85,6 +87,7 @@ class Collision:
     time_note: str = ""
     index: int = 0
     total: int = 0
+    where: str = ""       # フォルダの統合のとき、送る項目から見た置き場所("資料/")
 
     @property
     def can_overwrite(self) -> bool:
@@ -133,37 +136,100 @@ class Plan:
     overwrite: bool = False                       # named に上書きが含まれる(確認を出さない)
     skipped: int = 0
     cancelled: bool = False
+    merged: list = field(default_factory=list)    # 中身を合わせたフォルダ(元。親が先)
+    focus: str = ""                                # 転送後にカーソルを合わせる名前
 
 
-def plan_transfer(paths, dest_dir: str, ask, tolerance: float = core.DEFAULT_TIME_TOLERANCE) -> Plan:
+def _real_dir(path: str) -> bool:
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def _inside(path: str, folder: str) -> bool:
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+FINDER_VIEW = ".DS_Store"      # Finder の表示の控え。同名でも聞かない
+
+
+def _expand_folders(paths, dest_dir: str, merged: list):
+    """(元, 先, 置き場所) の並び。両方にあるフォルダは中へ下りる(merge_folders 用)。"""
+    items = []
+
+    def visit(src, dest, where):
+        if (_real_dir(src) and os.path.isdir(dest) and not _same_item(src, dest)
+                and not _inside(dest, src)):
+            names = sorted(os.listdir(src), key=core.fold_name)
+            merged.append(src)
+            for name in names:
+                visit(os.path.join(src, name), os.path.join(dest, name),
+                      f"{where}{os.path.basename(src)}/")
+            return
+        items.append((src, dest, where))
+
+    for src in paths:
+        visit(src, os.path.join(dest_dir, os.path.basename(src.rstrip("\\/"))), "")
+    return items
+
+
+def remove_emptied(folders) -> None:
+    """移動で中身を合わせ終えた元フォルダを、空になっていれば消す(残りがあれば触らない)。"""
+    for folder in reversed(folders):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
+def plan_transfer(paths, dest_dir: str, ask, tolerance: float = core.DEFAULT_TIME_TOLERANCE,
+                  merge_folders: bool = False, move: bool = False) -> Plan:
     """paths を dest_dir へ送る計画。同名があれば ask(Collision, suggestion) を呼んで決める。
 
     ask は (記号, 新しい名前 or None, 残りも同じにするか) か、取り消しなら None を返す。"""
     plan = Plan()
-    total = sum(1 for p in paths if os.path.lexists(
-        os.path.join(dest_dir, os.path.basename(p.rstrip("\\/")))))
+    if merge_folders:
+        items = _expand_folders(paths, dest_dir, plan.merged)
+        if plan.merged:
+            plan.focus = os.path.basename(paths[0].rstrip("\\/"))
+    else:
+        items = [(p, os.path.join(dest_dir, os.path.basename(p.rstrip("\\/"))), "")
+                 for p in paths]
+    total = sum(1 for src, dest, _w in items
+                if os.path.lexists(dest) and not (_w and os.path.basename(src) == FINDER_VIEW))
     sticky = None
     index = 0
-    for src in paths:
+    for src, dest, where in items:
         name = os.path.basename(src.rstrip("\\/"))
-        dest = os.path.join(dest_dir, name)
+        folder = os.path.dirname(dest) if where else dest_dir
         if not os.path.lexists(dest):
-            plan.plain.append(src)
+            if where:
+                plan.named.append((src, dest))
+            else:
+                plan.plain.append(src)
+            continue
+        if where and name == FINDER_VIEW:
+            if move:
+                plan.named.append((src, dest))
+                plan.overwrite = True
             continue
         is_dir = os.path.isdir(src)
-        if is_dir and not _same_item(src, dest):
+        # ファイルとフォルダ(リンクも)の取り違えは置き換えられないので、別名か見送りだけ
+        mismatch = merge_folders and _real_dir(src) != os.path.isdir(dest)
+        if is_dir and not mismatch and not _same_item(src, dest):
             plan.plain.append(src)     # フォルダ同士の統合はシェルの確認に任せる
             continue
         index += 1
         info = describe(src, dest, is_dir, tolerance)
-        info.index, info.total = index, total
+        info.index, info.total, info.where = index, total, where
+        if mismatch:
+            info.same = True
         action, newname = sticky, None
         if action == FORCE and info.same:
             action = UNDERSCORE
         elif action == NEWER:
             action = FORCE if info.can_newer else SKIP
         if action is None:
-            suggestion = free_name(dest_dir, name,
+            suggestion = free_name(folder, name,
                                    lambda n: core.cp_name(n) if not is_dir else n + "_cp")
             answer = ask(info, suggestion)
             if answer is None:
@@ -180,10 +246,10 @@ def plan_transfer(paths, dest_dir: str, ask, tolerance: float = core.DEFAULT_TIM
             plan.named.append((src, dest))
             plan.overwrite = True
         elif action == UNDERSCORE:
-            leaf = free_name(dest_dir, name, lambda n: underscore_name(n, is_dir))
-            plan.named.append((src, os.path.join(dest_dir, leaf)))
+            leaf = free_name(folder, name, lambda n: underscore_name(n, is_dir))
+            plan.named.append((src, os.path.join(folder, leaf)))
         elif action == RENAME and newname:
-            plan.named.append((src, os.path.join(dest_dir, newname)))
+            plan.named.append((src, os.path.join(folder, newname)))
         else:
             plan.skipped += 1
     return plan
@@ -202,7 +268,7 @@ class CollisionDialog(QDialog):
         self.apply_all = False
 
         root = QVBoxLayout(self)
-        head = info.name + (f"　（{info.index}/{info.total}）" if info.total > 1 else "")
+        head = info.where + info.name + (f"　（{info.index}/{info.total}）" if info.total > 1 else "")
         self.head_label = QLabel(head)
         self.head_label.setObjectName("collisionName")
         root.addWidget(self.head_label)

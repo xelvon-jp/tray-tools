@@ -26,14 +26,16 @@ def test_is_url():
 
 def test_jump_url_opens_browser():
     opened = []
-    with mock.patch.object(os, "startfile", opened.append, create=True):
+    # Mac は os.startfile を使わないので、口ごと差し替える(本物のブラウザを開かない)
+    where = (launcher, "_startfile") if sys.platform == "darwin" else (os, "startfile")
+    with mock.patch.object(*where, opened.append, create=True):
         assert launcher.jump("https://example.com/", target=launcher.TARGET_AFXW)
     assert opened == ["https://example.com/"]
 
 
 def test_tab_text_url_is_none():
     assert launcher.tab_text("x", (launcher.KIND_JUMP, "https://example.com/")) is None
-    assert launcher.tab_text("x", (launcher.KIND_JUMP, r"C:\a")) == "C:\\a\\"
+    assert launcher.tab_text("x", (launcher.KIND_JUMP, r"C:\a")) == "C:\\a" + ("/" if sys.platform == "darwin" else "\\")
 
 
 SAMPLE = {

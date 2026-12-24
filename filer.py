@@ -46,6 +46,7 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QCursor,
     QDesktopServices,
     QDrag,
     QFont,
@@ -637,7 +638,7 @@ class RowDelegate(QStyledItemDelegate):
             # パスを含む名前(フラット表示・検索結果)は真ん中を省く。末尾のファイル名が
             # 切れて見えなくなるのを避けるため(通常の名前は従来どおり右を省く)。
             elide = (Qt.ElideMiddle
-                     if index.column() == COL_NAME and "\\" in text
+                     if index.column() == COL_NAME and os.sep in text
                      else Qt.ElideRight)
             text = fm.elidedText(text, elide, max(text_rect.width(), 0))
             painter.drawText(text_rect, align, text)
@@ -870,23 +871,26 @@ class _MacCtrlFoldFilter(QObject):
     あれば実行、無ければ読み替えた押下として改めて届ける(Cmd はこれまで通り Ctrl)。"""
 
     _MODIFIER_KEYS = (Qt.Key_Meta, Qt.Key_Control, Qt.Key_Shift, Qt.Key_Alt)
+    # Windows 配列の Ins キーは、Mac では Help キーとして届く。
+    _KEYS = {Qt.Key_Help: Qt.Key_Insert}
 
     def eventFilter(self, obj, event):
         if event.type() != QEvent.KeyPress or not isinstance(obj, QWidget):
             return False
         mods = event.modifiers()
-        if (not (mods & Qt.MetaModifier) or (mods & Qt.ControlModifier)
-                or event.key() in self._MODIFIER_KEYS):
+        key = self._KEYS.get(event.key(), event.key())
+        fold = bool(mods & Qt.MetaModifier) and not mods & Qt.ControlModifier
+        if event.key() in self._MODIFIER_KEYS or not (fold or key != event.key()):
             return False
-        folded = (mods & ~Qt.MetaModifier) | Qt.ControlModifier
-        sequence = QKeySequence(int(event.key()) | int(folded.value))
+        folded = (mods & ~Qt.MetaModifier) | Qt.ControlModifier if fold else mods
+        sequence = QKeySequence(int(key) | int(folded.value))
         window = obj.window()
         if window is not None:
             for action in window.findChildren(QAction):
                 if action.isEnabled() and sequence in [action.shortcut(), *action.shortcuts()]:
                     action.trigger()
                     return True
-        QApplication.sendEvent(obj, QKeyEvent(event.type(), event.key(), folded, event.text()))
+        QApplication.sendEvent(obj, QKeyEvent(event.type(), key, folded, event.text()))
         return True
 
 
@@ -3117,6 +3121,21 @@ class _ChooserMenu(QMenu):
 
     deletable = False
     delete_action = None
+    _opened_at = None       # Mac: 開いたときのマウスの位置
+
+    def showEvent(self, event):  # noqa: N802 (Qt の上書き)
+        self._opened_at = QCursor.pos()
+        super().showEvent(event)
+
+    def mouseMoveEvent(self, event):  # noqa: N802 (Qt の上書き)
+        # Mac では、メニューの外にあるマウスの知らせだけで選択が外れ、開いてすぐの Enter が
+        # 効かなくなる。外の動きと、開いてから動いていないマウスは無視する。
+        if sys.platform == "darwin" and (
+                not self.rect().contains(event.position().toPoint())
+                or event.globalPosition().toPoint() == self._opened_at):
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):  # noqa: N802 (Qt の上書き)
         if self.deletable and event.key() == Qt.Key_Delete:
@@ -3266,6 +3285,8 @@ class FilerWindow(QWidget):
         self.disabled_keys = core.disabled_codes(section.get("keys"))
         self.editor = section.get("editor") or DEFAULT_EDITOR
         self.shell = section.get("shell") or DEFAULT_SHELL
+        if sys.platform == "darwin" and self.editor.lower() == "notepad.exe":
+            self.editor = DEFAULT_EDITOR    # settings.json のひな形は Windows の値なので読み替える
         # Enter でビュアに回す拡張子(あふｗの拡張子判別実行)。開いているビュアの窓。
         self.viewer_extensions = core.normalize_viewer_extensions(
             section.get("viewer_extensions"))
@@ -4530,6 +4551,11 @@ class FilerWindow(QWidget):
             return
         if entry.is_parent:
             self.cmd_parent()
+        elif (sys.platform == "darwin" and entry.is_dir and pane.archive is None
+              and filer_shell.is_app(os.path.join(pane.path, entry.name))):
+            # Mac のアプリ(.app)は中身がフォルダ。Windows の exe と同じ1つのものとして開く。
+            # 中を見たいときは F7 の「パッケージの中を開く」。
+            self._open_file(entry)
         elif entry.is_dir:
             pane.load(os.path.join(pane.path, entry.name))
         elif pane.archive is None and filer_archive.is_archive_name(entry.name):
@@ -4730,7 +4756,7 @@ class FilerWindow(QWidget):
         if command:
             import filer_extmenu  # コマンドの分け方はツールと同じものを使う
 
-            argv = filer_extmenu.split_command(command) + [path]
+            argv = filer_extmenu.os_argv(filer_extmenu.split_command(command) + [path])
             try:
                 subprocess.Popen(argv, close_fds=True)
                 self.log(f"開く: {path}（{command}）")
@@ -4994,7 +5020,7 @@ class FilerWindow(QWidget):
         opened = 0
         for path in paths:
             try:
-                subprocess.Popen([self.editor, path], close_fds=True)
+                subprocess.Popen(filer_extmenu.os_argv([self.editor, path]), close_fds=True)
                 opened += 1
             except OSError as e:
                 self.log(f"エディタを起動できません: {self.editor}  ({e})")
@@ -5061,10 +5087,32 @@ class FilerWindow(QWidget):
             ("情報を見る", lambda: filer_shell.show_info(paths)),
             ("クイックルック", lambda: filer_shell.quick_look(paths)),
         ]
+        if len(paths) == 1 and filer_shell.is_app(paths[0]):
+            actions.append(("パッケージの中を開く", lambda: self.active.load(paths[0])))
         for label, fn in actions:
             menu.addAction(label).triggered.connect(
                 lambda _checked=False, fn=fn, label=label: self._mac_run(label, fn))
+            if label == "開く":
+                self._mac_open_with_menu(menu, paths)
+        menu.setActiveAction(menu.actions()[0])     # すぐ ↑↓ Enter で選べるように
         menu.popup(view.viewport().mapToGlobal(local))
+
+    def _mac_open_with_menu(self, menu, paths) -> None:
+        """F7 の「このアプリケーションで開く」。どの対象も開けるアプリだけを並べる。"""
+        kinds = {"folder" if os.path.isdir(p) else os.path.splitext(p)[1].lstrip(".").lower()
+                 for p in paths}
+        apps = None
+        for kind in sorted(kinds):
+            found = filer_shell.assoc_apps(kind)
+            apps = found if apps is None else [a for a in apps if a in found]
+        if not apps:
+            return
+        sub = menu.addMenu("このアプリケーションで開く")
+        for app in apps[:20]:
+            name = filer_shell.app_display_name(app)
+            sub.addAction(name).triggered.connect(
+                lambda _checked=False, app=app, name=name: self._mac_run(
+                    name, lambda: filer_shell.open_with(app, paths)))
 
     def _mac_run(self, label: str, fn) -> None:
         try:
@@ -5170,7 +5218,9 @@ class FilerWindow(QWidget):
             return
         if sys.platform == "darwin":
             try:
-                filer_shell.open_terminal_at(folder)
+                # filer.shell は Windows の既定(powershell.exe)のままなら Terminal
+                app = "Terminal" if self.shell.lower().endswith(".exe") else self.shell
+                filer_shell.open_terminal_at(folder, app)
                 self.log(f"Terminal: {folder}")
             except OSError as e:
                 self.log(f"Terminal を起動できません  ({e})")
@@ -5224,7 +5274,8 @@ class FilerWindow(QWidget):
                 "cwd": pane.real_dir()}
 
     # ランチャ登録の対象にする拡張子(実行ファイル系)。
-    _LAUNCHER_REGISTRABLE_EXTS = {".exe", ".bat", ".cmd", ".com", ".lnk"}
+    _LAUNCHER_REGISTRABLE_EXTS = ({".app", ".command", ".sh"} if sys.platform == "darwin"
+                                  else {".exe", ".bat", ".cmd", ".com", ".lnk"})
 
     def _launcher_registerable(self, path: str) -> bool:
         """そのパスが「ランチャ登録する」の対象か(実行ファイル系で未登録)。"""
@@ -5238,7 +5289,9 @@ class FilerWindow(QWidget):
 
     def _launcher_register_path(self, pane, entry):
         """Ctrl+Enter の対象行から、ランチャ登録できるパスを返す。無ければ None。"""
-        if entry is None or entry.is_dir or getattr(entry, "is_parent", False):
+        if entry is None or getattr(entry, "is_parent", False):
+            return None
+        if entry.is_dir and not (sys.platform == "darwin" and entry.name.lower().endswith(".app")):
             return None
         if pane.archive is not None:
             return None  # 書庫の中のパスは実在のファイルではない
@@ -6633,6 +6686,9 @@ class FilerWindow(QWidget):
             for label, value in (
                     ("あっふ左窓で開く", ("open_dest", "left")),
                     ("あっふ右窓で開く", ("open_dest", "right")),
+                    ("Finder で開く", ("open_dest", "explorer_new"))) if sys.platform == "darwin" else (
+                    ("あっふ左窓で開く", ("open_dest", "left")),
+                    ("あっふ右窓で開く", ("open_dest", "right")),
                     ("Explorer（直前アクティブ）", ("open_dest", "explorer")),
                     ("Explorer（直前アクティブに新規タブ）", ("open_dest", "explorer_tab")),
                     ("Explorer（新規窓）", ("open_dest", "explorer_new"))):
@@ -7435,8 +7491,9 @@ class FilerWindow(QWidget):
             tolerance = core.DEFAULT_TIME_TOLERANCE
         plan = filer_collision.plan_transfer(
             paths, dst.path,
-            lambda info, suggestion: self.ask_collision(info, suggestion, dst.path),
-            tolerance)
+            lambda info, suggestion: self.ask_collision(
+                info, suggestion, os.path.dirname(info.dest) if info.where else dst.path),
+            tolerance, merge_folders=sys.platform == "darwin", move=move)
         if plan.cancelled:
             self.log(f"{label}: 取り消しました")
             return
@@ -7445,13 +7502,27 @@ class FilerWindow(QWidget):
         if plan.plain:
             self._enqueue_transfer(move, plan.plain, src, dst)
         if plan.named:
-            self._enqueue_named_transfer(move, plan.named, dst, overwrite=plan.overwrite)
+            self._enqueue_named_transfer(move, plan.named, dst, overwrite=plan.overwrite,
+                                         plan=plan if plan.merged else None)
+        elif move and plan.merged:
+            filer_collision.remove_emptied(plan.merged)     # 中が空のフォルダ同士だった
+            src.reload()
 
     def ask_collision(self, info, suggestion, dest_dir):
         """同名の確認窓。(記号, 新しい名前, 残りも同じか) か、取り消しなら None。
         (テストではここを差し替える)"""
         dialog = filer_collision.CollisionDialog(self, info, suggestion, dest_dir)
-        if dialog.exec() != QDialog.Accepted:
+        # Mac では、日本語入力がオンだと ↑↓ や F / N の1字が変換中の字に取られる。
+        # この窓の間だけ英数にし、閉じたら戻す(ピッカーと同じ)。
+        mac = sys.platform == "darwin"
+        if mac:
+            filer_shell.ime_off()
+        try:
+            accepted = dialog.exec() == QDialog.Accepted
+        finally:
+            if mac:
+                filer_shell.ime_restore()
+        if not accepted:
             return None
         return dialog.action, dialog.newname, dialog.apply_all
 
@@ -7529,7 +7600,8 @@ class FilerWindow(QWidget):
         waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
         self.log(f"キューに追加: {op['label']} {len(paths)}件 → {dst.path}{waiting}")
 
-    def _enqueue_named_transfer(self, move, pairs, dst_pane, overwrite=False) -> None:
+    def _enqueue_named_transfer(self, move, pairs, dst_pane, overwrite=False,
+                                plan=None) -> None:
         """同名の確認で決めた (元パス, 先フルパス) の組を、複写か移動でキューへ。
         overwrite のときは Windows の上書き確認を出さない(確認窓で決めたため)。"""
         label = "移動" if move else "複写"
@@ -7538,6 +7610,9 @@ class FilerWindow(QWidget):
               "dest": os.path.dirname(pairs[0][1]), "dst_pane": dst_pane,
               "from_stash": False, "overwrite": overwrite,
               "focus": os.path.basename(pairs[0][1])}
+        if plan is not None:        # Mac のフォルダの統合: 行き先は中のファイルでなく元の窓で見る
+            op.update(dest=dst_pane.path, focus=plan.focus,
+                      emptied=plan.merged if move else [])
         self._op_queue.append(op)
         self._pump_op_queue()
         waiting = f"（待ち {len(self._op_queue)}件）" if self._op_queue else ""
@@ -7579,6 +7654,7 @@ class FilerWindow(QWidget):
                         [s for s, _ in op["pairs"]],
                         [d for _, d in op["pairs"]], hwnd,
                         flags | (filer_shell.FOF_NOCONFIRMATION if op.get("overwrite") else 0))
+                    filer_collision.remove_emptied(op.get("emptied") or [])
                 else:
                     result = func(op["paths"], op["dest"], hwnd, flags)
             except Exception:  # noqa: BLE001  結果として戻し、窓は落とさない
@@ -9432,6 +9508,11 @@ class FilerWindow(QWidget):
             self.log(f"比較: {core.WINMERGE_HINT}")
             return
         exe = core.find_winmerge(self.winmerge_setting, registry=core.registry_winmerge_paths)
+        if exe is None and sys.platform == "darwin" and filer_shell.compare_command("", ""):
+            exe = "opendiff"        # Xcode の FileMerge
+        if exe is None and sys.platform == "darwin":
+            self.log("比較: FileMerge（Xcode）が見つかりません。テキストは Alt+D で比べられます")
+            return
         if exe is None:
             self.log("比較: WinMerge が見つかりません（filer.winmerge で指定できます）")
             return
@@ -9461,9 +9542,13 @@ class FilerWindow(QWidget):
     def launch_winmerge(self, exe, displays, paths) -> None:
         """WinMerge を起こす。引数はリストで渡す(空白を含むパスで壊れない)。左右の表示名
         (/dl /dr)はファイラ上のパス(書庫の中なら書庫の中のパス)。"""
-        argv = [exe, "/dl", displays[0], "/dr", displays[1], paths[0], paths[1]]
+        argv, env = [exe, "/dl", displays[0], "/dr", displays[1], paths[0], paths[1]], None
+        if exe == "opendiff":
+            argv, env = filer_shell.compare_command(paths[0], paths[1])
+        elif sys.platform == "darwin":
+            argv = [exe, paths[0], paths[1]]        # /dl などは WinMerge だけの引数
         try:
-            subprocess.Popen(argv, close_fds=True)
+            subprocess.Popen(argv, close_fds=True, env=env)
             self.log(f"比較: {displays[0]} ⇔ {displays[1]}")
         except OSError as e:
             self.log(f"比較: WinMerge を起動できません（{e}）")

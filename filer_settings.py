@@ -16,6 +16,7 @@
 # AddToolDialog は「ツールを追加」の小ダイアログ(Ctrl+Enter のメニュー末尾と、
 # 「拡張子とツール」タブの 追加/変更 から開く)。
 import os
+import sys
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QBrush, QColor
@@ -858,8 +859,11 @@ class AddToolDialog(QDialog):
 
     # --- 入力の口(テストではここを差し替える) ---
     def pick_exe(self):
-        path, _ = QFileDialog.getOpenFileName(self, "実行するもの", self.folder,
-                                              "プログラム (*.exe *.bat *.cmd *.com);;すべて (*.*)")
+        mac = sys.platform == "darwin"      # アプリ(.app)は Mac の選択窓でそのまま選べる
+        path, _ = QFileDialog.getOpenFileName(
+            self, "実行するもの", "/Applications" if mac else self.folder,
+            "アプリ (*.app);;すべて (*)" if mac
+            else "プログラム (*.exe *.bat *.cmd *.com);;すべて (*.*)")
         return path or None
 
     def pick_folder(self):

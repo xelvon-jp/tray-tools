@@ -26,6 +26,7 @@
 #   - Ctrl+K で、入力中の文字列を履歴から消す
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -207,12 +208,31 @@ def build_command(entry: Entry):
     return ("exec", (command, workdir))
 
 
+def _mac_argv(command: str) -> list:
+    """Mac でコマンドラインを起こす引数の並び。アプリ(.app)と、実行できないただの
+    ファイルは open に頼む。引数がファイルなら渡し、そうでなければアプリへの引数にする。"""
+    argv = [os.path.expanduser(a) for a in shlex.split(command)]
+    if not argv:
+        raise ValueError("コマンドが空です")
+    head, rest = argv[0], argv[1:]
+    if head.lower().rstrip("/").endswith(".app"):
+        if rest and not all(os.path.exists(a) for a in rest):
+            return ["/usr/bin/open", "-a", head, "--args", *rest]
+        return ["/usr/bin/open", "-a", head, *rest]
+    if os.path.isfile(head) and not os.access(head, os.X_OK):
+        return ["/usr/bin/open", head]
+    return argv
+
+
 def run_exec(command: str, workdir=None) -> bool:
     """file 種別のコマンドラインを起こす。成否を返す(例外は外へ出さない)。"""
     try:
-        subprocess.Popen(command, cwd=workdir)
+        if sys.platform == "darwin":
+            subprocess.Popen(_mac_argv(command), cwd=workdir, close_fds=True)
+        else:
+            subprocess.Popen(command, cwd=workdir)
         return True
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print(f"[tray-tools] コマンドを実行できません ({command}): {e}", file=sys.stderr)
         return False
 

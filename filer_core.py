@@ -13,12 +13,28 @@ import hashlib
 import os
 import re
 import stat
+import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 
 # 写真の判定(拡張子だけ)。photometa.xmp は Qt に依存せず、読み込み時に設定ファイルの
 # 場所を決めたりもしない(config / writer と違う)ので、ここで読んでよい。
 from photometa.xmp import is_photo
+
+
+IS_MAC = sys.platform == "darwin"
+
+
+def nfc(text: str) -> str:
+    """Mac だけ: 濁点が分かれた名前(NFD。「か」+「゛」)を、打った字と同じ1文字の形(NFC)にする。
+    比べる・並べるときだけ使い、ファイルの実際の名前は変えない。Windows ではそのまま返す。"""
+    return unicodedata.normalize("NFC", text) if IS_MAC and not text.isascii() else text
+
+
+def fold_name(text: str) -> str:
+    """名前を大文字小文字の区別なく比べるための形。Windows では casefold() そのもの。"""
+    return nfc(text).casefold()
 
 # ---------------------------------------------------------------
 # キー割り当て
@@ -361,9 +377,9 @@ def natural_key(text: str) -> tuple:
 
 def sort_key(entry: "Entry", kind: str, ignore_case: bool = True):
     """1つの項目の並べ替えキー。同点は名前で決める(並びが実行ごとに揺れないように)。"""
-    name = entry.name.casefold() if ignore_case else entry.name
+    name = fold_name(entry.name) if ignore_case else entry.name
     if kind == "ext":
-        return (split_name(entry)[1].casefold() if ignore_case else split_name(entry)[1], name)
+        return (fold_name(split_name(entry)[1]) if ignore_case else split_name(entry)[1], name)
     if kind == "size":
         return (entry.size, name)
     if kind == "time":
@@ -411,8 +427,10 @@ def list_entries(path: str) -> list:
         for entry in it:
             try:
                 st = entry.stat(follow_symlinks=False)
-                attrs = getattr(st, "st_file_attributes", 0)
-                is_dir = bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY) if attrs else entry.is_dir()
+                attrs = (walk_attrs(st, entry.name) if IS_MAC
+                         else getattr(st, "st_file_attributes", 0))
+                is_dir = (entry.is_dir() if IS_MAC or not attrs   # Mac はリンク先がフォルダでも入れる
+                          else bool(attrs & stat.FILE_ATTRIBUTE_DIRECTORY))
                 found.append(Entry(entry.name, is_dir,
                                    0 if is_dir else st.st_size, st.st_mtime, attrs))
             except OSError:
@@ -561,7 +579,7 @@ def parse_mask(text: str) -> list:
             return []
         if "*" not in word and "?" not in word:
             word = f"*{word}*"
-        patterns.append(word.casefold())
+        patterns.append(fold_name(word))
     return patterns
 
 
@@ -572,7 +590,7 @@ def is_default_mask(text: str) -> bool:
 def mask_matches(name: str, patterns: list) -> bool:
     if not patterns:
         return True
-    folded = name.casefold()
+    folded = fold_name(name)
     return any(fnmatch.fnmatchcase(folded, p) for p in patterns)
 
 
@@ -588,7 +606,7 @@ def filter_entries(entries, patterns: list) -> list:
 # ---------------------------------------------------------------
 def parse_live_filter(text: str) -> list:
     """絞り込みの語。空白区切りで、すべてを含むものを残す(AND)。大文字小文字は無視。"""
-    return [word.casefold() for word in (text or "").split() if word]
+    return [fold_name(word) for word in (text or "").split() if word]
 
 
 def live_filter_entries(entries, words: list) -> list:
@@ -602,7 +620,7 @@ def live_filter_entries(entries, words: list) -> list:
         if e.is_dir:
             found.append(e)
             continue
-        name = e.name.casefold()
+        name = fold_name(e.name)
         if all(word in name for word in words):
             found.append(e)
     return found
@@ -638,7 +656,7 @@ def collect_flat(root: str, show_hidden: bool = True, show_system: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = walk_attrs(st)
+                    attrs = walk_attrs(st, entry.name)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -683,7 +701,7 @@ def sort_name_search(entries):
     安定させる。大文字小文字は区別しない。"""
     def key(entry):
         base = entry.name.replace("/", "\\").rsplit("\\", 1)[-1]
-        return (base.casefold(), entry.name.casefold())
+        return (fold_name(base), fold_name(entry.name))
     return sorted(entries, key=key)
 
 
@@ -715,11 +733,11 @@ def build_name_matcher(query: str, mode: str):
         checks = []
         for term in raw_terms:
             if _has_wildcard(term):
-                pattern = _wildcard_regex(term)
-                checks.append(lambda name, p=pattern: p.search(name) is not None)
+                pattern = _wildcard_regex(nfc(term))
+                checks.append(lambda name, p=pattern: p.search(nfc(name)) is not None)
             else:
-                folded = term.casefold()
-                checks.append(lambda name, f=folded: f in name.casefold())
+                folded = fold_name(term)
+                checks.append(lambda name, f=folded: f in fold_name(name))
 
         def match_partial(name: str) -> bool:
             return all(check(name) for check in checks)
@@ -730,26 +748,26 @@ def build_name_matcher(query: str, mode: str):
         if not target:
             raise ValueError("検索語が空です")
         if _has_wildcard(target):
-            pattern = _wildcard_regex(target)
+            pattern = _wildcard_regex(nfc(target))
 
             def match_wild(name: str) -> bool:
-                return pattern.fullmatch(name) is not None
+                return pattern.fullmatch(nfc(name)) is not None
 
             return match_wild
-        folded = target.casefold()
+        folded = fold_name(target)
 
         def match_exact(name: str) -> bool:
-            return name.casefold() == folded
+            return fold_name(name) == folded
 
         return match_exact
     if mode == "regex":
         try:
-            pattern = re.compile(query or "", re.IGNORECASE)
+            pattern = re.compile(nfc(query or ""), re.IGNORECASE)
         except re.error as e:
             raise ValueError(f"正規表現が不正です: {e}") from e
 
         def match_regex(name: str) -> bool:
-            return pattern.search(name) is not None
+            return pattern.search(nfc(name)) is not None
 
         return match_regex
     raise ValueError(f"一致方式が不正です: {mode}")
@@ -776,7 +794,7 @@ def collect_name_search(root: str, match, show_hidden: bool = True,
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = walk_attrs(st)
+                    attrs = walk_attrs(st, entry.name)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1004,7 +1022,7 @@ def grep_files(root: str, needle: str, case_sensitive: bool = False,
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = walk_attrs(st)
+            attrs = walk_attrs(st, entry.name)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1357,12 +1375,12 @@ def isearch_index(entries, text: str):
     大文字小文字は区別しない。".." は対象外。"""
     if not text:
         return None
-    key = text.casefold()
+    key = fold_name(text)
     contains = None
     for index, e in enumerate(entries):
         if e.is_parent:
             continue
-        name = e.name.casefold()
+        name = fold_name(e.name)
         if name.startswith(key):
             return index
         if contains is None and key in name:
@@ -1449,14 +1467,14 @@ def validate_name(name: str):
 def unique_name(existing, base: str) -> str:
     """existing(名前の集まり)と大文字小文字を無視して重ならない名前。
     重なれば "base (2)", "base (3)" … とエクスプローラと同じ形で番号を振る。"""
-    taken = {n.casefold() for n in existing}
-    if base.casefold() not in taken:
+    taken = {fold_name(n) for n in existing}
+    if fold_name(base) not in taken:
         return base
     stem, ext = os.path.splitext(base)
     number = 2
     while True:
         candidate = f"{stem} ({number}){ext}"
-        if candidate.casefold() not in taken:
+        if fold_name(candidate) not in taken:
             return candidate
         number += 1
 
@@ -1632,7 +1650,7 @@ def rename_collision(existing, renames: dict):
         final.setdefault(old, new)
     seen = {}
     for old, name in final.items():
-        key = name.casefold()
+        key = fold_name(name)
         if key in seen and seen[key] != old:
             # 知らせるのは「付けようとした名前」の側(どれと重なったかが分かるように)。
             other = seen[key]
@@ -1662,9 +1680,9 @@ def describe_file_info(plan: dict) -> str:
 def name_conflicts(existing, new_name: str, old_name: str = None) -> bool:
     """new_name が既にある別の項目と(大文字小文字を無視して)重なるか。
     old_name 自身との一致は除く(大文字小文字だけを変える改名を通すため)。"""
-    folded = new_name.casefold()
-    old = old_name.casefold() if old_name else None
-    return any(n.casefold() == folded and n.casefold() != old for n in existing)
+    folded = fold_name(new_name)
+    old = fold_name(old_name) if old_name else None
+    return any(fold_name(n) == folded and fold_name(n) != old for n in existing)
 
 
 # ---------------------------------------------------------------
@@ -1715,7 +1733,7 @@ def _tree_children(folder: str, show_hidden: bool, show_system: bool, scandir=os
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            attrs = walk_attrs(st)
+            attrs = walk_attrs(st, entry.name)
             if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                 continue
             if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:
@@ -1728,7 +1746,7 @@ def _tree_children(folder: str, show_hidden: bool, show_system: bool, scandir=os
                 except OSError:
                     pass
             (dirs if is_dir else files).append((entry.name, entry.path, is_dir, link))
-    key = lambda item: natural_key(item[0].casefold())  # noqa: E731
+    key = lambda item: natural_key(fold_name(item[0]))  # noqa: E731
     return sorted(dirs, key=key) + sorted(files, key=key)
 
 
@@ -1859,16 +1877,31 @@ def round_to_cluster(size: int, cluster) -> int:
     return -(-size // cluster) * cluster
 
 
-def walk_attrs(st) -> int:
+# Mac の印(st_flags)
+_UF_HIDDEN = 0x8000              # Finder で見えなくする印
+_SF_DATALESS = 0x40000000        # 中身がまだ手元に無い(iCloud・OneDrive のオンライン専用)
+
+
+def walk_attrs(st, name: str = "") -> int:
     """フォルダをたどる処理(フラット表示・文字列検索・集計など)用のファイル属性。
 
     Windows は st_file_attributes そのまま。Mac など無い環境では、フォルダだけ
     FILE_ATTRIBUTE_DIRECTORY を立てる(無いと 0 になり、サブフォルダの中へ潜れない)。
+    隠し(「.」で始まる名前・Finder の不可視)、読み込み専用(書き込み権限なし)、
+    オンライン専用(iCloud・OneDrive)も Windows の属性に読み替える。
     シンボリックリンクは stat(follow_symlinks=False) でフォルダと見えないので、中へは潜らない。"""
     attrs = getattr(st, "st_file_attributes", None)
     if attrs is not None:
         return attrs
-    return stat.FILE_ATTRIBUTE_DIRECTORY if stat.S_ISDIR(st.st_mode) else 0
+    attrs = stat.FILE_ATTRIBUTE_DIRECTORY if stat.S_ISDIR(st.st_mode) else 0
+    flags = getattr(st, "st_flags", 0)
+    if name.startswith(".") or flags & _UF_HIDDEN:
+        attrs |= stat.FILE_ATTRIBUTE_HIDDEN
+    if flags & _SF_DATALESS and not attrs & stat.FILE_ATTRIBUTE_DIRECTORY:
+        attrs |= FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+    if not st.st_mode & 0o222:
+        attrs |= stat.FILE_ATTRIBUTE_READONLY
+    return attrs
 
 
 def _is_link_stat(st) -> bool:
@@ -2054,7 +2087,7 @@ def time_matches(cond: str, mine: float, theirs: float, tolerance: float) -> boo
 
 def _compare_key(entry: Entry, strip_ext: bool) -> str:
     name = split_name(entry)[0] if strip_ext else entry.name
-    return name.casefold()
+    return fold_name(name)
 
 
 def compare_marks(mine, theirs, size_cond="any", time_cond="any", include_dirs=False,
@@ -2104,12 +2137,12 @@ def sync_sources(mine, theirs, tolerance=DEFAULT_TIME_TOLERANCE) -> list:
     for o in theirs:
         if o.is_parent:
             continue
-        others.setdefault(o.name.casefold(), o)
+        others.setdefault(fold_name(o.name), o)
     result = []
     for e in mine:
         if e.is_parent:
             continue
-        other = others.get(e.name.casefold())
+        other = others.get(fold_name(e.name))
         if other is None:
             result.append(e)
         elif not e.is_dir and not other.is_dir:
@@ -2293,13 +2326,13 @@ def initial_jump_index(entries, char: str, current: int):
     ".." は対象外。一致がカーソル行1つだけなら、そこに留まる。"""
     if not char or not entries:
         return None
-    key = char.casefold()
+    key = fold_name(char)
     count = len(entries)
     start = current if 0 <= current < count else -1
     for step in range(1, count + 1):
         index = (start + step) % count
         entry = entries[index]
-        if not entry.is_parent and entry.name.casefold().startswith(key):
+        if not entry.is_parent and fold_name(entry.name).startswith(key):
             return index
     return None
 
@@ -2744,7 +2777,7 @@ def zip_plan(folder: str, names, exclude=None, walk=os.walk) -> list:
     def add(path, arc, is_dir):
         if skip and os.path.normcase(os.path.abspath(path)) == skip:
             return
-        plan.append((path, arc, is_dir))
+        plan.append((path, nfc(arc), is_dir))   # Mac の分かれた濁点は、書庫の中では1文字に(Windows で化けない)
 
     for name in names:
         path = os.path.join(folder, name)
@@ -3024,7 +3057,7 @@ def row_color_for(entry, rules, now=None):
         if "folder" in rule and entry.is_dir != rule["folder"]:
             continue
         if "name" in rule and not fnmatch.fnmatchcase(
-                entry.name.casefold(), rule["name"].casefold()):
+                fold_name(entry.name), fold_name(rule["name"])):
             continue
         if "exts" in rule:
             if entry.is_dir:
@@ -3122,8 +3155,8 @@ def save_workspaces(items) -> None:
 
 def workspace_find(items, name: str):
     """名前(大文字小文字は区別しない)が同じものの添字。無ければ None。"""
-    folded = (name or "").strip().casefold()
-    return next((i for i, item in enumerate(items) if item["name"].casefold() == folded), None)
+    folded = fold_name((name or "").strip())
+    return next((i for i, item in enumerate(items) if fold_name(item["name"]) == folded), None)
 
 
 def workspace_put(items, name: str, left: str, right: str) -> list:
@@ -3200,13 +3233,13 @@ def frecency_query(data: dict, text: str, now: float) -> list:
 
     最後の語がフォルダ名(パスの末尾の部分)に含まれるものを先に出す(zoxide と同じく、
     最後に打つのは行き先のフォルダ名であることが多いため)。"""
-    words = [w.casefold() for w in (text or "").split()]
+    words = [fold_name(w) for w in (text or "").split()]
     found = []
     for path, (count, last) in data.items():
-        folded = path.casefold()
+        folded = fold_name(path)
         if not all(w in folded for w in words):
             continue
-        tail = os.path.basename(path.rstrip("\\/")).casefold()
+        tail = fold_name(os.path.basename(path.rstrip("\\/")))
         in_tail = (not words) or words[-1] in tail
         found.append((not in_tail, -frecency_score(count, last, now), path))
     found.sort()
@@ -3613,7 +3646,7 @@ def collect_photos(root: str, show_hidden: bool = True, show_system: bool = True
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    attrs = walk_attrs(st)
+                    attrs = walk_attrs(st, entry.name)
                     if not show_hidden and attrs & stat.FILE_ATTRIBUTE_HIDDEN:
                         continue
                     if not show_system and attrs & stat.FILE_ATTRIBUTE_SYSTEM:

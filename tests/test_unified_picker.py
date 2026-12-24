@@ -357,7 +357,7 @@ def test_tab_text():
     state = {"mode": "!", "apps_expanded": False}
     make = up.make_tab_text(state)
     # Tab はフォルダ行だけ掘り下げる(パス+区切り)。`名前;` の整形は無い。
-    assert make("資料", {"kind": "jump", "path": "C:/docs"}) == "C:/docs\\"
+    assert make("資料", {"kind": "jump", "path": "C:/docs"}) == "C:/docs" + ("/" if os.sep == "/" else "\\")
     assert make("電卓", {"kind": "feature"}) is None
     assert make("Alpha", {"kind": "app", "name": "Alpha"}) is None
     # 検索モードでは Tab の掘り下げはしない

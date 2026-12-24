@@ -78,7 +78,7 @@ PERMITTED_NETWORKS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 # DNS の制約は RFC 5280 の書き方("local" で local とその下すべて)。
 PERMITTED_DNS = ("local",)
 
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows 以外は 0(それ以外は Popen が断る)
 
 
 def is_image(path: str) -> bool:

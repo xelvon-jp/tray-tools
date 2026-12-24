@@ -20,7 +20,7 @@ import threading
 
 from . import config as _config
 
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows 以外は 0(それ以外は Popen が断る)
 
 DEFAULT_SCRIPT = r"C:\Users\yotan\OneDrive\Desktop\claude\auto_color_proto\batch_apply.py"
 DEFAULT_PYTHON = r"C:\Users\yotan\AppData\Local\Python\pythoncore-3.14-64\python.exe"

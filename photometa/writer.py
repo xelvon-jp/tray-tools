@@ -37,7 +37,7 @@ from . import config as _config
 from . import metacache as _metacache
 from .xmp import PhotoMeta, is_photo, is_raw, read_meta, sidecar_path
 
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows 以外は 0(それ以外は Popen が断る)
 
 JOURNAL_PATH = os.path.join(_config.data_dir(), "photometa_journal.jsonl")
 JOURNAL_MAX_BYTES = 2 * 1024 * 1024

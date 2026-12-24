@@ -92,7 +92,7 @@ DELETED_LOG_PATH = os.path.join(
 # ドライブ文字で始まるフルパス(C:\... / C:/...)。os.path.isabs は Windows では
 # "\foo" のような「カレントドライブのルートからの相対」も True にするため、
 # 「打った文字がフルパスか」の判定には使えない。
-_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_DRIVE_PATH_RE = re.compile(r"^/" if sys.platform == "darwin" else r"^[A-Za-z]:[\\/]")
 
 # GetDriveTypeW の戻り値のうち、ここで要るのはネットワークドライブだけ。
 DRIVE_REMOTE = 4
@@ -150,6 +150,9 @@ def load_bookmarks(app_settings: dict) -> list:
 def _path_key(path: str) -> str:
     """同じフォルダかを比べるための形。大文字小文字・/ と \ の向き・末尾の \ の有無を無視する。"""
     text = os.path.normcase(os.path.normpath(str(path).strip()))
+    if sys.platform == "darwin":        # Mac の normcase は何もしないので、ここでそろえる
+        import filer_core
+        text = filer_core.fold_name(text)
     return text.rstrip("\\/") or text
 
 
@@ -296,6 +299,11 @@ def browser_bookmark_files() -> list:
         os.path.join(base, "Microsoft", "Edge", "User Data"),
         os.path.join(base, "Google", "Chrome", "User Data"),
     ]
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+        user_data_dirs = [os.path.join(base, "Microsoft Edge"),
+                          os.path.join(base, "Google", "Chrome"),
+                          os.path.join(base, "Arc", "User Data")]
     found = []
     for user_data in user_data_dirs:
         try:
@@ -571,7 +579,7 @@ def tab_text(_name: str, data):
     kind, path = data
     if kind != KIND_JUMP or is_url(path):
         return None
-    return path.rstrip("\\/") + "\\"
+    return path.rstrip("\\/") + ("/" if sys.platform == "darwin" else "\\")
 
 
 def _ask_name(parent, default_name: str):
@@ -610,6 +618,9 @@ def is_network_drive(path: str) -> bool:
 
     判定できなかったときは False(＝ローカル扱い)に倒す。分からないことを理由に
     機能を止めない。最悪でも「これまでどおり存在確認をする」に戻るだけ。"""
+    if sys.platform == "darwin":
+        import filer_shell_mac
+        return path.startswith("/Volumes/") and filer_shell_mac.is_network_path(path)
     try:
         # 専用の WinDLL から取る(共有の関数オブジェクトに署名を書くと、
         # 他モジュールの同じ関数の署名と取り合いになるため)
@@ -726,7 +737,12 @@ def list_subfolders(parent: str, prefix: str = "") -> list:
                 if keyword and not entry.name.lower().startswith(keyword):
                     continue
                 try:
-                    attributes = entry.stat(follow_symlinks=False).st_file_attributes
+                    st = entry.stat(follow_symlinks=False)
+                    if sys.platform == "darwin":
+                        import filer_core
+                        attributes = filer_core.walk_attrs(st, entry.name)
+                    else:
+                        attributes = st.st_file_attributes
                 except OSError:
                     # 1件読めないだけ。一覧そのものは出す。
                     continue

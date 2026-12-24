@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -378,7 +379,13 @@ def evaluate_query(text: str):
 # アプリ候補(スタートメニューのショートカット)
 # ---------------------------------------------------------------
 def scan_app_candidates(roots=None):
-    """スタートメニューの .lnk を集めて app 候補にする。同名は先勝ち。"""
+    """スタートメニューの .lnk を集めて app 候補にする。同名は先勝ち。
+    Mac ではアプリのフォルダにある .app を候補にする。"""
+    if roots is None and sys.platform == "darwin":
+        import filer_shell_mac
+        return [Candidate("app", title, path, {"path": path},
+                          keywords=f"{title} {os.path.basename(path)[:-4]}")
+                for title, path in filer_shell_mac.list_apps()]
     if roots is None:
         roots = []
         appdata = os.environ.get("APPDATA")

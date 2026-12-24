@@ -860,6 +860,7 @@ class ScreenFeature:
         self.menu.addSeparator()
         # 設定まわりをひとつの傘に。日々押すものではないので、トップから畳んでよい。
         config_menu = self.menu.addMenu("⚙ 設定")
+        config_menu.addAction("🧰 セットアップ…", self.open_setup)
 
         # 通知領域はプライマリのタスクバーにしか出ないので、各ディスプレイのタスクバーへ
         # 自前で置く出張所の表示切替。詳細は taskbar_widget.py 冒頭を参照。
@@ -2033,6 +2034,20 @@ class ScreenFeature:
         except Exception as e:  # noqa: BLE001
             self._log_failure("音声入力の終了")
             self._notify("音声入力", f"終了できませんでした\n{e}")
+
+    def open_setup(self) -> None:
+        """セットアップの画面(setup_gui.py)を別プロセスで開く。"""
+        import subprocess
+
+        import traytools_send
+
+        script = Path(__file__).resolve().with_name("setup_gui.py")
+        try:
+            subprocess.Popen([traytools_send.pythonw_executable(), str(script)],
+                             creationflags=traytools_send.DETACHED_PROCESS | traytools_send.CREATE_NEW_PROCESS_GROUP,
+                             close_fds=True, cwd=str(script.parent))
+        except OSError as e:
+            show_toast(f"セットアップを開けませんでした\n{e}")
 
     def restart_ptt(self) -> None:
         """終わるのを待ってから起こす。待つ間も常駐を止めないよう、タイマーで見に行く。"""

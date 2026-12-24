@@ -16,6 +16,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+import setup_code
+
 PROJECT_DIR = Path(__file__).resolve().parent
 VENV_DIR = Path.home() / ".venvs" / "tray-tools"
 VENV_PYTHON = VENV_DIR / "Scripts" / "python.exe"
@@ -172,16 +174,37 @@ def _pip_env() -> dict:
     return env
 
 
+# 直近の _run_pip の出力。合言葉での実行(run_code)が、失敗の理由を決めるのに使う。
+# None のあいだ(対話の実行)は貯めずに、そのまま画面へ流す。
+_pip_output = None
+
+
+def _run_pip(argv: list):
+    """pip を走らせる。合言葉での実行中は、出力を1行ずつ流しながら貯める。"""
+    global _pip_output
+    if _pip_output is None:
+        return subprocess.run(argv, env=_pip_env())
+    # 出力をパイプで受けると進捗バーは出ないので、止まって見えないよう進みを行で出させる
+    process = subprocess.Popen(argv + ["--progress-bar", "off", "--disable-pip-version-check"],
+                               env=_pip_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = []
+    for raw in process.stdout:
+        line = raw.decode("utf-8", "replace").rstrip()
+        lines.append(line)
+        if not line.startswith("Requirement already satisfied"):
+            print("  " + line, flush=True)
+    process.wait()
+    _pip_output += "\n".join(lines)
+    return subprocess.CompletedProcess(argv, process.returncode)
+
+
 def install_requirements() -> None:
     _step(3, "依存パッケージをインストールします")
     if not REQUIREMENTS.exists():
         print(f"  中止: {REQUIREMENTS} が見つかりません")
         sys.exit(1)
     print("  pip install -r requirements.txt を実行します (数分かかります)")
-    result = subprocess.run(
-        [str(VENV_PYTHON), "-m", "pip", "install", "-r", str(REQUIREMENTS)],
-        env=_pip_env(),
-    )
+    result = _run_pip([str(VENV_PYTHON), "-m", "pip", "install", "-r", str(REQUIREMENTS)])
     if result.returncode != 0:
         print()
         print("  中止: pip でのインストールに失敗しました。")
@@ -223,7 +246,7 @@ def install_ai_optional(with_ai) -> None:
         print("  入れません(あとから setup.py --with-ai で入れられます)")
         return
     print("  pip install rembg onnxruntime を実行します (数分かかります)")
-    result = subprocess.run([str(VENV_PYTHON), "-m", "pip", "install", *AI_PACKAGES], env=_pip_env())
+    result = _run_pip([str(VENV_PYTHON), "-m", "pip", "install", *AI_PACKAGES])
     if result.returncode != 0:
         print()
         print("  警告: インストールに失敗しました。「AIで抜く」ボタンが押せないだけで、他は使えます。")
@@ -255,7 +278,7 @@ def install_vector_optional(with_vector) -> None:
         print("  入れません(あとから setup.py --with-vector で入れられます)")
         return
     print("  pip install vtracer を実行します")
-    result = subprocess.run([str(VENV_PYTHON), "-m", "pip", "install", *VECTOR_PACKAGES], env=_pip_env())
+    result = _run_pip([str(VENV_PYTHON), "-m", "pip", "install", *VECTOR_PACKAGES])
     if result.returncode != 0:
         print()
         print("  警告: インストールに失敗しました。「ベクタ化」が押せないだけで、他は使えます。")
@@ -308,7 +331,7 @@ def install_ocr_optional(with_ocr) -> None:
         print("  入れません(あとから setup.py --with-ocr で入れられます)")
         return
     print("  pip install winrt-* を実行します")
-    result = subprocess.run([str(VENV_PYTHON), "-m", "pip", "install", *OCR_PACKAGES], env=_pip_env())
+    result = _run_pip([str(VENV_PYTHON), "-m", "pip", "install", *OCR_PACKAGES])
     if result.returncode != 0:
         print()
         print("  警告: インストールに失敗しました。「文字を読み取る（OCR）」が出ないだけで、他は使えます。")
@@ -357,10 +380,7 @@ def install_whisper_optional(with_whisper) -> None:
             print(f"  次を手で実行して、エラー内容を確認してください: {sys.executable} -m venv {WHISPER_VENV_DIR}")
             return
     print("  pip install -r requirements-whisper.txt を実行します (数分かかります)")
-    result = subprocess.run(
-        [str(WHISPER_VENV_PYTHON), "-m", "pip", "install", "-r", str(WHISPER_REQUIREMENTS)],
-        env=_pip_env(),
-    )
+    result = _run_pip([str(WHISPER_VENV_PYTHON), "-m", "pip", "install", "-r", str(WHISPER_REQUIREMENTS)])
     if result.returncode != 0:
         print()
         print("  警告: インストールに失敗しました。壁打ち文字起こしが開けないだけで、他は使えます。")
@@ -682,7 +702,115 @@ def print_next_steps() -> None:
     print("=" * 60)
 
 
+# ---------------------------------------------------------------
+# 合言葉での実行(質問をしない)。画面(setup_gui.py)もこれを子プロセスで呼ぶ
+# ---------------------------------------------------------------
+def install_parakeet(sources) -> None:
+    """音声入力を速くする Parakeet。部品は音声入力の venv へ、認識用のファイルは models へ。"""
+    print()
+    print("  [E] Parakeet(sherpa-onnx)")
+    if setup_code._probe(WHISPER_VENV_PYTHON, "E")["E"] == "1":
+        result = _run_pip([str(WHISPER_VENV_PYTHON), "-m", "pip", "install", "sherpa-onnx"])
+        if result.returncode != 0:
+            return
+    setup_code.ensure_model("E", sources)
+
+
+def _print_model_help(key: str) -> None:
+    spec = setup_code.MODELS[key]
+    print("  自動で取れないときは、ブラウザで次のファイルを「ダウンロード」に保存して、もう一度実行してください:")
+    for url in setup_code.model_pages(key):
+        print(f"    {url}")
+    print(f"  使えている PC の「{spec['folder']}」フォルダを持ってきて「ファイルのある場所」で選ぶ方法もあります。")
+
+
+def run_code(text: str, sources=()) -> str:
+    """合言葉のとおりに入れて、結果の合言葉を返す。1つ失敗しても残りは続ける。"""
+    global _pip_output
+    env, letters = setup_code.parse_order(text)
+    env = env or setup_code.current_environment()
+    if env is None:
+        raise ValueError("この PC の環境がまだ決まっていません。先頭に 1・2・3 のどれかを付けてください（例: 3CDE）")
+    sources = [Path(s) for s in sources if s] + [Path.home() / "Downloads"]
+    failed = {}
+
+    def attempt(key, *steps):
+        """失敗しても次の項目へ進む。理由は、出力から推測して控える。"""
+        global _pip_output
+        _pip_output = ""
+        try:
+            for step in steps:
+                step()
+        except setup_code.ModelError as e:
+            print(f"  失敗: {e}")
+            failed[key] = e.reason
+            _print_model_help(key)
+        except SystemExit:
+            failed[key] = setup_code.classify(_pip_output)
+        except Exception as e:  # noqa: BLE001
+            print(f"  失敗: {type(e).__name__}: {e}")
+            failed[key] = setup_code.classify(f"{e}")
+        else:
+            if _pip_output and "error" in _pip_output.lower():
+                failed[key] = setup_code.classify(_pip_output)
+
+    check_python()
+    attempt(setup_code.BASE, ensure_venv, install_requirements)
+    if VENV_PYTHON.exists():
+        for key, step in (("A", install_ai_optional), ("B", install_vector_optional),
+                          ("C", install_ocr_optional)):
+            if key in letters:
+                attempt(key, lambda step=step: step(True))
+    if "D" in letters:
+        attempt("D", lambda: install_whisper_optional(True),
+                lambda: WHISPER_VENV_PYTHON.exists() and setup_code.ensure_model("D", sources))
+    if "E" in letters:
+        if WHISPER_VENV_PYTHON.exists():
+            attempt("E", lambda: install_parakeet(sources))
+        else:
+            failed["E"] = failed.get("D", "9")
+    if VENV_PYTHON.exists():
+        # 音声デバイスの登録は、初回だけ自動で作り、2回目からは触らない(redetect=False)
+        attempt("settings", lambda: setup_settings(False, env))
+        attempt("shortcut", setup_shortcut)
+        if "F" in letters:
+            attempt("F", lambda: setup_startup(True))
+    if "settings" in failed:
+        failed.setdefault(setup_code.BASE, failed.pop("settings"))
+    failed.pop("shortcut", None)            # 起動の別の道があるので、結果には載せない
+    _pip_output = None
+
+    print()
+    print("入ったかどうかを確かめています...", flush=True)
+    # 実際に入っていれば、途中で警告が出ていても成功。入っていないものだけ理由を残す
+    setup_code.save_state(letters, failed)
+    return setup_code.current_result()[0]
+
+
+def print_result(result: str) -> None:
+    print()
+    print("=" * 60)
+    for line in setup_code.read_result(result):
+        print("  " + line)
+    print()
+    print(f"結果の合言葉: {result}")
+    print("=" * 60, flush=True)
+
+
+def _open_gui() -> bool:
+    try:
+        import setup_gui
+    except ImportError:                     # tkinter の入っていない Python
+        return False
+    return setup_gui.main() == 0
+
+
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    if len(sys.argv) == 1 and _open_gui():
+        return
     parser = argparse.ArgumentParser(description="tray-tools のセットアップ")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--startup", dest="startup", action="store_true", help="自動起動を登録する(確認を省略)")
@@ -714,9 +842,29 @@ def main() -> None:
                          help="壁打ち文字起こし用の依存を入れない(確認を省略)")
     parser.add_argument("--env", dest="env", type=int, choices=[1, 2, 3], default=None,
                         help="この PC の環境(1/2/3)。あっふ のスマホ送信(QR)が有効なのは環境1だけ(確認を省略)")
+    parser.add_argument("--code", metavar="合言葉", help="合言葉のとおりに、質問なしで入れる(例: --code 3CDE)")
+    parser.add_argument("--from", dest="source", default="", metavar="フォルダ",
+                        help="--code のとき、認識用のファイルをこのフォルダからも探す")
+    parser.add_argument("--status", action="store_true", help="今の状態を調べて、結果の合言葉を出す")
+    parser.add_argument("--read", metavar="結果", help="結果の合言葉を日本語にする")
+    parser.add_argument("--cli", action="store_true", help="画面を開かず、質問に答えながら進める(従来の方法)")
     parser.set_defaults(startup=None, redetect=None, with_ai=None, with_vector=None,
                         with_ocr=None, with_whisper=None)
     args = parser.parse_args()
+
+    try:
+        if args.read:
+            print("\n".join(setup_code.read_result(args.read)))
+            return
+        if args.status:
+            print_result(setup_code.current_result()[0])
+            return
+        if args.code:
+            print_result(run_code(args.code, [args.source]))
+            return
+    except ValueError as e:
+        print(f"中止: {e}")
+        sys.exit(2)
 
     print("tray-tools セットアップ")
     print(f"  プロジェクト: {PROJECT_DIR}")

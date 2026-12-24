@@ -81,3 +81,6 @@ tests/gui/out/
 
 # FIFO 貼り付けの診断ログの世代退避(rapture_fifo.log.1 / .2)。*.log では拾えない。
 rapture_fifo.log.*
+
+# セットアップの前回の注文と失敗の理由(setup_code.py)。PC ごとの値。
+setup_state.json

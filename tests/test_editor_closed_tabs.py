@@ -548,6 +548,54 @@ def test_request_close_asks_when_dirty():
             close_window(window)
 
 
+def test_close_button_asks_beside_mouse():
+    """×で閉じるときは、マウスの位置のメニューで聞く。"""
+    from PySide6.QtGui import QCursor
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "a&b.txt")
+        Path(path).write_bytes("あ\n".encode("utf-8"))
+        window = make_window(tmp, path)
+        shown = []
+        build = window._build_close_unsaved_menu
+
+        def fake(pick):
+            def make(name):
+                menu = build(name)
+
+                class Shown:
+                    def exec(self, at):
+                        shown.append((at, [a.text() for a in menu.actions()
+                                           if not a.isSeparator()]))
+                        assert not menu.actions()[0].isEnabled()
+                        return next((a for a in menu.actions()
+                                     if pick and a.data() == pick), None)
+
+                    def deleteLater(self):
+                        menu.deleteLater()
+                return Shown()
+            return make
+        try:
+            window.ask_close_unsaved = None
+            type_text(window, "い")
+            for pick in (None, "cancel"):
+                window._build_close_unsaved_menu = fake(pick)
+                window._tabs.tabCloseRequested.emit(0)
+                assert window.is_dirty() and window.text() == "いあ\n"
+            assert shown[0][0] == QCursor.pos()
+            assert "a&&b.txt" in shown[0][1][0] and len(shown[0][1]) == 4
+            window._build_close_unsaved_menu = fake("discard")
+            window._tabs.tabCloseRequested.emit(0)
+            assert Path(path).read_text(encoding="utf-8") == "あ\n"
+            window.reopen_closed_tab()
+            assert window.text() == "いあ\n"
+            window._build_close_unsaved_menu = fake("save")
+            window._tabs.tabCloseRequested.emit(
+                window._tabs.currentIndex())
+            assert Path(path).read_text(encoding="utf-8") == "いあ\n"
+        finally:
+            close_window(window)
+
+
 def test_tabs_can_be_reordered():
     with tempfile.TemporaryDirectory() as tmp:
         paths = []

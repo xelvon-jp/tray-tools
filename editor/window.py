@@ -204,6 +204,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QColor,
+    QCursor,
     QDesktopServices,
     QFont,
     QGuiApplication,
@@ -229,6 +230,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -1233,7 +1235,8 @@ class EditorWindow(QMainWindow):
         self._tabs = QTabWidget()
         self._tabs.setTabsClosable(True)
         self._tabs.setMovable(True)
-        self._tabs.tabCloseRequested.connect(self.request_close_tab)
+        self._tabs.tabCloseRequested.connect(
+            self._on_tab_close_clicked)
         self._tabs.tabBar().tabMoved.connect(self._on_tab_moved)
         self._tabs.currentChanged.connect(self._on_current_tab_changed)
         self._add_view()
@@ -1596,12 +1599,20 @@ class EditorWindow(QMainWindow):
                           for i in range(self._tabs.count())]
         self._schedule_session_save()
 
-    def request_close_tab(self, index=None):
+    def _on_tab_close_clicked(self, index):
+        """タブの×。保存するかは、マウスのすぐそばのメニューで聞く
+        (窓の中央のダイアログまで動かさずに済むように)。"""
+        self.request_close_tab(index, at=QCursor.pos())
+
+    def request_close_tab(self, index=None, at=None):
         """利用者の操作でタブを1つ閉じる。未保存なら、保存するかを
         聞く(窓ごと閉じるときは、次に開くと全部戻るので聞かない)。
 
         「保存しない」で閉じた内容も、閉じたタブの控えには残る
-        (Ctrl+Shift+T で戻せる)。閉じたら True。"""
+        (Ctrl+Shift+T で戻せる)。閉じたら True。
+
+        at(画面上の点)を渡すと、ダイアログでなくその場所の
+        メニューで聞く。キーで閉じるときは渡さない。"""
         if index is None:
             index = self._tabs.currentIndex()
         if not 0 <= index < len(self._views):
@@ -1611,18 +1622,25 @@ class EditorWindow(QMainWindow):
                           and view.edit.document().isEmpty())
         if view.is_modified() and not empty_untitled:
             self._activate_view(view)
-            choice = self._ask_close_unsaved_choice(view.doc.display_name)
+            choice = self._ask_close_unsaved_choice(
+                view.doc.display_name, at)
             if choice == "cancel" or (choice == "save" and not self.save()):
                 return False
         if view in self._views:
             self.close_tab(self._views.index(view))
         return view not in self._views
 
-    def _ask_close_unsaved_choice(self, name):
+    def _ask_close_unsaved_choice(self, name, at=None):
         """未保存のタブを閉じるときの行き先。"save" / "discard" /
         "cancel"。差し替え口(ask_close_unsaved)があればそちらを使う。"""
         if self.ask_close_unsaved is not None:
             return self.ask_close_unsaved(name)
+        if at is not None:
+            menu = self._build_close_unsaved_menu(name)
+            clicked = menu.exec(at)
+            menu.deleteLater()
+            # 外側のクリックや Esc は、何も選ばれない=閉じない
+            return (clicked and clicked.data()) or "cancel"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(APP_NAME)
@@ -1640,6 +1658,24 @@ class EditorWindow(QMainWindow):
         if clicked is save_button:
             return "save"
         return "discard" if clicked is discard_button else "cancel"
+
+    def _build_close_unsaved_menu(self, name):
+        """×のそばに出す「保存する／保存しない／キャンセル」。
+
+        先頭の見出しは選べない。マウスの真下に来るのはここなので、
+        ×をダブルクリックしても、勢いで何かを選んでしまわない。"""
+        menu = QMenu(self)
+        short = menu.fontMetrics().elidedText(
+            name, Qt.TextElideMode.ElideMiddle, 260)
+        title = menu.addAction(
+            f"「{short.replace('&', '&&')}」は保存されていません")
+        title.setEnabled(False)
+        menu.addSeparator()
+        for label, choice in (("保存する(&S)", "save"),
+                              ("保存しない(&N)", "discard"),
+                              ("キャンセル(&C)", "cancel")):
+            menu.addAction(label).setData(choice)
+        return menu
 
     def close_tab(self, index=None):
         """タブを閉じる。確認は出さない(控えが書ける限り)。

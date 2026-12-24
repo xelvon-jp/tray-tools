@@ -19,6 +19,7 @@
 #   - 宛先が無い(FileNotFoundError)なら、その宛先の待ちをすべて捨てる。取り込み中の
 #     OSError(取り込み中)は 0.05 秒おきに最大約2秒出し直す。
 #   - ワーカーは daemon。キューが空になれば終わり、次の送信で起き直す。プロセス終了を妨げない。
+import sys
 import threading
 import time
 from collections import deque
@@ -30,6 +31,10 @@ MAX_QUEUED = 200
 
 
 def _default_writer(pipe_name: str, payload: str) -> None:
+    if sys.platform == "darwin":
+        import pipe_mac
+        pipe_mac.write(pipe_name, (payload + "\n").encode("utf-8"))
+        return
     with open(f"{PIPE_DIR}\\{pipe_name}", "wb") as pipe:
         pipe.write((payload + "\n").encode("utf-8"))
 

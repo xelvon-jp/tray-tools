@@ -11,7 +11,8 @@
 
 ## 範囲
 - まずは「あっふ（filer）」だけを Mac に持っていく。
-- 画面キャプチャ(Rapture)・音声出力切替・ホットキー類は Windows 専用のまま。今回は対象外。
+- 画面キャプチャ(Rapture)も対象にした(2026-12-24)。範囲選択と付箋は Windows と同じコードを使う。
+- 音声出力切替・そのほかのホットキー類は Windows 専用のまま。
 
 ## 設計
 - Windows 専用の処理（filer_shell.py の SHFileOperation、filer_contextmenu.py など）は、
@@ -131,6 +132,26 @@ Windows 側の確認結果は main に別のコミットで足す。
 - テスト: `tests/test_filer_mac.py::test_filer_window_has_own_empty_menubar`(空のメニューバーが1つあること、Windows 扱いでは付かないこと)。Mac の 18 件は全部通った。
 - Windows への影響: `sys.platform != "darwin"` で何もせずに戻る。import に `QMenuBar` を足した。
 - 未確認: Mac 実機で Cmd+R が頭文字ジャンプになるか、EDDy を開いたときのメニュー、他の Cmd 系ショートカット。Windows での回帰確認(アカリ)。
+
+#### 2026-12-24 ブランチ `mac-port/rapture`: Rapture を本体のコードのまま Mac で動かす
+- 入口は `rapture_mac.py`(メニューバー・ホットキー・待機役の世話)。Windows の `feature_screen.py` の
+  うち Rapture の流れだけを持つ。**撮ってから付箋を開くまでの流れを変えるときは両方を直すこと。**
+- Mac 用の新しいモジュール: `capture_mac.py`(撮影・窓の高さ・実 Control とホイールの読み替え)、
+  `window_tools_mac.py`(窓の一覧)、`pipe_mac.py`(名前付きパイプの代わりの Unix ソケット)、
+  `ocr_mac.py`(Vision)、`mac_native.py`(メニューバー・Carbon のホットキー)。
+- 既存ファイルは `sys.platform == "darwin"` の分岐を足した: `capture_grab` `capture_overlay`
+  `capture_process` `capture_window` `ocr_win` `pipe_sender` `rapture_ipc` `rapture_session`。
+- **Windows に影響しうる点**(結果は同じはずだが確認してほしい):
+  - `capture_overlay`: Mac だけカーソルのある1枚に絞る分岐を足した(Windows の範囲の計算は元のまま)。
+  - `capture_process`: `creationflags=...` を `**_DETACH_KWARGS` に変えた(Windows の中身は同じ2つのフラグ)。
+  - `capture_window`: `os.startfile` 2 か所を `_open_path()` に変えた(Windows は `os.startfile` を呼ぶだけ)。
+- Mac での違い: 範囲選択はカーソルのある画面1枚だけ。ホットキーは settings.json の `hotkeys_mac`
+  (既定 Ctrl+Alt+Shift+R / Ctrl+Alt+S)。付箋のタスクバー用の処理は無い。
+- 確認: Mac で `tests/test_rapture_mac.py`(新設、Mac だけで動く)。既存の test_capture_* / test_rapture_* は
+  変更の前後で失敗が増えていない。前から Mac で落ちるもの: test_rapture_export・test_rapture_fifo・
+  _fifo_diag・_fifo_queue・_fifo_safety・_fifo_sticky_gone。実画面で待機役→付箋→連番の2枚目まで確認。
+- Mac で要るもの: mss・numpy・opencv-python-headless・pyobjc-framework-Quartz・pyobjc-framework-Vision(OCR)。
+- Mac で未対応: 連番の貼り付け(Rapture FIFO)、背景を透過。未確認: 縦長キャプチャ、複数画面。
 
 ### Windows 側（pull してテストした結果）
 #### 2026-12-13 ブランチ `mac-port/filer`（8846e7a）を Windows で確認（PC のアリシア）

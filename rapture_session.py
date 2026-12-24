@@ -13,6 +13,7 @@
 #
 # 仕様は docs/specs/rapture_sequence_spec.md(第1段階=帯と見返し、第2段階=除外)。
 import os
+import sys
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -361,7 +362,10 @@ def send_to_trash(path) -> tuple:
     (付箋の起動を重くしない)。ごみ箱が使えない場所では Windows が完全削除へ切り替える前に
     警告を出す(FOF_WANTNUKEWARNING)ので、断られたら失敗として返す。"""
     try:
-        import filer_shell
+        if sys.platform == "darwin":
+            import filer_shell_mac as filer_shell
+        else:
+            import filer_shell
         result, aborted = filer_shell.delete_files(
             [str(path)],
             extra_flags=filer_shell.FOF_SILENT | filer_shell.FOF_NOERRORUI,

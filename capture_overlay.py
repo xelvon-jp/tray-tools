@@ -3,6 +3,7 @@
 # タイマー起動時の「カウントダウン表示」を担当する。
 # (rapture-py/overlay.py から移設)
 import math
+import sys
 import time
 from dataclasses import replace
 
@@ -13,7 +14,10 @@ from PySide6.QtWidgets import QWidget
 import capture_snap
 import errlog
 import rapture_timing
-import window_tools
+if sys.platform == "darwin":
+    import window_tools_mac as window_tools
+else:
+    import window_tools
 from capture_grab import device_bounds_to_logical, grab_region, virtual_geometry
 
 # ウィンドウ単位キャプチャ(クリックでカーソル下のウィンドウ全体を選ぶ)の枠。
@@ -60,6 +64,9 @@ class SelectionOverlay(QWidget):
         virtual_geometry = QRect()
         for screen in QGuiApplication.screens():
             virtual_geometry = virtual_geometry.united(screen.geometry())
+        if sys.platform == "darwin":  # Mac はカーソルのある1枚だけ
+            import capture_mac
+            virtual_geometry = self._mac_geometry = capture_mac.overlay_geometry()
         self._origin = virtual_geometry.topLeft()
         self.setGeometry(virtual_geometry)
 
@@ -79,6 +86,10 @@ class SelectionOverlay(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if sys.platform == "darwin":
+            import capture_mac
+            capture_mac.float_window(self, capture_mac.LEVEL_OVERLAY)
+            capture_mac.activate()
         self.activateWindow()
         self.raise_()
         self.setFocus()
@@ -302,6 +313,8 @@ class FrozenSelectionOverlay(SelectionOverlay):
         None なら従来どおり実際の画面を撮り、実際のモニタ矩形を使う。"""
         super().__init__()
         geometry = virtual_geometry()
+        if sys.platform == "darwin":
+            geometry = self._mac_geometry
         self._image = image if image is not None else grab_region(geometry)
         self._dpr = self._image.devicePixelRatio() or 1.0
 
@@ -356,7 +369,11 @@ class FrozenSelectionOverlay(SelectionOverlay):
 
             if monitor_rects is None:
                 monitor_rects = []
-                for screen in QGuiApplication.screens():
+                screens = QGuiApplication.screens()
+                if sys.platform == "darwin":
+                    import capture_mac
+                    screens = capture_mac.overlay_screens()
+                for screen in screens:
                     g = screen.geometry().translated(-self._origin)
                     monitor_rects.append((
                         int(round(g.left() * self._dpr)), int(round(g.top() * self._dpr)),

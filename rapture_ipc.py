@@ -10,6 +10,7 @@
 # 付箋から本体を勝手に起こすのは不意打ちなので、居なければ False を返して終わる。
 import json
 import os
+import sys
 import pipe_sender
 
 PIPE_DIR = "\\\\.\\pipe"
@@ -39,6 +40,9 @@ def send_to_main(command: str, args=None) -> bool:
 
 
 def main_is_running() -> bool:
+    if sys.platform == "darwin":
+        import pipe_mac
+        return pipe_mac.is_listening(MAIN_PIPE_NAME)
     try:
         return MAIN_PIPE_NAME in os.listdir(PIPE_DIR)
     except OSError:

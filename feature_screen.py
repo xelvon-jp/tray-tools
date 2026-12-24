@@ -2015,7 +2015,9 @@ class ScreenFeature:
         """動いているときだけ「再起動」「終了」を、止まっているときだけ「起動」を押せるようにする。"""
         running = kabeuchi_launch.ptt_running()
         self._ptt_menu.setToolTip("動作中" if running else "停止中")
-        self._ptt_start_action.setText("✔ 動作中" if running else "▶ 起動")
+        engine = kabeuchi_launch.ptt_engine_name(self.app_settings) if running else ""
+        busy = f"✔ 動作中（{engine}）" if engine else "✔ 動作中"
+        self._ptt_start_action.setText(busy if running else "▶ 起動")
         self._ptt_start_action.setEnabled(not running)
         self._ptt_restart_action.setEnabled(running)
         self._ptt_stop_action.setEnabled(running)

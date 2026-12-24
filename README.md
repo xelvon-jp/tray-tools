@@ -1240,6 +1240,8 @@ EndFragment:0000000177   ← <!--EndFragment--> の直前
 1. `Setup.bat` を開き、D（音声入力）と、速くするなら E（Parakeet）に印を付けて「実行」（[合言葉](#合言葉)）
 2. メニューの「🎤 押している間だけ音声入力」→「起動」
 
+どの認識で動いているかは、メニューの「🎤 押している間だけ音声入力」の先頭に「✔ 動作中（Parakeet＋Whisper small）」のように出ます（起動したときの帯にも出ます）。
+
 キーは `kabeuchi_stt\settings.json` の `ptt_key`、認識の選び方は `ptt_engine` で変えられます。`ptt.py` を別の場所に置いているときは、tray-tools の `settings.json` の `kabeuchi.ptt_script` に場所を書きます。キーが押されているかを見る・マイクを使う・別のアプリへ貼り付ける、という動きをするので、**会社の PC で警告が出たら使うのを止めてください。**
 
 ## HTML を PowerPoint に（`html_pptx.py` / `html_pptx.js`）

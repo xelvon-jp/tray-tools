@@ -211,5 +211,36 @@ class PasteTest(unittest.TestCase):
         self.assertEqual(box["now"]["items"][0], self.OLD["items"][0])
 
 
+class EngineNameTest(unittest.TestCase):
+    def test_name_follows_what_was_loaded(self):
+        import dialogue_session
+        keep = pk.load, dialogue_session.make_whisper_recognizer, ptt.make_quick
+        dialogue_session.make_whisper_recognizer = lambda _s: (lambda _a, _c: "")
+        ptt.make_quick = lambda _s: None
+        try:
+            for present, choice, want in ((True, "auto", "Parakeet＋Whisper small"), (False, "auto", "Whisper small"),
+                                          (True, "parakeet", "Parakeet"), (True, "whisper", "Whisper small"),
+                                          (False, "parakeet", "Whisper small")):
+                pk.load = lambda _d, present=present: (lambda _a: "") if present else None
+                self.assertEqual(ptt.make_engine({"ptt_engine": choice})[3], want)
+        finally:
+            pk.load, dialogue_session.make_whisper_recognizer, ptt.make_quick = keep
+
+    def test_file(self):
+        import tempfile
+        from pathlib import Path
+        keep = ptt.ENGINE_FILE
+        with tempfile.TemporaryDirectory() as td:
+            ptt.ENGINE_FILE = Path(td) / "ptt_engine.txt"
+            try:
+                ptt.note_engine("Parakeet")
+                self.assertEqual(ptt.ENGINE_FILE.read_text(encoding="utf-8"), "Parakeet")
+                ptt.note_engine("")
+                ptt.note_engine("")
+                self.assertFalse(ptt.ENGINE_FILE.exists())
+            finally:
+                ptt.ENGINE_FILE = keep
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -255,6 +255,14 @@ def ptt_running(listdir=os.listdir) -> bool:
         return False
 
 
+def ptt_engine_name(settings) -> str:
+    """動いている音声入力が使っている認識の名前(ptt.py が書く)。準備中・古い ptt.py なら空。"""
+    try:
+        return ptt_script(settings).with_name("ptt_engine.txt").read_text(encoding="utf-8").strip()[:40]
+    except (OSError, ValueError):
+        return ""
+
+
 def ptt_stop(timeout_ms: int = 500) -> bool:
     """「終わって」を送る。届いたら True(終わるまでは1〜2秒かかる)。"""
     from PySide6.QtNetwork import QLocalSocket

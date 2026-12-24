@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 KEYS = {"right shift": (0xA1, 0x10, "右 Shift"), "right ctrl": (0xA3, 0x11, "右 Ctrl"),
         "right alt": (0xA5, 0x12, "右 Alt")}       # (右のキー, 左右共通のキー, 表示名)
 SERVER = "kabeuchi_stt_ptt"
+ENGINE_FILE = Path(__file__).resolve().with_name("ptt_engine.txt")   # 動いている認識の名前（tray-tools のメニューが読む）
 HOLD_SEC = 0.3           # これより短い押下では何もしない
 TAIL_SEC = 0.25          # 離したあとも、語尾が切れないように録る長さ
 WAVE_BARS = 32           # 帯の左に出す波の本数（幅は変わらないので、文字の場所を取らない）
@@ -168,8 +169,19 @@ class Take:
                 self._tell()
 
 
+def note_engine(name):
+    """今の認識の名前を書く。空なら消す（準備中・終了）。表示のためだけなので、書けなくても続ける。"""
+    try:
+        if name:
+            ENGINE_FILE.write_text(name, encoding="utf-8")
+        else:
+            ENGINE_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def make_engine(settings):
-    """（認識する関数, 置換辞書をかける関数, 仮の文字を出す速い関数か None）。モデルはここで読み込む。
+    """（認識する関数, 置換辞書をかける関数, 仮の文字を出す速い関数か None, 認識の名前）。モデルはここで読み込む。
 
     settings の ptt_engine: "auto"（Parakeet があれば、Whisper と照らし合わせる。無ければ Whisper だけ）／
     "parakeet"（Parakeet だけ。速いが、まれに文を落とす）／"whisper"（Whisper だけ）。"""
@@ -187,12 +199,14 @@ def make_engine(settings):
     if quick is not None:
         quick(silence)
         if choice == "parakeet":
-            return (lambda audio, _context: quick(audio)), fix, quick
+            return (lambda audio, _context: quick(audio)), fix, quick, "Parakeet"
     from dialogue_session import make_whisper_recognizer
+    from settings import dialogue_config
+    whisper = f"Whisper {dialogue_config(settings).get('model') or 'small'}"
     careful = make_whisper_recognizer(settings)
     careful(silence, "")
     if quick is None:
-        return careful, fix, make_quick(settings)
+        return careful, fix, make_quick(settings), whisper
 
     def both(audio, context):
         got = []
@@ -209,7 +223,7 @@ def make_engine(settings):
         thread.join()
         return ptt_parakeet.reconcile(text, got[0] if got else "")
 
-    return both, fix, quick
+    return both, fix, quick, f"Parakeet＋{whisper}"
 
 
 def make_quick(settings, name="base"):
@@ -550,15 +564,17 @@ def run_app():
             bar.set_level(audio.level)
 
     def on_ready(error):
+        name = "" if error else engine["use"][3]
+        note_engine(name)
         if error:
             engine.pop("use", None)
             bar.present("始められません", error, hide_ms=8000)
             QTimer.singleShot(8000, app.quit)
         elif vk == 0xA1 and win.filter_keys_shortcut():
-            bar.present("音声入力を使えます", "右 Shift を8秒押すと、Windows のフィルターキーの確認が出る設定です",
+            bar.present("音声入力を使えます", f"{name}・右 Shift を8秒押すと、Windows のフィルターキーの確認が出る設定です",
                         hide_ms=9000)
         else:
-            bar.present("音声入力を使えます", f"{key_label} を押している間だけ録音します", hide_ms=4000)
+            bar.present("音声入力を使えます", f"{name}・{key_label} を押している間だけ録音します", hide_ms=4000)
 
     def quit_soon(_message):
         poller.stop()
@@ -575,11 +591,13 @@ def run_app():
     poller = QTimer()
     poller.timeout.connect(poll)
     poller.start(25)
+    note_engine("")                       # 前回の名前を残さない
     bar.present("音声入力を準備しています")
     threading.Thread(target=worker, name="ptt-worker", daemon=True).start()
     jobs.put(("load", None))
     code = app.exec()
     jobs.put(None)
+    note_engine("")
     return code
 
 
@@ -603,8 +621,8 @@ def run_wav(argv):
     if a.engine:
         settings["ptt_engine"] = a.engine
     t = time.monotonic()
-    recognize, fix, quick = make_engine(settings)
-    print(f"モデルの準備 {time.monotonic() - t:.1f} 秒", flush=True)
+    recognize, fix, quick, name = make_engine(settings)
+    print(f"{name}: モデルの準備 {time.monotonic() - t:.1f} 秒", flush=True)
     t0 = time.monotonic()
     t0 = time.monotonic()
     take = Take(recognize, fix, lambda s, g: print(f"{time.monotonic() - t0:5.1f}秒 {s}［{g}］", flush=True), quick=quick,

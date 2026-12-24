@@ -3,3 +3,4 @@ out/
 models/
 __pycache__/
 *.wav
+ptt_engine.txt

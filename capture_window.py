@@ -5,6 +5,7 @@
 # (rapture-py/capture_window.py から移設。不具合1〜5を修正)
 import math
 import os
+import tempfile
 import subprocess
 import sys
 import threading
@@ -2388,25 +2389,46 @@ class CaptureWindow(QWidget):
             self._long = None
             self.show()
 
-    def _on_long_finished(self, image):
+    def _on_long_finished(self, images):
         session, self._long = self._long, None
         session.deleteLater()
         try:
-            if image is None:
+            if not images:
                 show_toast("Rapture\nスクロールされなかったので、元の1枚のままです")
                 return
-            self._adopt_long_image(image)
+            self._adopt_long_images(images)
         except Exception as e:  # noqa: BLE001  できた絵を保存できなくても付箋は落とさない
             show_toast(f"Rapture\n縦長の画像を保存できませんでした\n{e}")
         finally:
             self.show()
 
-    def _adopt_long_image(self, image: QImage):
-        """できた縦長の画像を、この付箋の次の1枚として保存して見せる(1枚目は残す)。"""
+    def _adopt_long_images(self, images: list):
+        """できた縦長の画像を、この付箋の続きの番号で撮った順に保存し、最後の1枚を見せる(元の1枚は残す)。"""
         size = (self.base_image.size() / (self.base_image.devicePixelRatio() or 1.0))
+        rescued = []
+        for image in images[:-1]:
+            if not self._adopt_long_image(image, size, show=False):
+                # 付箋に残せるのは1枚だけなので、途中の分は一時フォルダへ逃がす
+                folder = os.path.join(tempfile.gettempdir(), "rapture_rescue")
+                rescued.append(save_image(image, {**(self.capture_settings or {}), "save_folder": folder},
+                                          stem=self.session_stem, index=len(rescued) + 1))
+        if self._adopt_long_image(images[-1], size) and len(images) > 1 and not rescued:
+            show_toast(f"Rapture\n縦長の画像を {len(images)}枚に分けて保存しました")
+        if rescued:
+            where = next((str(p.parent) for p in rescued if p is not None), "")
+            show_toast(f"Rapture\n{len(rescued)}枚を保存先に書けませんでした\n"
+                       + (f"こちらに置きました: {where}" if where else "一時フォルダにも書けませんでした"))
+
+    def _adopt_long_image(self, image: QImage, size, show: bool = True) -> bool:
+        """縦長の1枚を次の番号で保存する。保存できたら True。"""
         number = self.session.next_number
-        path = save_image(image, self.capture_settings, stem=self.session_stem, index=number)
+        try:
+            path = save_image(image, self.capture_settings, stem=self.session_stem, index=number)
+        except OSError:                   # 保存先のフォルダが無い・つながらない
+            path = None
         if path is None:
+            if not show:
+                return False
             # 保存先に書けなくても、撮ったものは失わせない。見るだけの絵として残す(コピーはできる)。
             self._drop_unsaved_undo()
             self._unsaved_view = True
@@ -2414,7 +2436,7 @@ class CaptureWindow(QWidget):
             self.actions_history = []
             self._apply_zoom(1.0)
             show_toast("Rapture\n保存に失敗しました\n画像は付箋に残しています（コピーできます）")
-            return
+            return False
         frame = self.session.add(path, number=number, width=image.width(), height=image.height(),
                                  dpr=image.devicePixelRatio() or 1.0)
         self.session_index = self.session.next_number - 1
@@ -2423,9 +2445,11 @@ class CaptureWindow(QWidget):
         self._long_views[frame.frame_id] = {"size": size, "offset": 0.0}
         self._commit_compaction()
         self._last_saved_image = None     # 次の1枚は大きさが違うので、比べる相手にしない
-        self._show_frame(frame.frame_id, image=image, reset_zoom=True, select=False)
-        self._write_manifest()
-        show_toast(f"Rapture\n縦長の画像を保存しました（{image.height():,}px）\n{path.name}")
+        if show:
+            self._show_frame(frame.frame_id, image=image, reset_zoom=True, select=False)
+            self._write_manifest()
+            show_toast(f"Rapture\n縦長の画像を保存しました（{image.height():,}px）\n{path.name}")
+        return True
 
     def _open_save_folder(self):
         """保存先フォルダをエクスプローラで開く。

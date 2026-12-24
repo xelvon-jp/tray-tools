@@ -193,6 +193,105 @@ def test_lost_warns_then_restart():
     assert np.array_equal(pixels(window.base_image), PAGE[2500:2600 + H])
 
 
+def saved(window, number):
+    return pixels(QImage(str(window._folder / f"t-{number:03d}.png")))
+
+
+def test_limit_continues_in_next_image():
+    """長さの上限に来たら、自動で次の1枚に移り、間の行が抜けない(上へも下へも)。"""
+    for places in (range(0, 2401, 150), range(2400, -1, -150)):
+        screen = Screen()
+        window = make_sticky(screen)
+        screen.y = places[0]
+        window.base_image = rapture_long.array_to_image(PAGE[screen.y:screen.y + H])
+        session = begin(window)
+        session._max_rows = session.stitcher.max_rows = 1000
+        scroll(session, screen, *places)
+        count = len(session._parts) + 1
+        assert count >= 3 and session.panel.parts == count - 1
+        assert session.panel.state == rapture_long.TRACKING
+        session.finish()
+        covered = np.zeros(2400 + H, bool)
+        for number in range(2, count + 2):
+            part = saved(window, number)
+            assert len(part) <= 1000
+            top = next(y for y in range(0, 2401, 150) if np.array_equal(PAGE[y:y + len(part)], part))
+            covered[top:top + len(part)] = True
+        assert covered.all(), "分けた画像の間に抜けがある"
+        assert len(window.session.frames) == count + 1
+        assert np.array_equal(pixels(window.base_image), saved(window, count + 1)), "最後の1枚を見せる"
+
+
+def test_split_when_lost_keeps_both():
+    """つながらなくなっても、そこまでを残して次の1枚を撮れる。戻す必要はない。"""
+    screen = Screen()
+    window = make_sticky(screen)
+    session = begin(window)
+    assert not session.panel.split_button.isEnabled()
+    original, rapture_long.WARN_AFTER_S = rapture_long.WARN_AFTER_S, 0
+    try:
+        scroll(session, screen, 100, 200, 3000, 3000, 3000)
+        assert session.panel.state == rapture_long.WARNING and session.panel.split_button.isEnabled()
+        assert session.panel.undo_button.text() == "1つ戻す"
+        session.panel.split_button.click()
+        assert session.panel.state == rapture_long.TRACKING
+        scroll(session, screen, 3100)
+        assert session.panel.message.startswith("2枚目"), "知らせがすぐ消えた"
+        session.panel.grab()
+    finally:
+        rapture_long.WARN_AFTER_S = original
+    session.finish()
+    assert np.array_equal(saved(window, 2), PAGE[:200 + H])
+    assert np.array_equal(saved(window, 3), PAGE[3000:3100 + H])
+
+
+def test_split_without_new_content_adds_nothing():
+    screen = Screen()
+    window = make_sticky(screen)
+    session = begin(window)
+    scroll(session, screen, 100, 200, 200)
+    session.panel.split_button.click()
+    session.panel.split_button.click()       # 続けて押しても、同じ画面だけの画像は作らない
+    session.finish()
+    assert len(window.session.frames) == 2
+    assert np.array_equal(pixels(window.base_image), PAGE[:200 + H])
+
+
+def test_cancel_after_split_asks():
+    screen = Screen()
+    window = make_sticky(screen)
+    session = begin(window)
+    scroll(session, screen, 100, 200)
+    session.split()
+    session.panel.cancel_button.click()
+    assert session.active and session.panel.cancel_button.text() == "2枚とも破棄？"
+    session.panel.cancel_button.click()
+    assert not session.active and len(window.session.frames) == 1
+
+
+def test_parts_are_rescued_when_folder_fails():
+    screen = Screen()
+    window = make_sticky(screen)
+    session = begin(window)
+    scroll(session, screen, 100, 200)
+    session.split()
+    scroll(session, screen, 300)
+    original, places = capture_window.save_image, []
+
+    def fake(image, settings, **kw):
+        if settings["save_folder"] == str(window._folder):
+            raise OSError("つながらない")
+        places.append((settings["save_folder"], image.height()))
+        return Path(settings["save_folder"]) / "x.png"
+    capture_window.save_image = fake
+    try:
+        session.finish()
+    finally:
+        capture_window.save_image = original
+    assert len(places) == 1 and places[0][1] == 200 + H and "rapture_rescue" in places[0][0]
+    assert np.array_equal(pixels(window.base_image), PAGE[200:300 + H])
+
+
 def test_undo_button():
     screen = Screen()
     window = make_sticky(screen)

@@ -28,6 +28,7 @@ IDLE_AFTER_S = 0.8        # これだけ動きがなければ間隔を広げる
 SETTLE_S = 0.25           # これだけ止まったら「1つ戻す」で戻る地点にする
 WARN_AFTER_S = 0.35       # つながらない状態がこれだけ続いたら知らせる(描き途中の一瞬では騒がない)
 DISCARD_CONFIRM_MS = 3000
+NOTICE_S = 2.5            # 次の1枚に入った知らせを、これだけの間は消さない
 ANIMATION_MS = 16
 
 WDA_EXCLUDEFROMCAPTURE = 0x11
@@ -266,6 +267,7 @@ class Panel(QWidget):
     undo = Signal()
     cancel = Signal()
     restart = Signal()
+    split = Signal()
 
     SHADOW = 16
     WIDTH = 304
@@ -286,6 +288,7 @@ class Panel(QWidget):
         self.direction = 1
         self.state = TRACKING
         self.message = ""
+        self.parts = 0             # 区切って撮り終えた枚数
         self._center = None        # プレビューの真ん中の行(なめらかに動かした値)
         self._shown_pos = 0.0
         self._shown_rows = 0.0
@@ -306,14 +309,18 @@ class Panel(QWidget):
         y = self._message.bottom() + 10
         self.done_button = _Button(self, "完了", True, hotkey)
         self.done_button.setGeometry(s + m, int(y), w - m * 2, 42)
+        self.split_button = _Button(self, "ここから次の1枚")
+        self.split_button.setGeometry(s + m, int(y) + 50, w - m * 2, 34)
+        self.split_button.setEnabled(False)
         half = (w - m * 2 - 8) // 2
         self.undo_button = _Button(self, "1つ戻す")
-        self.undo_button.setGeometry(s + m, int(y) + 50, half, 34)
+        self.undo_button.setGeometry(s + m, int(y) + 92, half, 34)
         self.cancel_button = _Button(self, "中止")
-        self.cancel_button.setGeometry(s + m + half + 8, int(y) + 50, half, 34)
-        self._card.setHeight(y + 84 + m - s)
+        self.cancel_button.setGeometry(s + m + half + 8, int(y) + 92, half, 34)
+        self._card.setHeight(y + 126 + m - s)
         self.resize(w + s * 2, int(self._card.bottom()) + s)
         self.done_button.clicked.connect(self.done)
+        self.split_button.clicked.connect(self.split)
         self.undo_button.clicked.connect(self._undo_clicked)
         self.cancel_button.clicked.connect(self._cancel_clicked)
         self._can_restart = False
@@ -335,8 +342,8 @@ class Panel(QWidget):
 
     def _cancel_clicked(self):
         # 長く撮ったあとの押し間違いで全部消えないよう、伸びているときだけ一度聞き返す
-        if self.stitcher is not None and self.stitcher.grown and not self._confirm_timer.isActive():
-            self.cancel_button.setText("破棄する？")
+        if self.stitcher is not None and (self.stitcher.grown or self.parts) and not self._confirm_timer.isActive():
+            self.cancel_button.setText(f"{self.parts + 1}枚とも破棄？" if self.parts else "破棄する？")
             self.cancel_button.warn = True
             self.cancel_button.update()
             self._confirm_timer.start(DISCARD_CONFIRM_MS)
@@ -352,6 +359,8 @@ class Panel(QWidget):
     def set_message(self, state: str, message: str):
         if (state, message) != (self.state, self.message):
             self.state, self.message = state, message
+            self.split_button.warn = state == WARNING
+            self.split_button.update()
             self.update()
 
     def grew(self):
@@ -359,7 +368,7 @@ class Panel(QWidget):
 
     def advance(self, seconds: float):
         self._clock += seconds
-        for button in (self.done_button, self.undo_button, self.cancel_button):
+        for button in (self.done_button, self.split_button, self.undo_button, self.cancel_button):
             button.advance(seconds)
         self.update(QRectF(self._card.left(), self._card.top(), self._card.width(), 44).toRect())
         if self.stitcher is None:
@@ -514,8 +523,10 @@ class Panel(QWidget):
         painter.setPen(theme.sub)
         painter.setFont(font(12))
         painter.drawText(box.adjusted(width + 6, 5, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, "px")
-        screens = self.stitcher.rows / self.stitcher.height
-        painter.drawText(box.adjusted(0, 5, 0, 0), Qt.AlignRight | Qt.AlignVCenter, f"{screens:.1f} 画面分")
+        screens = f"{self.stitcher.rows / self.stitcher.height:.1f} 画面分"
+        if self.parts:
+            screens = f"{self.parts + 1}枚目 ・ {screens}"
+        painter.drawText(box.adjusted(0, 5, 0, 0), Qt.AlignRight | Qt.AlignVCenter, screens)
         painter.setPen(theme.warn if self.state == WARNING else theme.sub)
         painter.setFont(font(12.5))
         painter.drawText(self._message, Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, self.message)
@@ -551,7 +562,10 @@ def panel_position(region: QRect, size: QSize, area: QRect, gap: int = 6) -> tup
 # 進行役
 # ---------------------------------------------------------------
 class LongCapture(QObject):
-    """1回の縦長キャプチャ。finished は、できた画像(伸びていなければ None)を渡す。"""
+    """1回の縦長キャプチャ。finished は、できた画像の一覧(撮った順。伸びていなければ空)を渡す。
+
+    長さの上限に来たとき(自動)と、「ここから次の1枚」を押したときは、そこまでを1枚として取っておき、
+    今の画面を1枚目にして撮り続ける。"""
 
     finished = Signal(object)
     canceled = Signal()
@@ -579,6 +593,10 @@ class LongCapture(QObject):
         self._trouble_since = None
         self._current = None
         self._undone = False
+        self._parts = []           # 区切って撮り終えた絵
+        self._fresh = False        # 今の1枚の最初の画面に、まだどこにも入っていない中身があるか
+        self._state = stitch.SAME
+        self._notice_until = 0.0
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setSingleShot(True)
@@ -609,7 +627,7 @@ class LongCapture(QObject):
         screen = QGuiApplication.screenAt(region.center()) or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
         self.frame = FrameOverlay(self.region)
-        preview = max(120, min(280, area.height() - 270))
+        preview = max(120, min(280, area.height() - 312))
         self.panel = Panel(self._hotkey, preview)
         self.panel.stitcher = self.stitcher
         self.panel.dpr = self.dpr
@@ -619,6 +637,7 @@ class LongCapture(QObject):
         self.panel.cancel.connect(self.cancel)
         self.panel.undo.connect(self.undo)
         self.panel.restart.connect(self.restart)
+        self.panel.split.connect(self.split)
         self._say(TRACKING, "ふだんどおりスクロールしてください。上へも下へも伸びます。", "スクロールすると、つながっていきます")
         self.panel.undo_button.setEnabled(False)
         self.frame.show()
@@ -648,6 +667,7 @@ class LongCapture(QObject):
         moved = self._current is None or not np.array_equal(shot, self._current)
         self._current = shot
         result = self.stitcher.feed(shot)
+        self._state = result.state
         if moved:
             self._last_change = now
         if result.state in (stitch.GREW, stitch.MOVED):
@@ -660,8 +680,9 @@ class LongCapture(QObject):
             if result.state == stitch.GREW:
                 self.panel.grew()
                 self.frame.pulse()
-                self._say(TRACKING, "つながっています。そのまま続けられます。")
-            else:
+                if now >= self._notice_until:
+                    self._say(TRACKING, "つながっています。そのまま続けられます。")
+            elif now >= self._notice_until:
                 self._say(TRACKING, "撮影済みのところです。続きまで動かすと伸びます。")
         elif result.state == stitch.SAME:
             if self._trouble_since is not None:
@@ -672,24 +693,28 @@ class LongCapture(QObject):
                 self._marked = True
                 self.stitcher.mark()
         elif result.state == stitch.FULL:
-            self._say(WARNING, "長さの上限です。「完了」で保存してください。", "これ以上は伸ばせません")
+            self.split()           # この画面は前の1枚と重なっているので、途切れずに続けられる
         else:
             self._trouble(result.state, now)
         self.panel.undo_button.setEnabled(self.panel._can_restart or self.stitcher.can_undo)
+        self.panel.split_button.setEnabled(self.stitcher.grown or bool(self._parts))
 
     def _trouble(self, state, now):
         if self._trouble_since is None:
             self._trouble_since = now
         if now - self._trouble_since < WARN_AFTER_S or self.stitcher.searching:
             return
-        self.panel.set_restartable(not self.stitcher.grown)
+        splittable = self.stitcher.grown or bool(self._parts)
+        self.panel.set_restartable(not splittable)
         if state == stitch.AMBIGUOUS:
-            self._say(WARNING, "同じ模様が続いていて、つなぐ位置を決められません。文字や図が見えるところまで動かしてください。",
-                      "同じ模様が続いています")
+            text = "同じ模様が続いていて、つなぐ位置を決められません。文字や図が見えるところまで動かしてください。"
+            if splittable:
+                text = "同じ模様で位置が決まりません。動かすか、「ここから次の1枚」で続けられます。"
+            self._say(WARNING, text, "同じ模様が続いています")
             return
         arrow, side = ("↑", "上") if self.stitcher.direction > 0 else ("↓", "下")
-        text = "離れすぎて、つながりません。撮れたところまで戻すと続きから撮れます。"
-        if not self.stitcher.grown:
+        text = "つながりません。撮れた所まで戻すか、「ここから次の1枚」で続けられます。"
+        if not splittable:
             text = "1枚目とつながりません。戻すか、「ここから撮る」で始め直せます。"
         self._say(WARNING, text, f"{arrow} 少し{side}へ戻してください")
 
@@ -717,28 +742,53 @@ class LongCapture(QObject):
         """今の画面を1枚目にして始め直す。"""
         if not self._active:
             return
-        self._first = self._shoot()
-        self.stitcher = self.panel.stitcher = stitch.Stitcher(self._first, self._max_rows)
+        self._begin_from(self._shoot())
+        self._fresh = True
+        self._say(TRACKING, "ここを1枚目にしました。スクロールしてください。", "ここから始めます")
+
+    def _begin_from(self, shot):
+        direction = self.stitcher.direction
+        self._first = shot
+        self.stitcher = self.panel.stitcher = stitch.Stitcher(shot, self._max_rows)
+        self.stitcher.direction = direction
         self.stitcher.mark()
+        self._marked = True
         self._trouble_since = None
         self.panel.view_pos = 0
         self.panel._center = None
         self.panel.refresh()
         self.panel.set_restartable(False)
         self.panel.undo_button.setEnabled(False)
-        self.restarted = True
-        self._say(TRACKING, "ここを1枚目にしました。スクロールしてください。", "ここから始めます")
 
-    restarted = False
+    def _keep_part(self):
+        """今の1枚を取っておく。前の1枚に全部入っている画面だけなら、何もしない。"""
+        if self.stitcher.grown or self._fresh:
+            self._parts.append(array_to_image(self.stitcher.compose(), self.dpr))
+
+    def split(self):
+        """ここまでを1枚にして、今の画面から次の1枚を撮り続ける。"""
+        if not self._active or not (self.stitcher.grown or self._parts):
+            return
+        shot = self._current if self._current is not None else self._shoot()
+        self._keep_part()
+        # つながっている間に区切ったなら、今の画面は前の1枚に入っている
+        self._fresh = self._state in (stitch.LOST, stitch.AMBIGUOUS, stitch.FULL)
+        full = self._state == stitch.FULL
+        self._state = stitch.SAME
+        self._begin_from(shot)
+        self.panel.parts = len(self._parts)
+        self._notice_until = time.monotonic() + NOTICE_S
+        number = len(self._parts) + 1
+        self._say(TRACKING, ("長くなったので、" if full else "") + f"{number}枚目に入りました。そのまま続けられます。",
+                  f"ここから{number}枚目です")
 
     def finish(self):
         if not self._active:
             return
-        image = None
-        if self.stitcher.grown or self.restarted:
-            image = array_to_image(self.stitcher.compose(), self.dpr)
+        self._keep_part()
+        images, self._parts = self._parts, []
         self._close()
-        self.finished.emit(image)
+        self.finished.emit(images)
 
     def cancel(self):
         if self._active:

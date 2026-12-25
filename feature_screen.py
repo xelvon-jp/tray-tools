@@ -952,6 +952,8 @@ class ScreenFeature:
         self._ripple_toggle = self._ripple_menu.addAction("オン／オフ")
         self._ripple_toggle.setCheckable(True)
         self._ripple_toggle.triggered.connect(self._toggle_ripple)
+        self._ripple_restart_action = self._ripple_menu.addAction(
+            "復旧（起動し直す）", self._restart_ripple)
         self._ripple_adjust_action = self._ripple_menu.addAction("つながる範囲を調整", self._adjust_ripple)
         self._ripple_howto_action = self._ripple_menu.addAction(
             "settings.json の ripple.app_dir に mac_viewer のフォルダを書いて再起動")
@@ -3000,6 +3002,20 @@ class ScreenFeature:
         self._flush_ripple_notices()
         self._refresh_ripple_menu()
 
+    def _restart_ripple(self) -> None:
+        """「復旧（起動し直す）」。端が効かない・固まったときに、どの状態からでも 1 回で戻す。"""
+        if not self._ripple.restart():
+            self._flush_ripple_notices()
+            self._notify("Ripple", "起動し直せませんでした（" + self._ripple.status_text() + "）")
+            return
+        if not self._ripple_cfg.get("enabled", True):
+            self._ripple_cfg["enabled"] = True
+            try:
+                update_settings_section("ripple", {"enabled": True})
+            except Exception as e:  # noqa: BLE001
+                print(f"[ripple] 設定を保存できませんでした: {e}", file=sys.stderr)
+        self._notify("Ripple", "起動し直しています。10〜20 秒ほどで使えます")
+
     def _adjust_ripple(self) -> None:
         if not self._ripple.adjust():
             self._notify("Ripple", "動いていないので、つながる範囲を調整できません")
@@ -3011,6 +3027,7 @@ class ScreenFeature:
         self._ripple_state_action.setText(r.status_text())
         self._ripple_toggle.setEnabled(usable)
         self._ripple_toggle.setChecked(r.enabled)
+        self._ripple_restart_action.setEnabled(usable)
         self._ripple_adjust_action.setEnabled(usable and r.state in (ripple.RUNNING, ripple.EXTERNAL))
         self._ripple_howto_action.setVisible(r.state == ripple.UNCONFIGURED)
 

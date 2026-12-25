@@ -125,6 +125,7 @@ class RippleManager:
         self._started_at = 0.0
         self._attempts = 0              # 落ちたあとの起動し直しを数えた回数
         self._retry_at = None           # 起動し直す時刻
+        self._restarting = False        # 「復旧」: いまの Ripple が終わったら起動し直す
         self._quit_deadline = None      # 正常終了を頼んだあと、強制終了に切り替える時刻
         self._state = OFF
         self.detail = ""                # 状態の補足(終了コードなど)
@@ -202,7 +203,29 @@ class RippleManager:
             self.start()
         else:
             self._retry_at = None
+            self._restarting = False
             self.request_quit()
+
+    def restart(self) -> bool:
+        """「復旧(起動し直す)」。どの状態からでも、いまの Ripple を止めて新しく起動する。待たない(続きは poll)。
+        固まっていて終了の合図に応えないときは、QUIT_TIMEOUT 秒後の強制終了を経て起動する。
+        オフだったときはオンにする。使えない PC では False。"""
+        if not self.available:
+            return False
+        self.enabled = True
+        self._attempts = 0
+        self._retry_at = None
+        if self._proc is not None and self._proc.poll() is None:
+            self._restarting = True
+            if self._quit_deadline is None:
+                self.request_quit()
+            return True
+        if self._mutex_exists():                # 別に起動中: 終わりを頼み、消えたら poll が起動する
+            self._state = EXTERNAL
+            self._control("--edge-only-quit")
+            return True
+        self._proc = None
+        return self.start()
 
     # ---- 周期処理 ----
 
@@ -229,7 +252,10 @@ class RippleManager:
     def _on_exit(self, code, now):
         was_quitting = self._quit_deadline is not None
         self._quit_deadline = None
-        if code == EXIT_ALREADY_RUNNING:
+        restarting, self._restarting = self._restarting, False
+        if restarting and self.enabled:
+            self.start()
+        elif code == EXIT_ALREADY_RUNNING:
             self._state = EXTERNAL
             self.detail = ""
         elif code == EXIT_NO_CREDENTIALS:
@@ -295,6 +321,8 @@ class RippleManager:
             return "場所が未設定です"
         if st == MISSING:
             return f"{APP_SCRIPT} が見つかりません"
+        if self._restarting:
+            return "状態: 起動し直しています"
         if st == OFF:
             return "状態: 停止中(オフ)"
         if st == NO_PASSWORD:
@@ -353,6 +381,7 @@ class RippleManager:
         別に起動している(手動の)Ripple には触らない。例外は投げない。"""
         try:
             self._retry_at = None
+            self._restarting = False
             proc = self._proc
             if proc is None or proc.poll() is not None:
                 return

@@ -320,6 +320,65 @@ def test_spawn_failure_reports_error():
         assert e.mgr.take_notices()
 
 
+def test_restart_running_quits_then_starts():
+    with tempfile.TemporaryDirectory() as td:
+        e = Env(td)
+        e.mgr.start()
+        assert e.mgr.restart()
+        assert e.run_calls == [["--edge-only-quit"]] and len(e.procs) == 1
+        e.mgr.poll()
+        assert len(e.procs) == 2 and e.mgr.state == ripple.RUNNING and not e.procs[0].killed
+
+
+def test_restart_hung_forces_after_timeout_then_starts():
+    with tempfile.TemporaryDirectory() as td:
+        e = Env(td)
+        e.quit_exits = False
+        e.mgr.start()
+        e.mgr.restart()
+        e.mgr.poll()
+        assert len(e.procs) == 1 and not e.procs[0].killed
+        e.now += ripple.QUIT_TIMEOUT + 1
+        e.mgr.poll()
+        e.mgr.poll()
+        assert e.procs[0].killed and len(e.procs) == 2 and e.mgr.state == ripple.RUNNING
+
+
+def test_restart_from_off_and_gave_up():
+    with tempfile.TemporaryDirectory() as td:
+        e = Env(td)
+        e.mgr.enabled = False
+        assert e.mgr.restart() and e.mgr.enabled and e.mgr.state == ripple.RUNNING
+        e.procs[-1].code = 9
+        e.mgr.poll()
+        assert e.mgr.state == ripple.RETRY_WAIT
+        assert e.mgr.restart() and e.mgr.state == ripple.RUNNING and len(e.procs) == 2
+        e.now += ripple.RETRY_DELAY + 1
+        e.mgr.poll()
+        assert len(e.procs) == 2
+
+
+def test_restart_external_waits_until_gone():
+    with tempfile.TemporaryDirectory() as td:
+        e = Env(td, mutex=True)
+        assert e.mgr.restart() and not e.procs
+        e.mgr.poll()
+        assert not e.procs
+        e.mutex = False
+        e.mgr.poll()
+        assert len(e.procs) == 1
+
+
+def test_off_during_restart_stays_off():
+    with tempfile.TemporaryDirectory() as td:
+        e = Env(td)
+        e.mgr.start()
+        e.mgr.restart()
+        e.mgr.set_enabled(False)
+        e.mgr.poll()
+        assert len(e.procs) == 1 and e.mgr.state == ripple.OFF
+
+
 def main() -> int:
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

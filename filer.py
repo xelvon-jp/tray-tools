@@ -7754,6 +7754,7 @@ class FilerWindow(QWidget):
         if self.phone_enabled:
             # 環境1のときだけ出す(無効な PC では項目自体を見せない)
             items.append(("S", "スマホへ送る（QR）", "phone"))
+            items.append(("M", "みてねへ送る（QR・★5とみてね済を付ける）", "mitene"))
         if self._web_link_menu_ok():
             items.append(("W", "Web リンクをコピー（SharePoint 等）", "weblink"))
         items.append(("Q", "キャンセル", None))
@@ -7770,6 +7771,8 @@ class FilerWindow(QWidget):
             self._copy_renamed(to_other=False, rename=False)
         elif choice == "phone":
             self.cmd_phone_send()
+        elif choice == "mitene":
+            self.cmd_mitene_send()
         elif choice == "weblink":
             self._copy_web_links()
         elif choice == "name":
@@ -8092,6 +8095,44 @@ class FilerWindow(QWidget):
                      "（setup.py を実行すると入ります）")
             return
         self.log(f"スマホへ送る: 終わりました（{downloads}件ダウンロード）")
+
+    def cmd_mitene_send(self):
+        """C→M(環境1のときだけ): 写真をスマホへ渡し、終わったら★5と「みてね済」を付ける。
+
+        補正のある写真は、当てた JPEG を作って渡す。印は「印を付けて閉じる」を押したときだけ、
+        サーバを止めてから書く(配っている最中のファイルを書き換えない)。"""
+        pane = self.active
+        if pane.archive is not None:
+            self.log("みてねへ送る: 書庫の中では使えません")
+            return
+        paths = [p for p in (pane.entry_path(e) for e in pane.targets())
+                 if os.path.isfile(p)]
+        if not paths:
+            self.log("みてねへ送る: 写真が選ばれていません（フォルダは送れません）")
+            return
+        import filer_mitene  # 使うときに読む
+
+        self._reload_photo_config()
+        can_write = (self._photo_session is not None
+                     or bool(photo_config.find_exiftool(self.photo_config)))
+        try:
+            dialog = filer_mitene.MiteneDialog(self, paths, self.photo_config,
+                                               can_write=can_write)
+        except ImportError:
+            self.log("みてねへ送る: QR の生成に segno が必要です"
+                     "（setup.py を実行すると入ります）")
+            return
+        try:
+            accepted = self.exec_dialog(dialog) == QDialog.Accepted
+        finally:
+            dialog.stop()
+        received, total = dialog.progress()
+        writes = dialog.writes() if accepted else []
+        dialog.deleteLater()
+        self.log(f"みてねへ送る: 終わりました（受け取り {received}/{total}件"
+                 + ("" if writes else "、印は付けていません") + "）")
+        for op, targets in writes:
+            self.photo_write(targets, op, self._photo_metas_for(targets))
 
     def _copy_hash(self):
         """C→H: 対象ファイルの SHA-256 を計算してクリップボードへ入れる。

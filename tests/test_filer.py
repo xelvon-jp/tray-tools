@@ -1509,9 +1509,174 @@ def test_phone_menu_gating():
                 w.cmd_copy_menu()
                 values = [item[2] for item in seen["items"]]
                 assert ("phone" in values) is expected, values
+                assert ("mitene" in values) is expected, values
+                keys = [item[0] for item in seen["items"]]
+                assert len(keys) == len(set(keys)), keys
             finally:
                 w.close()
                 w.deleteLater()
+
+
+def _mitene_wait(cond, timeout=20.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        _qapp().processEvents()
+        time.sleep(0.01)
+    assert cond()
+
+
+def test_mitene_send():
+    """C→M みてねへ送る: 補正を当てて渡し、共有の知らせを数え、閉じるときに印を返す。"""
+    import io
+    import urllib.error
+    import urllib.request
+
+    import filer_mitene
+    from PIL import Image
+    from photometa import config as photo_config
+    from photometa.xmp import Edits, PhotoMeta
+
+    _qapp()
+    metas = {
+        "edited.png": PhotoMeta(3, (), Edits(crop=(0, 0, 1, 0.5))),
+        "plain.jpg": PhotoMeta(0, ()),
+        "five.jpg": PhotoMeta(5, ()),
+        "done.jpg": PhotoMeta(5, ("みてね済",)),
+        "reject.jpg": PhotoMeta(-1, ()),
+        "broken.jpg": PhotoMeta(3, (), Edits(exposure=1.0)),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in metas:
+            if name == "broken.jpg":
+                Path(tmp, name).write_bytes(b"not a photo")
+            else:
+                Image.new("RGB", (80, 40), "#808080").save(Path(tmp, name))
+        Path(tmp, "movie.mp4").write_bytes(b"movie")
+        Path(tmp, "note.txt").write_text("x", encoding="utf-8")
+        original = {n: Path(tmp, n).read_bytes() for n in metas}
+        paths = [str(Path(tmp, n)) for n in (*metas, "movie.mp4", "note.txt")]
+        real = filer_mitene.metacache.read_metas
+        filer_mitene.metacache.read_metas = lambda ps, cancel=None: (
+            {p: metas[Path(p).name] for p in ps}, 0, 0, False)
+        try:
+            d = filer_mitene.MiteneDialog(None, paths, photo_config.default_config(),
+                                          use_https=False, host_ip="127.0.0.1")
+            try:
+                assert not d.ok_button.isEnabled()
+                _mitene_wait(lambda: d.ready)
+                names = lambda: [Path(paths[i]).name for i in d.sending()]  # noqa: E731
+                assert names() == ["edited.png", "plain.jpg", "five.jpg", "movie.mp4"]
+                assert "補正値のある 1枚" in d.edit_note.text()
+                assert "補正を適用できない写真 1件" in d.warning.text()
+                assert "みてねへ渡せない形式 1件" in d.warning.text()
+                assert not d.done_box.isHidden() and not d.reject_box.isHidden()
+
+                def get(rest):
+                    return urllib.request.urlopen(d.server.url + rest, timeout=5).read()
+
+                page = get("").decode("utf-8")
+                assert "edited.jpg" in page and "edited.png" not in page
+                assert "done.jpg" not in page and "broken.jpg" not in page
+                assert Image.open(io.BytesIO(get("f/0"))).size == (40, 40)
+                assert Image.open(io.BytesIO(get("f/0"))).format == "JPEG"
+                try:
+                    get("f/3")          # 外している写真は番号を知っていても渡さない
+                    raise AssertionError("hidden")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 404
+                assert d.progress() == (0, 4)       # 見ただけでは数えない
+                get("s/0-1-3-99-x")
+                get("s/0-1")                        # 同じ分は二重に数えない
+                assert d.progress() == (2, 4)
+                _mitene_wait(lambda: "2 / 4件" in d.status.text())
+
+                d.ask_partial = lambda received, total: None
+                d.ok_button.click()
+                assert d.result() == 0 and not d._stopped       # 戻る
+                d.ask_partial = lambda received, total: "received"
+                d.ok_button.click()
+                assert d.result() == 1 and d._stopped
+                keyword = ("keyword", "みてね済", True)
+                assert d.writes() == [(("rating", 5), paths[:2]), (keyword, paths[:2])]
+                d._targets = d.sending()        # すべて(動画は除く。★5 のものは★を書かない)
+                assert d.writes() == [(("rating", 5), paths[:2]), (keyword, paths[:3])]
+                d.rating_box.setChecked(False)
+                assert d.writes() == [(keyword, paths[:3])]
+            finally:
+                d.stop()
+                d.deleteLater()
+
+            d = filer_mitene.MiteneDialog(None, paths[1:4], photo_config.default_config(),
+                                          can_write=False, use_https=False, host_ip="127.0.0.1")
+            try:
+                _mitene_wait(lambda: d.ready)
+                assert d.progress()[1] == 2
+                d.done_box.setChecked(True)     # みてね済も送る
+                assert d.progress()[1] == 3 and "読み直して" in d.how.text()
+                assert "ありません" in d.edit_note.text()
+                assert not d.rating_box.isChecked() and not d.rating_box.isEnabled()
+                assert d.ok_button.text().startswith("閉じる")
+            finally:
+                d.stop()
+                d.deleteLater()
+        finally:
+            filer_mitene.metacache.read_metas = real
+        assert original == {n: Path(tmp, n).read_bytes() for n in metas}
+
+
+def test_mitene_command():
+    """C→M の後、決定なら印を photo_write へ渡し、取消なら渡さない。"""
+    import filer
+    import filer_mitene
+
+    _qapp()
+    with tempfile.TemporaryDirectory() as tmp:
+        left, right = _make_tree(tmp)
+        settings_path = Path(tmp, "settings.json")
+        settings_path.write_text("{}", encoding="utf-8")
+        w = filer.FilerWindow(
+            {"environment": 1, "filer": {"left_path": str(left), "right_path": str(right),
+                                         "editor": "x"}}, str(settings_path))
+        real = filer_mitene.MiteneDialog
+        seen = []
+
+        class Fake:
+            def __init__(self, parent, paths, config, can_write=True):
+                self.paths = paths
+
+            def stop(self):
+                seen.append("stop")
+
+            def progress(self):
+                return 1, 1
+
+            def writes(self):
+                return [(("rating", 5), self.paths), (("keyword", "みてね済", True), self.paths)]
+
+            def deleteLater(self):
+                pass
+
+        try:
+            filer_mitene.MiteneDialog = Fake
+            w.show()
+            w.start()
+            _wait(w)
+            w.left.set_cursor(w.left._row_of("alpha.txt"))
+            w.photo_write = lambda paths, op, metas: seen.append((paths, op))
+            w.choose_menu = lambda title, items, panel=None: "mitene"
+            w.exec_dialog = lambda dialog: 0
+            w.cmd_copy_menu()
+            assert seen == ["stop"]
+            seen.clear()
+            w.exec_dialog = lambda dialog: 1
+            w.cmd_copy_menu()
+            target = [str(Path(left, "alpha.txt"))]
+            assert seen == ["stop", (target, ("rating", 5)),
+                            (target, ("keyword", "みてね済", True))]
+        finally:
+            filer_mitene.MiteneDialog = real
+            w.close()
+            w.deleteLater()
 
 
 def test_desktop_path():

@@ -46,6 +46,46 @@ def qr_pixmap(text: str, target: int = 264):
     return QPixmap.fromImage(image)
 
 
+def add_connection_notes(layout, server) -> None:
+    """証明書の登録用 QR(HTTPS のとき)か、HTTP で出している理由を足す。
+    「スマホへ送る」と「みてねへ送る」(filer_mitene.py)で共通。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel, QPushButton, QVBoxLayout, QWidget
+
+    if server.ca_url:
+        # 証明書の登録用(最初の1回だけ)。初めて CA を作ったときは開いておく。
+        ca_toggle = QPushButton("証明書の登録用 QR（iPhone で最初の1回だけ）")
+        ca_toggle.setCheckable(True)
+        layout.addWidget(ca_toggle)
+        ca_box = QWidget()
+        ca_layout = QVBoxLayout(ca_box)
+        ca_layout.setContentsMargins(0, 0, 0, 0)
+        ca_note = QLabel("これを iPhone で読み、出てきたページの手順で証明書を"
+                         "登録すると、上の QR のページで「まとめて写真に保存」"
+                         "が使えます。")
+        ca_note.setWordWrap(True)
+        ca_layout.addWidget(ca_note)
+        ca_qr = QLabel()
+        ca_qr.setAlignment(Qt.AlignCenter)
+        ca_qr.setPixmap(qr_pixmap(server.ca_url, target=180))
+        ca_layout.addWidget(ca_qr)
+        ca_url_label = QLabel(server.ca_url)
+        ca_url_label.setWordWrap(True)
+        ca_url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        ca_layout.addWidget(ca_url_label)
+        layout.addWidget(ca_box)
+        ca_toggle.toggled.connect(ca_box.setVisible)
+        ca_toggle.setChecked(server.ca_created)
+        ca_box.setVisible(server.ca_created)
+    else:
+        reason = server.https_error or "HTTPS を使わない設定です"
+        fallback = QLabel(f"HTTP で出しています（{reason}）。"
+                          "まとめて保存は使えません。画像は長押しで保存できます。")
+        fallback.setWordWrap(True)
+        fallback.setStyleSheet("color: gray; font-size: 11px;")
+        layout.addWidget(fallback)
+
+
 def show_share_dialog(parent, paths, app_name: str = "あっふ", with_edits: bool = True) -> int:
     """QR ダイアログをモーダルで開く。開いている間だけサーバが動く。
 
@@ -53,8 +93,7 @@ def show_share_dialog(parent, paths, app_name: str = "あっふ", with_edits: bo
     名前(Rapture の付箋からは "Rapture"。既定は あっふ)。with_edits=False は写真の補正(crs:)の
     読み取りと当てはめをしない(Rapture の一時 PNG は写真ではないので読まない)。"""
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtWidgets import (QDialog, QLabel, QPushButton, QVBoxLayout,
-                                   QWidget)
+    from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
 
     server = ShareServer(paths, edits_provider=photo_edits if with_edits else None,
                          strip_gps=frame_strip_gps() if with_edits else True,
@@ -85,38 +124,7 @@ def show_share_dialog(parent, paths, app_name: str = "あっふ", with_edits: bo
             warn.setWordWrap(True)
             layout.addWidget(warn)
 
-        if server.ca_url:
-            # 証明書の登録用(最初の1回だけ)。初めて CA を作ったときは開いておく。
-            ca_toggle = QPushButton("証明書の登録用 QR（iPhone で最初の1回だけ）")
-            ca_toggle.setCheckable(True)
-            layout.addWidget(ca_toggle)
-            ca_box = QWidget()
-            ca_layout = QVBoxLayout(ca_box)
-            ca_layout.setContentsMargins(0, 0, 0, 0)
-            ca_note = QLabel("これを iPhone で読み、出てきたページの手順で証明書を"
-                             "登録すると、上の QR のページで「まとめて写真に保存」"
-                             "が使えます。")
-            ca_note.setWordWrap(True)
-            ca_layout.addWidget(ca_note)
-            ca_qr = QLabel()
-            ca_qr.setAlignment(Qt.AlignCenter)
-            ca_qr.setPixmap(qr_pixmap(server.ca_url, target=180))
-            ca_layout.addWidget(ca_qr)
-            ca_url_label = QLabel(server.ca_url)
-            ca_url_label.setWordWrap(True)
-            ca_url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            ca_layout.addWidget(ca_url_label)
-            layout.addWidget(ca_box)
-            ca_toggle.toggled.connect(ca_box.setVisible)
-            ca_toggle.setChecked(server.ca_created)
-            ca_box.setVisible(server.ca_created)
-        else:
-            reason = server.https_error or "HTTPS を使わない設定です"
-            fallback = QLabel(f"HTTP で出しています（{reason}）。"
-                              "まとめて保存は使えません。画像は長押しで保存できます。")
-            fallback.setWordWrap(True)
-            fallback.setStyleSheet("color: gray; font-size: 11px;")
-            layout.addWidget(fallback)
+        add_connection_notes(layout, server)
 
         status = QLabel("まだ受け取られていません。"
                         f"この画面は {AUTO_CLOSE_SECONDS // 60} 分で自動的に閉じます。")

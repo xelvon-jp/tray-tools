@@ -404,6 +404,11 @@ class ShareServer:
         self._edits_provider = edits_provider
         self._strip_gps = strip_gps
         self._rendered: dict[int, bytes] = {}
+        self.render_failed: set[int] = set()   # 補正があるのに当てられなかった番号
+        # 受け取られた番号（個別のダウンロードと、共有シートで共有し終えた分）
+        self.received: set[int] = set()
+        # いまは配らない番号（画面側のチェックで変わる。番号は動かさない）
+        self.hidden: set[int] = set()
         self.token = secrets.token_urlsafe(18)
         self.ca_token = secrets.token_urlsafe(18)
         self.ip = host_ip or lan_ip()     # 証明書の SAN と URL で同じものを使う
@@ -492,13 +497,57 @@ class ShareServer:
             edits = self._edits_provider(self.files[index])
             if edits is None or edits.is_empty():
                 return None
-            from . import render
+        except Exception:  # noqa: BLE001  補正を読めなければ元のファイルを返す
+            return None
+        try:
+            from . import export, render, xmp
+            if xmp.is_raw(self.files[index]):
+                # Pillow で開けても中の小さな見本しか読めないことがあるので、当てない
+                raise ValueError("RAW")
+            export.heif_available()      # Pillow に HEIC の読み込みを登録する（あれば）
             data = render.render_bytes(self.files[index], edits, quality=92,
                                        strip_gps=self._strip_gps)
         except Exception:  # noqa: BLE001  描画できなければ元のファイルを返す
+            self.render_failed.add(index)
             return None
         self._rendered[index] = data
         return data
+
+    def prepare(self, index: int) -> str:
+        """配る前に中身を作っておく。"edited"（補正を当てた JPEG を作った）/
+        "plain"（補正なし。元のファイルのまま）/ "failed"（補正があるのに当てられない）。"""
+        if self._rendered_bytes(index) is not None:
+            return "edited"
+        return "failed" if index in self.render_failed else "plain"
+
+    def _sent_as(self, index: int) -> tuple:
+        """スマホに渡す (名前, 種類, 大きさ)。補正を当てた分は中身が JPEG になるので、
+        HEIC・PNG などは拡張子と種類も合わせる。"""
+        path = self.files[index]
+        name, ctype = os.path.basename(path), share_type(path)
+        data = self._rendered.get(index)
+        if data is None and ctype != "image/jpeg":
+            data = self._rendered_bytes(index)
+        if data is None:
+            return name, ctype, _file_size(path)
+        if ctype != "image/jpeg":
+            name = os.path.splitext(name)[0] + ".jpg"
+        return name, "image/jpeg", len(data)
+
+    def _note_received(self, index: int, name: str) -> None:
+        with self._lock:
+            self.received.add(index)
+            self.events.append(("download", name))
+
+    def _note_shared(self, text: str) -> None:
+        """共有し終えた番号（"0-1-2"）を受け取り済みにする。もう数えた分は足さない。"""
+        for part in text.split("-"):
+            if not (part.isascii() and part.isdigit()):
+                continue
+            index = int(part)
+            if (0 <= index < len(self.files) and index not in self.hidden
+                    and index not in self.received):
+                self._note_received(index, self._sent_as(index)[0])
 
     def _note(self, kind: str, name: str) -> None:
         with self._lock:
@@ -506,9 +555,10 @@ class ShareServer:
 
     # --- 応答の中身 ---
     def _index_html(self) -> bytes:
-        media = [{"i": i, "name": os.path.basename(p), "type": share_type(p),
-                  "size": _file_size(p)}
-                 for i, p in enumerate(self.files) if share_type(p)]
+        shown = [(i, p, *self._sent_as(i)) for i, p in enumerate(self.files)
+                 if i not in self.hidden]
+        media = [{"i": i, "name": name, "type": ctype, "size": size}
+                 for i, _p, name, ctype, size in shown if ctype]
         hint = ("画像は長押しすると「写真に追加」できます。"
                 "大きな動画などは、各ファイルの「ダウンロード」を長押しして"
                 "「リンク先のファイルをダウンロードする」を選ぶと受け取れます。")
@@ -534,14 +584,14 @@ class ShareServer:
             "font-size:16px}"
             "</style></head><body>",
             f"<h1>{html.escape(self.app_name)} から受け取る</h1>",
-            f"<p>{len(self.files)}件のファイルです。"
+            f"<p>{len(shown)}件のファイルです。"
             f"<span id=\"hint\">{hint}</span></p>",
             "<div id=\"share\" hidden><div id=\"share-buttons\"></div>"
             "<p id=\"share-msg\"></p></div>",
         ]
-        for i, path in enumerate(self.files):
-            name = html.escape(os.path.basename(path))
-            size = _size_text(os.path.getsize(path))
+        for i, path, name, _ctype, size in shown:
+            name = html.escape(name)
+            size = _size_text(size)
             parts.append("<section>")
             parts.append(f"<h2>{name}</h2>")
             if is_image(path):
@@ -603,6 +653,11 @@ class ShareServer:
                 if len(rest) == 2 and rest[0] in ("f", "d") and rest[1].isdigit():
                     self._serve(int(rest[1]), download=rest[0] == "d")
                     return
+                if len(rest) == 2 and rest[0] == "s":
+                    # 共有シートで共有し終えた知らせ（受け取りページの JS から）
+                    server._note_shared(rest[1])
+                    self._reply(200, b"ok", "text/plain; charset=utf-8")
+                    return
                 self._reply(404, b"not found", "text/plain; charset=utf-8")
 
             def _reply(self, code, body, ctype):
@@ -613,14 +668,18 @@ class ShareServer:
                 self.wfile.write(body)
 
             def _serve(self, index, download):
-                if not 0 <= index < len(server.files):
+                if not 0 <= index < len(server.files) or index in server.hidden:
                     self._reply(404, b"not found", "text/plain; charset=utf-8")
                     return
                 path = server.files[index]
                 name = os.path.basename(path)
                 rendered = server._rendered_bytes(index)
                 if rendered is not None:
-                    server._note("download" if download else "view", name)
+                    name = server._sent_as(index)[0]
+                    if download:
+                        server._note_received(index, name)
+                    else:
+                        server._note("view", name)
                     self.send_response(200)
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(rendered)))
@@ -643,7 +702,10 @@ class ShareServer:
                 ctype = (share_type(path) or mimetypes.guess_type(path)[0]
                          or "application/octet-stream")
                 disposition = "attachment" if download else "inline"
-                server._note("download" if download else "view", name)
+                if download:
+                    server._note_received(index, name)
+                else:
+                    server._note("view", name)
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", ctype)
@@ -778,6 +840,8 @@ _SHARE_JS = r"""
       }
       navigator.share(data).then(function () {
         say("共有しました（" + describe(items) + "）。");
+        // PC の画面に「受け取り済み」と出すための知らせ（届かなくても困らない）
+        fetch("s/" + items.map(function (m) { return m.i; }).join("-")).catch(function () {});
         ready = null;
         items.forEach(function (m) { delete cache[m.i]; });
         refresh();

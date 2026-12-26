@@ -798,6 +798,100 @@ def test_filer_folder_menu_starts_slideshow():
             w.deleteLater()
 
 
+def test_file_list_handoff():
+    """写真の一覧は一時ファイルで渡し、読んだら消える。ほかの場所のファイルは消さない。"""
+    import slideshow
+    import slideshow_launch as sl
+    paths = ["D:\\写真 1\\a.jpg", "E:\\b.png"]
+    name = sl.write_list(paths)
+    assert sl.take_list(name) == paths and not os.path.exists(name)
+    assert sl.take_list(name) == [] and sl.take_list(None) is None
+    assert sl.parse_command(sl.command_bytes("play", list_path=name))["list"] == name
+    assert sl.parse_command(b'{"cmd":"play","list":[1]}') is None
+    assert slideshow.parse_args(sl.build_argv(None, "s.json", name)[2:]).list == name
+    with tempfile.TemporaryDirectory() as tmp:
+        mine = Path(tmp, "mine.json")
+        mine.write_text('["a.jpg"]', encoding="utf-8")
+        assert sl.take_list(str(mine)) == ["a.jpg"] and mine.exists()
+    real = sl.spawn
+    left = []
+
+    def fail(folders, settings_path, list_path):
+        left.append(list_path)
+        raise OSError("x")
+    sl.spawn, running = fail, sl.is_running
+    sl.is_running = lambda: False
+    try:
+        sl.start_files(paths)
+        raise AssertionError("例外が出るはず")
+    except OSError:
+        assert left and not os.path.exists(left[0])
+    finally:
+        sl.spawn, sl.is_running = real, running
+
+
+def test_window_plays_only_given_files():
+    import slideshow
+    import slideshow_launch as sl
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = _photo_folder(tmp, ["a.jpg", "b.jpg", "c.jpg"])
+        chosen = [os.path.join(folder, n) for n in ("a.jpg", "c.jpg")]
+        w, _ = _make_window([folder])
+        server = slideshow.CommandServer.__new__(slideshow.CommandServer)
+        server.window, server.settings_path = w, None
+        w.place_on = lambda screen: None
+        try:
+            server.handle({"cmd": "play", "folders": None, "list": sl.write_list(chosen)})
+            _wait_until(lambda: w.current is not None)
+            assert w.current.path in chosen
+            assert sorted(w.loader.pool.groups[0].found) == chosen
+            assert w.loader.pool.is_finished()
+            server.handle({"cmd": "play", "folders": None, "list": sl.write_list([])})
+            _wait_until(lambda: w.message)          # 登録済みのフォルダには戻らない
+            assert w.current is None
+        finally:
+            w.close()
+
+
+def test_filer_slideshow_of_shown_photos():
+    """「一覧の写真でスライドショー」は、見えている写真だけ(マークがあればマークだけ)を渡す。"""
+    import filer
+    import filer_extmenu as m
+    import slideshow_launch as sl
+    from types import SimpleNamespace as NS
+    lines = m.read_menu_file(m.MENU_DIR / "image.txt")
+    item = [l for l in lines if l.command == "&SLIDESHOWLIST"]
+    assert item and item[0].key == "L"
+    resolver = m.Resolver(tools={}, app_path=lambda n: None, which=lambda n: None,
+                          exists=lambda p: False)
+    assert item[0].label in [l.label for l in m.visible_items(lines, None, resolver)]
+    assert item[0].label not in [l.label for l in m.visible_items(lines, None, resolver, True)]
+
+    def entry(name, is_dir=False, is_parent=False):
+        return NS(name=name, is_dir=is_dir, is_parent=is_parent)
+    pane = NS(entries=[entry("..", True, True), entry("旅行", True), entry("旅行\\a.JPG"),
+                       entry("b.png"), entry("c.heic"), entry("d.txt")],
+              marks=set(), entry_path=lambda e: "D:\\写真\\" + e.name)
+    got, logs = [], []
+    win = NS(log=logs.append, settings_path="s.json")
+    real = sl.start_files
+    sl.start_files = lambda paths, settings: got.append((paths, settings))
+    try:
+        run = lambda: filer.FilerWindow.start_slideshow_list(win, pane)  # noqa: E731
+        run()
+        assert got.pop() == (["D:\\写真\\旅行\\a.JPG", "D:\\写真\\b.png"], "s.json")
+        assert "一覧の写真 2 枚" in logs[-1] and "2 件は対象外" in logs[-1], logs
+        pane.marks = {"b.png", "隠れている.jpg"}
+        run()
+        assert got.pop()[0] == ["D:\\写真\\b.png"] and "マークした写真 1 枚" in logs[-1]
+        assert "対象外" not in logs[-1]
+        pane.marks = {"c.heic"}
+        run()
+        assert not got and "再生できるものがありません" in logs[-1]
+    finally:
+        sl.start_files = real
+
+
 # ---------------------------------------------------------------
 # 設定ダイアログ・トレイのメニュー
 # ---------------------------------------------------------------

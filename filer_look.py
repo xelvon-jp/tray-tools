@@ -202,6 +202,7 @@ def paint_row_back(painter, rect, view_width: int, colors, marked: bool, cursor:
 _COMMAND_GLYPHS = {
     "EXCD": "folder", "EDIT": "edit", "TEDIT": "edit", "SHELL": "shell", "PROPERTY": "info",
     "VIEW": "view", "OPEN": "open", "PLAY": "play", "SLIDESHOW": "slideshow",
+    "SLIDESHOWLIST": "slideshow",
     "AUTOCOLOR": "magic", "AUTOCOLORUNDO": "undo",
 }
 _VALUE_GLYPHS = {"box_open": "web", "register_launcher": "add", "edit": "settings"}

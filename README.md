@@ -2196,7 +2196,7 @@ python traytools_send.py pushover "変換が終わりました" --title 変換 -
 | `%LOCALAPPDATA%\traytools\menus\<名前>.txt` | **その PC だけ**の追加（環境別）。種類別の後ろ・共通の前に区切りを挟んで付け足す（探し方は共有と同じ） |
 | `settings.json` の `filer.tools` | `{tool:名前}` の**その PC での場所**。`settings.json` は公開されない |
 
-初期メニューは `folder`（開く・反対側で開く・エクスプローラ・PhotoCuller・[このフォルダでスライドショー](#スライドショーslideshowpy--slideshow_corepy--slideshow_launchpy--slideshow_settingspy)・PowerShell）、`image`（jpg jpeg png gif bmp webp heic。内蔵ビュア・IrfanView・ペイント）、`video`（mp4 mov mkv avi。VLC）、`text`（txt md log csv json ini。内蔵ビュア・エディタ・メモ帳）で、全種類の末尾に共通（関連付けで開く・エクスプローラで選択・プロパティ）が付きます。どの PC にもある操作が中心で、IrfanView・VLC などは見つかった PC でだけ出ます。
+初期メニューは `folder`（開く・反対側で開く・エクスプローラ・PhotoCuller・[このフォルダでスライドショー](#スライドショーslideshowpy--slideshow_corepy--slideshow_launchpy--slideshow_settingspy)・PowerShell）、`image`（jpg jpeg png gif bmp webp heic。内蔵ビュア・IrfanView・ペイント・一覧の写真でスライドショー）、`video`（mp4 mov mkv avi。VLC）、`text`（txt md log csv json ini。内蔵ビュア・エディタ・メモ帳）で、全種類の末尾に共通（関連付けで開く・エクスプローラで選択・プロパティ）が付きます。どの PC にもある操作が中心で、IrfanView・VLC などは見つかった PC でだけ出ます。
 
 **書式**（あふｗのメニューにほぼ合わせてあります）
 
@@ -2234,6 +2234,7 @@ afx folder                     ← 先頭行の見出し(無視される。無�
 | `&VIEW <ファイル>` | 内蔵ビュア（画像はプレビュー、それ以外は簡易テキストビュア） |
 | `&OPEN <パス>` | 関連付けで開く（あっふ独自） |
 | `&SLIDESHOW <フォルダ>` | そのフォルダ（サブフォルダ込み）で写真のスライドショー（`slideshow.py`。別プロセス）を一時的に再生する。ファイルならそのフォルダ。登録済みのフォルダの設定は変えない（あっふ独自） |
+| `&SLIDESHOWLIST` | 一覧に見えている写真（マークがあればマークした写真）だけでスライドショーを再生する。引数なし（あっふ独自） |
 | `&NOP` | 何もしない |
 
 **ツールの場所（`filer.tools`）**
@@ -2840,6 +2841,7 @@ Everything 検索は **es.exe の代わりに小さな Python スクリプト（
 | 「📂 フォルダと表示の設定…」 | フォルダの登録・削除・「サブフォルダも含める」と、表示秒数・フェード秒数・ゆっくりズームの切り替え |
 | 「🖵 表示するモニタ」 | 出すモニタを選ぶ（画面ミラーのミラー先と同じ選び方。外れていれば主モニタ） |
 | あっふのフォルダで `Ctrl+Enter` →「このフォルダでスライドショー」（`L`） | **そのフォルダ（サブフォルダ込み）だけを一時的に再生**。登録済みのフォルダの設定は変えない。マークが複数ならその全部 |
+| あっふの写真で `Ctrl+Enter` →「一覧の写真でスライドショー」（`L`） | **一覧に見えている写真だけ**を一時的に再生（マークがあればマークした写真だけ）。★写真抽出（`Shift+F` → `P`）を★の範囲の段で「ベストショット以上」に絞る、などの結果をそのまま使える。枚数と、対象外（HEIC・RAW など）の件数はメッセージ窓に出る。再生中に一覧を変えても、始めたときの写真のまま |
 | `pythonw slideshow.py [--folder <フォルダ>]…` | 単体でも起動できる |
 
 ホットキーはありません。

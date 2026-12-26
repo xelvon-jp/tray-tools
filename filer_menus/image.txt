@@ -3,5 +3,6 @@ afx image
 "V:内蔵ビュア" &VIEW $MF
 "I:IrfanView" {tool:i_view64} $MF
 "P:ペイント" mspaint.exe $MF
+"L:一覧の写真でスライドショー" &SLIDESHOWLIST
 "A:自動補正（方式3＋肌補正）" &AUTOCOLOR $MF
 "U:自動補正を取り消す" &AUTOCOLORUNDO

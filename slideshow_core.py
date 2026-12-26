@@ -221,6 +221,16 @@ class PhotoPool:
         self.finished = False
         self.missing = []        # 走査の時点で存在しなかったフォルダ
 
+    @classmethod
+    def from_files(cls, paths, rng=None) -> "PhotoPool":
+        """写真の一覧をそのまま使う(走査しない。あっふの「一覧の写真でスライドショー」)。
+        元のフォルダが違っても1つの組なので、どの写真も同じ割合で出る。"""
+        pool = cls([], rng=rng)
+        pool.groups = [_Group("", False, [], [])]
+        pool.add(0, paths)
+        pool.mark_finished()
+        return pool
+
     def add(self, index: int, paths) -> int:
         added = 0
         with self.lock:

@@ -5533,6 +5533,9 @@ class FilerWindow(QWidget):
         if name == "SLIDESHOW":
             self.start_slideshow(paths)
             return
+        if name == "SLIDESHOWLIST":
+            self.start_slideshow_list(pane)
+            return
         if name == "AUTOCOLOR":
             self.start_auto_color(paths)
             return
@@ -5596,6 +5599,28 @@ class FilerWindow(QWidget):
             slideshow_launch.start(folders, self.settings_path)
             self.log(f"スライドショー: {folders[0]}"
                      + (f" ほか{len(folders) - 1}件" if len(folders) > 1 else ""))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"スライドショーを起動できません  ({e})")
+
+    def start_slideshow_list(self, pane) -> None:
+        """&SLIDESHOWLIST: 一覧に見えている写真だけでスライドショーをする(★の段・検索・
+        ★写真抽出などで絞った結果のまま)。マークがあればマークしたものだけ。"""
+        import slideshow_launch  # 使うときに読む
+        from slideshow_core import IMAGE_EXTS
+        shown = [e for e in pane.entries if not e.is_parent]
+        marked = [e for e in shown if e.name in pane.marks]
+        chosen = marked or [e for e in shown if not e.is_dir]
+        paths = [pane.entry_path(e) for e in chosen
+                 if not e.is_dir and os.path.splitext(e.name)[1].lower() in IMAGE_EXTS]
+        skipped = len(chosen) - len(paths)
+        note = f"（{skipped} 件は対象外: HEIC・RAW・写真以外）" if skipped else ""
+        what = "マークした写真" if marked else "一覧の写真"
+        if not paths:
+            self.log(f"スライドショー: {what}に再生できるものがありません{note}")
+            return
+        try:
+            slideshow_launch.start_files(paths, self.settings_path)
+            self.log(f"スライドショー: {what} {len(paths)} 枚を再生{note}")
         except Exception as e:  # noqa: BLE001
             self.log(f"スライドショーを起動できません  ({e})")
 

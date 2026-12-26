@@ -104,8 +104,9 @@ class _Loader:
     MAX_TRIES = 50       # 続けて読めなかったら諦める回数(全部壊れているフォルダで回り続けない)
 
     def __init__(self, folders, bridge: _Bridge, rng=None, reader=load_photo,
-                 now=time.monotonic, scan=True):
-        self.pool = sc.PhotoPool(folders, rng=rng)
+                 now=time.monotonic, scan=True, files=None):
+        self.pool = (sc.PhotoPool(folders, rng=rng) if files is None
+                     else sc.PhotoPool.from_files(files, rng=rng))
         self.bridge = bridge
         self.reader = reader
         self.now = now
@@ -113,7 +114,7 @@ class _Loader:
         self.requests = queue.Queue()
         self.started = now()
         self.scan_thread = None
-        if scan:
+        if scan and files is None:
             self.scan_thread = threading.Thread(
                 target=self._scan, name="slideshow-scan", daemon=True)
             self.scan_thread.start()
@@ -268,8 +269,9 @@ class SlideshowWindow(QWidget):
         return now - self._paused_total
 
     # --- 再生の始め・終わり ---
-    def play(self, folders=None) -> None:
-        """再生し直す。folders が None なら設定の登録フォルダ。"""
+    def play(self, folders=None, files=None) -> None:
+        """再生し直す。folders が None なら設定の登録フォルダ。files(写真のパスの並び)が
+        あれば、フォルダの代わりにその写真だけ。"""
         self.folders = folders
         self._stop_loader()
         self.current = self.previous = self.pending = None
@@ -287,13 +289,13 @@ class SlideshowWindow(QWidget):
             source = self.config["folders"]
         else:
             source = [{"path": f, "recursive": True} for f in folders]
-        if not source:
+        if not source and files is None:
             self._finish_with_message(
                 "スライドショーのフォルダが登録されていません\n"
                 "トレイの「🖼 スライドショー」→「📂 フォルダと表示の設定…」で登録してください")
             return
         self.loader = _Loader(source, self.bridge, rng=self.rng, reader=self.reader,
-                              now=self.time_source, scan=self.scan)
+                              now=self.time_source, scan=self.scan, files=files)
         self._request_next()
         self._set_awake(True)
         self.timer.start(IDLE_TICK_MS)
@@ -758,7 +760,7 @@ class CommandServer(QObject):
             return
         self.window.config = sc.normalize_config(config)
         self.window.place_on(pick_screen(config["monitor"]))
-        self.window.play(payload.get("folders"))
+        self.window.play(payload.get("folders"), slideshow_launch.take_list(payload.get("list")))
         self.window.activateWindow()
 
 
@@ -766,6 +768,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description="写真のスライドショー")
     parser.add_argument("--folder", action="append", default=None,
                         help="このフォルダ(サブフォルダ込み)を一時的に再生する。複数指定可")
+    parser.add_argument("--list", default=None,
+                        help="写真のパスの一覧(JSON)。読んだら消す。あっふが一時フォルダに作る")
     parser.add_argument("--settings", default=None, help="読む settings.json")
     return parser.parse_args(argv)
 
@@ -791,7 +795,8 @@ def main(argv=None) -> int:
     settings_path = args.settings or str(DEFAULT_SETTINGS_PATH)
     app = QApplication(sys.argv[:1])
     if not acquire_single_instance():
-        if _forward(slideshow_launch.command_bytes("play", args.folder, settings_path)):
+        if _forward(slideshow_launch.command_bytes("play", args.folder, settings_path,
+                                                   args.list)):
             return 0
     window = None
     try:
@@ -799,7 +804,7 @@ def main(argv=None) -> int:
         window = SlideshowWindow(config, settings_path=settings_path)
         CommandServer(window, settings_path)
         window.place_on(pick_screen(config["monitor"]))
-        window.play(args.folder)
+        window.play(args.folder, slideshow_launch.take_list(args.list))
         window.raise_()
         window.activateWindow()
         return app.exec()

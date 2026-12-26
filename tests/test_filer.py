@@ -6527,7 +6527,7 @@ def test_preview_applies_edits():
 
 
 def test_preview_edits_come_after_original():
-    """流し見では補正を当てない。止まったら、元の画像のあとに補正した絵が届く。"""
+    """流し見では切り抜きだけ当てる。止まったら、そのあとに残りの補正も当てた絵が届く。"""
     import filer
     import filer_preview
     from PIL import Image as PilImage
@@ -6542,12 +6542,15 @@ def test_preview_edits_come_after_original():
             _preview_lock=threading.Lock(), _preview_queue=[], _preview_generation=1,
             _preview_worker_on=True,
             bridge=types.SimpleNamespace(preview_ready=types.SimpleNamespace(
-                emit=lambda payload: got.append((payload[1]["title"], payload[1]["image"].width())))))
+                emit=lambda payload: got.append((
+                    payload[1]["title"], payload[1]["image"].width(),
+                    payload[1]["image"].pixelColor(50, 50).blue() > 210,
+                    payload[1]["orig_image"] and payload[1]["orig_image"].width())))))
         host._preview_settled = lambda *a: filer.FilerWindow._preview_settled(host, *a)
         item = lambda i: (1, i, str(Path(tmp, f"p{i}.jpg")), "image", F(f"p{i}.jpg"),  # noqa: E731
                           (800, 600), None, False)
         real = filer_preview._photo_edits
-        filer_preview._photo_edits = lambda path: Edits(crop=(0, 0.5, 1, 1))
+        filer_preview._photo_edits = lambda path: Edits(crop=(0, 0.5, 1, 1), exposure=0.2)
         try:
             emit = host.bridge.preview_ready.emit
 
@@ -6560,7 +6563,51 @@ def test_preview_edits_come_after_original():
             filer.FilerWindow._drain_preview(host)
         finally:
             filer_preview._photo_edits = real
-        assert got == [("p0.jpg", 400), ("p1.jpg", 400), ("p2.jpg", 400), ("p2.jpg", 200)], got
+        assert got == [("p0.jpg", 200, False, None), ("p1.jpg", 200, False, None),
+                       ("p2.jpg", 200, False, None), ("p2.jpg", 200, True, 400)], got
+
+
+def test_preview_crop_first_matches_final():
+    """最初に出す切り抜きと、補正後の絵の位置・大きさがそろう(向き8通り。差し替えで動かない)。"""
+    import filer_preview
+    from PIL import Image as PilImage
+    from photometa.xmp import Edits
+
+    _qapp()
+    grad = PilImage.merge("RGB", (PilImage.linear_gradient("L").rotate(90).resize((1200, 800)),
+                                  PilImage.linear_gradient("L").resize((1200, 800)),
+                                  PilImage.new("L", (1200, 800), 90)))
+    real = filer_preview._photo_edits
+    crop = (0.1, 0.3, 0.7, 0.8)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            for turn in range(1, 9):
+                exif = PilImage.Exif()
+                exif[274] = turn
+                path = Path(tmp, f"t{turn}.jpg")
+                grad.save(str(path), quality=95, exif=exif)
+                filer_preview._photo_edits = lambda p: Edits(crop=crop)
+                first = filer_preview.load_preview(str(path), "image", F(path.name),
+                                                   box=(300, 200), edits=False)
+                only = filer_preview.with_edits(first, (300, 200))
+                assert only["image"] is first["image"]      # 切り抜きだけなら作り直さない
+                assert only["orig_image"].width() <= 300 and only["orig_image"].height() <= 200
+                assert only["full_image"] is None
+                filer_preview._photo_edits = lambda p: Edits(crop=crop, exposure=0.0001)
+                last = filer_preview.with_edits(first, (300, 200))
+                a, b = first["image"], last["image"]
+                assert first["note"] == last["note"], (first["note"], last["note"])
+                assert a.width() <= 300 and a.height() <= 200
+                assert abs(a.width() - b.width()) <= 1 and abs(a.height() - b.height()) <= 1, \
+                    (turn, a.size().toTuple(), b.size().toTuple())
+                for fx in (0.1, 0.5, 0.9):
+                    for fy in (0.1, 0.5, 0.9):
+                        p = a.pixelColor(int(a.width() * fx), int(a.height() * fy))
+                        q = b.pixelColor(int(b.width() * fx), int(b.height() * fy))
+                        assert max(abs(p.red() - q.red()), abs(p.green() - q.green())) <= 5, \
+                            (turn, fx, fy, p.getRgb(), q.getRgb())
+        finally:
+            filer_preview._photo_edits = real
 
 
 def _wait_preview(w, title, timeout=15.0):

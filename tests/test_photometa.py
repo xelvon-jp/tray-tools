@@ -1976,6 +1976,25 @@ def test_writer_verify_written():
     assert v(("rating", 4), None) is None
 
 
+def test_lift_shadows_table_same_as_formula():
+    """影の持ち上げは表引き。画素ごとに小数で計算した結果と1画素も違わない。"""
+    import numpy as np
+    from PIL import Image
+
+    from photometa import render
+
+    a8 = np.random.default_rng(0).integers(0, 256, (300, 400, 3), dtype=np.uint8)
+    for amount in (0.5, 12.34, 27.5, 60):
+        a = a8.astype(np.float32) / 255.0
+        lum = a.max(axis=2)
+        l2 = np.clip(lum + amount / 100.0 * 2.5 * lum * (1 - lum) ** 2, 0, 1)
+        scale = np.where(lum > 1e-4, l2 / np.maximum(lum, 1e-4), 1.0)
+        scale = np.minimum(scale, 1.0 / np.maximum(lum, 1e-4))[..., None]
+        want = (np.clip(a * scale, 0, 1) * 255 + 0.5).astype(np.uint8)
+        got = np.asarray(render.lift_shadows(Image.fromarray(a8), amount))
+        assert np.array_equal(got, want), amount
+
+
 def test_edits_shadows():
     """影（photoculler:Shadows）: 読み取り・互換・範囲・署名・キャッシュ・書く引数・描画。"""
     from PIL import Image

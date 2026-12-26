@@ -7142,7 +7142,7 @@ class FilerWindow(QWidget):
                     return
                 generation, seq, path, kind, entry, box, archive, odd = \
                     self._preview_queue.pop(0)
-            # 写真は、まず補正を当てない元の画像を出す(流し見で補正のある写真だけもたつかないように)
+            # 写真は、まず切り抜きだけ当てて出す(流し見で補正のある写真だけもたつかないように)
             photo = kind == "image" and archive is None
             options = {"edits": False} if photo else {}
             try:
@@ -7162,7 +7162,7 @@ class FilerWindow(QWidget):
                         self.bridge.preview_ready.emit((generation, edited))
             except RuntimeError:
                 pass
-            except Exception:  # noqa: BLE001  補正が当てられなくても、元の画像は出ている
+            except Exception:  # noqa: BLE001  補正が当てられなくても、最初の絵は出ている
                 _log_exception("previewEdits")
 
     def _preview_settled(self, generation, wait: float = PREVIEW_EDITS_DELAY) -> bool:

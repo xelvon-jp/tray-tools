@@ -18,6 +18,7 @@
 import math
 import os
 import sys
+from dataclasses import replace
 
 from PySide6.QtCore import QEvent, QUrl, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPixmap
@@ -160,8 +161,43 @@ def _edited_image(path: str, edits, box):
 EDITS_NOT_FOR = ("heic", "heif", "psd", "svg")      # 補正(crs:)を当てない形式
 
 
+def _cropped_image(path: str, crop, box):
+    """切り抜きだけを当てた絵を (絵, 切り抜いた後の元の大きさ, 縮めたか, 全体の絵) で返す。
+
+    切り抜きは一瞬(数ミリ秒)なので、最初に出す絵に当てておける。切り抜いた後の絵が箱に
+    ちょうど収まるよう、全体は箱より大きめに読む。傾きは当てない(約0.1秒かかるため、
+    ほかの補正と一緒に with_edits で当てる)。当てられなければ None。"""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as im:            # 大きさと向きだけ(中身は展開しない)
+            fw, fh = im.size
+            if im.getexif().get(274, 1) in (5, 6, 7, 8):
+                fw, fh = fh, fw
+        top, left, bottom, right = crop
+        w = max(1, round(right * fw) - round(left * fw))
+        h = max(1, round(bottom * fh) - round(top * fh))
+        scale = min(1.0, box[0] / w, box[1] / h)
+        full, _original, _scaled = _read_image(path, math.ceil(fw * scale), math.ceil(fh * scale))
+        x, y = round(left * full.width()), round(top * full.height())
+        image = full.copy(x, y,
+                          min(max(1, round(right * full.width()) - x), max(1, box[0])),
+                          min(max(1, round(bottom * full.height()) - y), max(1, box[1])))
+        return image, (w, h), scale < 1.0, full
+    except Exception:  # noqa: BLE001  当てられなければ、切り抜かずに出す
+        return None
+
+
+def _fit_image(image, box):
+    """箱に収まる大きさの絵(収まっていればそのまま)。"""
+    if image.width() <= box[0] and image.height() <= box[1]:
+        return image
+    return image.scaled(box[0], box[1], Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
 def with_edits(result: dict, box):
-    """元の画像で作った結果(load_preview の edits=False)から、補正を当てた結果を作る。
+    """最初の結果(load_preview の edits=False。切り抜きだけ当ててある)から、残りの補正
+    (傾き・明るさ・色・影)も当てた結果を作る。
 
     補正の無い写真・当てられない写真なら None(元の表示のままでよい)。"""
     path = result.get("path") or ""
@@ -171,12 +207,17 @@ def with_edits(result: dict, box):
     edits = _photo_edits(path)
     if edits is None:
         return None
+    full = result.get("full_image")
+    # orig_image は「元画像（押している間）」用(切り抜く前の全体)
+    done = dict(result, full_image=None,
+                orig_image=result["image"] if full is None else _fit_image(full, box))
+    if full is not None and replace(edits, crop=None).is_empty():
+        return done         # 切り抜きだけの写真。絵はもうできている
     edited = _edited_image(path, edits, box)
     if edited is None:
-        return None
+        return done if full is not None else None
     image, original, scaled = edited
-    return dict(result, image=image, note=f"{original[0]}×{original[1]}", scaled=scaled,
-                orig_image=result["image"])     # orig_image は「元画像（押している間）」用
+    return dict(done, image=image, note=f"{original[0]}×{original[1]}", scaled=scaled)
 
 
 def _read_folder(path: str):
@@ -216,7 +257,7 @@ def _log_failure(where: str, exc: Exception) -> None:
 def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None, edits=True) -> dict:
     """プレビューの中身を作る(読み取りスレッドで呼ぶ)。
 
-    edits=False なら写真の補正を当てず、元の画像だけを返す(速い。続きは with_edits)。
+    edits=False なら写真の補正は切り抜きだけを当てて返す(速い。続きは with_edits)。
 
     archive は (書庫ファイル, 中のフォルダ) で、書庫の中のファイルのとき。小さいものだけ
     一時フォルダへ取り出して読み、大きいものは情報だけにする。"""
@@ -256,8 +297,11 @@ def load_preview(path: str, kind: str, entry, box=(400, 400), archive=None, edit
             text, label = _read_rich(path)
             result.update(rich=(kind, text), note=label)
         elif kind == "image":
-            image, original, scaled = _read_image(path, *box)
-            result.update(image=image, note=f"{original[0]}×{original[1]}" if original else "",
+            ext = os.path.splitext(path)[1].lstrip(".").lower()
+            marks = _photo_edits(path) if archive is None and ext not in EDITS_NOT_FOR else None
+            cropped = _cropped_image(path, marks.crop, box) if marks and marks.crop else None
+            image, original, scaled, full = cropped or (*_read_image(path, *box), None)
+            result.update(full_image=full, image=image, note=f"{original[0]}×{original[1]}" if original else "",
                           scaled=scaled, orig_image=None)
             if edits and archive is None:
                 result = with_edits(result, box) or result

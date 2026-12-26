@@ -70,21 +70,28 @@ def apply_edits(image, edits: Edits | None):
 def lift_shadows(img, amount: float):
     """影の持ち上げ（0〜60。0 以下は何もしない）。暗さの判定は R・G・B の最大値（明度）で、
     曲線で上げて色は比率を保つ（最大チャンネルが 1.0 を超えない範囲に倍率を抑える）。
-    試作 auto_color.lift_shadows / fast_fit.render_np と同じ式。"""
+    試作 auto_color.lift_shadows / fast_fit.render_np と同じ式。
+
+    結果は「画素の最大値」と「そのチャンネルの値」の 256×256 通りしか無いので、
+    先に全部計算した表を引く（画素ごとに小数で計算するより約3倍速く、結果は同じ）。"""
     if amount <= 0:
         return img
     import numpy as np
-    from PIL import Image
+    from PIL import Image, ImageChops
 
-    a = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-    lum = a.max(axis=2)
+    v = np.arange(256, dtype=np.float32) / 255.0
     k = amount / 100.0 * 2.5
-    l2 = np.clip(lum + k * lum * (1 - lum) ** 2, 0, 1)
-    scale = np.where(lum > 1e-4, l2 / np.maximum(lum, 1e-4), 1.0)[..., None]
-    mxc = np.maximum(a.max(axis=2, keepdims=True), 1e-4)
-    scale = np.minimum(scale, 1.0 / mxc)
-    out = np.clip(a * scale, 0, 1)
-    return Image.fromarray((out * 255 + 0.5).astype(np.uint8))
+    l2 = np.clip(v + k * v * (1 - v) ** 2, 0, 1)
+    floor = np.maximum(v, 1e-4)
+    scale = np.minimum(np.where(v > 1e-4, l2 / floor, 1.0), 1.0 / floor)
+    table = np.clip(v[None, :] * scale[:, None], 0, 1)      # [最大値, チャンネルの値]
+    table = (table * 255 + 0.5).astype(np.uint8).ravel()
+
+    channels = img.convert("RGB").split()
+    top = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2])
+    row = np.asarray(top).astype(np.uint16) << 8
+    return Image.merge("RGB", [Image.fromarray(np.take(table, row | np.asarray(c)))
+                               for c in channels])
 
 
 def _white_balance(img, temperature: float, tint: float):

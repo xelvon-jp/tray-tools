@@ -12404,7 +12404,8 @@ def test_search_menu_shift_f():
             QTest.keyClick(L.view, Qt.Key_F, Qt.ShiftModifier)
             title, items = menus[-1]
             assert title == "検索", title
-            assert items == [("E", "everything_search"), ("P", "photo_pick"), ("Q", None)], items
+            assert items == [("N", "name_search"), ("E", "everything_search"),
+                             ("P", "photo_pick"), ("Q", None)], items
             assert searched == [("メモ", False)], searched
             # キャンセル(Q / Esc)では何もしない
             w._exec_menu = choose(None)
